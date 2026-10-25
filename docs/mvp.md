@@ -91,6 +91,14 @@ mihomo。path=proxy 只用于 HTTP 探测且需要显式 proxy 地址，不继�
 DNS / TCP / TLS 只支持 system 路径。URL 不支持凭据、查询参数或片段；不要在配置中
 放密码或令牌。HTTP 探测需要 /usr/bin/curl，其余探测使用 Python 标准库。
 
+DNS / TCP / TLS 每次探测只调用一次系统解析；TCP 按解析结果顺序尝试多个地址，
+共用 `timeout_seconds` 总预算，TLS 握手只使用剩余预算。系统解析调用无法由 socket
+超时中断，仍由父进程在 `timeout_seconds + 0.5` 秒终止整个探测进程组。
+成功时的 `dns`、`connect`、`tls`、`total` 都是从探测开始算起的累计秒数，与 HTTP
+计时含义一致；`tls - connect` 才是 TLS 阶段耗时。DNS-only 保留单独的 `dns` 字段。
+超时报告 `timeout`，证书校验失败报告 `tls_verify_error`，其他握手错误报告 `tls_error`；
+错误结果不保存目标、底层异常文本或部分计时。
+
 ## 解释结果
 
 不能把“未能观测”当成“网络断开”。缺少系统命令、权限不足、未配置的目标、禁用探测、
@@ -119,6 +127,9 @@ collector.state 中的 no_data 表示尚无数据，stale 表示最近采样不�
 max_samples 默认 100000。每次采样按时间窗口和各表的行数上限同时清理，先触发的
 限制生效；尚未结束的事件保留到结束，不受此项清理影响。每个探测和本机样本各占一行，并非每轮只占一行。要保留完整 24 小时，
 需按样本数配置上限并留余量，不应只看 retention_hours 的数值。
+`samples` 的时间索引在可写 Store 打开时幂等补建；清理仍取时间窗口和最新 N 个 id 的交集，
+不改变其他表与开口事件规则。索引增加库大小、首次打开及整批过期清理成本，旧 reader
+可继续读取；不会自动 VACUUM，行数上限也不是文件字节上限。
 `auto_events` 同时受相同的时间窗口和每表行数上限限制；清理后新事件 ID 仍严格递增，
 不回退桌面通知游标。相同 `controller_unreachable` / `auto_error` 故障最多每 5 分钟
 记录一次；正常评估后再次故障会立即记录，不把重复周期当作新故障。
@@ -205,6 +216,20 @@ user/system 切换需按 [迁移 runbook](../runbook.md#旧安装与-scope-迁�
 
 本地离线测试应只使用临时目录、假命令结果、假探测和本机测试服务；不要运行真实
 网络故障演练来验证界面。本版不因离线测试通过就宣称实际部署成功。
+
+`python3 -m unittest discover -s tests -p test_socket_probe.py -v` 运行真实隔离探测
+子进程，但用 fixture 替换 DNS、socket 与 SSL 边界，不解析或连接外部目标；覆盖错误
+分类、多地址回退、累计计时、共享预算及阻塞解析时的父进程终止。
+
+浏览器 CI 使用官方 `mcr.microsoft.com/playwright:v1.57.0-noble` 预装浏览器及系统依赖，
+与 npm 的 `playwright@1.57.0` 一起固定版本（升级需同步修改并验证）。安装依赖限时
+3 分钟，预装浏览器检查限时 1 分钟，fixture 限时 3 分钟，整个 job 限时 15 分钟，
+为容器启动和证据上传留出时间。`dashboard-browser-evidence` 保留安装、浏览器版本/
+路径、测试日志和已生成的合成截图 7 天；失败不会因 `tee` 或上传步骤变成成功。
+容器拉取失败发生在步骤开始前，需查看 Actions 自带的初始化日志。
+本地可按 `tests/test_dashboard.py` 的说明安装相同版本并运行
+`node web/tests/dashboard.spec.cjs`；fixture 只使用回环 HTTP 服务和合成数据。
+本地通过不证明修改后的 GitHub Actions 已运行；未推送时远端 CI 仍待验证。
 
 真实连续 24 小时运行验收仍待完成。后续需在获授权的 Linux 主机上确认：监控与 GUI
 分开启停、mihomo 关闭后持续采样、机器休眠 / 重启后的时间缺口、服务异常重启、数据

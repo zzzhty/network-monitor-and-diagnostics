@@ -130,16 +130,48 @@ def _run(argv, timeout):
 
 
 _SOCKET_CODE = '''import socket,ssl,sys,time,json
-kind,host,port,timeout=sys.argv[1:]; t=time.monotonic(); socket.setdefaulttimeout(float(timeout))
+kind,host,port,timeout=sys.argv[1:]
+start=time.monotonic(); deadline=start+float(timeout); s=None
+def remaining():
+ budget=deadline-time.monotonic()
+ if budget<=0: raise socket.timeout()
+ return budget
 try:
- a=socket.getaddrinfo(host,int(port) if port else None,type=socket.SOCK_STREAM); d=time.monotonic()-t
- if kind=='dns': print(json.dumps({'dns':d})); sys.exit(0)
- s=socket.create_connection((host,int(port)),timeout=float(timeout)); c=time.monotonic()-t
- if kind=='tls': s=ssl.create_default_context().wrap_socket(s,server_hostname=host)
- print(json.dumps({'dns':d,'connect':c,'total':time.monotonic()-t})); s.close()
+ # getaddrinfo itself is bounded by the parent process deadline.
+ addresses=socket.getaddrinfo(host,int(port) if port else None,type=socket.SOCK_STREAM)
+ timings={'dns':time.monotonic()-start}
+ remaining()
+ if kind=='dns': print(json.dumps(timings)); sys.exit(0)
+ error=OSError('no_addresses')
+ for family,socktype,proto,_,address in addresses:
+  remaining()
+  try:
+   s=socket.socket(family,socktype,proto)
+   s.settimeout(remaining()); s.connect(address)
+   remaining()
+   break
+  except OSError as exc:
+   if s is not None: s.close()
+   s=None; error=exc
+ if s is None:
+  remaining()
+  raise error
+ timings['connect']=time.monotonic()-start
+ if kind=='tls':
+  context=ssl.create_default_context()
+  s.settimeout(remaining())
+  s=context.wrap_socket(s,server_hostname=host)
+  remaining()
+  timings['tls']=time.monotonic()-start
+ timings['total']=time.monotonic()-start
+ print(json.dumps(timings))
 except socket.gaierror: sys.exit(6)
+except (socket.timeout,TimeoutError): sys.exit(28)
+except ssl.SSLCertVerificationError: sys.exit(60)
 except ssl.SSLError: sys.exit(35)
 except (OSError,ValueError): sys.exit(7)
+finally:
+ if s is not None: s.close()
 '''
 
 
@@ -334,6 +366,7 @@ class Store:
             self.db.execute('PRAGMA journal_mode=DELETE')
             self.db.executescript('''
             CREATE TABLE IF NOT EXISTS samples(id INTEGER PRIMARY KEY,ts REAL,payload TEXT);
+            CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts);
             CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY,probe TEXT,first_failure REAL,confirmed_at REAL,last_success REAL,recovery_first REAL,recovered_at REAL,end_reason TEXT);
             CREATE TABLE IF NOT EXISTS gaps(id INTEGER PRIMARY KEY,start REAL,end REAL,reason TEXT);
             CREATE TABLE IF NOT EXISTS auto_events(id INTEGER PRIMARY KEY,ts REAL,kind TEXT,detail TEXT);
@@ -421,8 +454,13 @@ class Store:
         n = self.config['max_samples']
         maximum = self.db.execute('SELECT COALESCE(MAX(id),0) FROM auto_events').fetchone()[0]
         self.setmeta('auto_event_id', max(self.meta('auto_event_id') or 0, maximum))
-        for table in ('samples', 'auto_events'):
-            self.db.execute(f'DELETE FROM {table} WHERE ts < ? OR id NOT IN (SELECT id FROM {table} ORDER BY id DESC LIMIT ?)', (cutoff, n))
+        # Freeze the newest-n boundary in this write transaction before deleting.
+        # SQLite 3.37 can evaluate a DELETE's self-reading subquery after its
+        # time-range deletions, incorrectly retaining older in-window samples.
+        boundary = self.db.execute('SELECT id FROM samples ORDER BY id DESC LIMIT 1 OFFSET ?', (n - 1,)).fetchone()
+        # Fewer than n rows need only time pruning; NULL disables id pruning.
+        self.db.execute('DELETE FROM samples WHERE ts < ? OR id < ?', (cutoff, boundary[0] if boundary else None))
+        self.db.execute('DELETE FROM auto_events WHERE ts < ? OR id NOT IN (SELECT id FROM auto_events ORDER BY id DESC LIMIT ?)', (cutoff, n))
         for table, column in [('incidents', 'confirmed_at'), ('gaps', 'end')]:
             condition = 'end_reason IS NOT NULL AND' if table == 'incidents' else ''
             self.db.execute(f'DELETE FROM {table} WHERE {condition} ({column} < ? OR id NOT IN (SELECT id FROM {table} ORDER BY id DESC LIMIT ?))', (cutoff, n))
