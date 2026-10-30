@@ -5,6 +5,34 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '..');
+// WCAG contrast ratios of de-emphasized text pairs, computed from live
+// computed styles so the accessibility contract is checked per scheme.
+const textContrasts = (page) => page.evaluate(() => {
+  const channel = (value) => {
+    const part = Number(value) / 255;
+    return part <= 0.04045 ? part / 12.92 : Math.pow((part + 0.055) / 1.055, 2.4);
+  };
+  const luminance = (color) => {
+    const [r, g, b] = color.match(/\d+(\.\d+)?/g).slice(0, 3).map(channel);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const pair = (element, background) => {
+    const fg = luminance(getComputedStyle(element).color);
+    const bg = luminance(getComputedStyle(background).backgroundColor);
+    return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
+  };
+  return {
+    footer: pair(document.querySelector('footer'), document.documentElement),
+    // main paints no background of its own: de-emphasized text sits on the
+    // page background (cards are always at least as strict in light mode).
+    muted: pair(document.querySelector('.muted'), document.documentElement),
+    navIdle: pair(document.querySelector('.nav:not(.active)'), document.querySelector('.sidebar'))
+  };
+});
+const assertTextContrast = async (page) => {
+  const ratios = await textContrasts(page);
+  for (const [name, value] of Object.entries(ratios)) assert.ok(value >= 4.5, `${name} contrast ${value} < 4.5`);
+};
 let mode = 'empty', requests = [], posts = [], snapshot, refreshHold = 0;
 let diagnoseView = null;
 let capabilityView = { schema_version: 1, platform: 'linux', network_mutations: false, native_desktop: false, local_egress_control: true, channel_management: true, read_only_gui: false };
@@ -118,6 +146,42 @@ const server = http.createServer((req, res) => {
     assert.equal(await page.locator('#incident-count').textContent(), '未知');
     assert.equal(await page.locator('#paths .ok').count(), 0);
     assert.match(await page.locator('#egress-active').textContent(), /未知/);
+    // Theme tokens: the light override block must actually re-skin the GUI,
+    // color-scheme must flip so native form controls follow the active theme,
+    // and the dark base must keep its exact original panel colors. Each scheme
+    // is asserted after a fresh reload: flipping prefers-color-scheme live on
+    // an already-rendered page can leave stale computed var() styles in
+    // Chromium, so a reload keeps the fixture deterministic.
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.reload();
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'dark');
+    const darkCard = await page.evaluate(() => getComputedStyle(document.querySelector('.card')).backgroundColor);
+    const darkSidebar = await page.evaluate(() => getComputedStyle(document.querySelector('.sidebar')).backgroundColor);
+    const darkNavActive = await page.evaluate(() => getComputedStyle(document.querySelector('.nav.active')).backgroundColor);
+    const darkNavActiveColor = await page.evaluate(() => getComputedStyle(document.querySelector('.nav.active')).color);
+    assert.equal(darkCard, 'rgb(21, 28, 41)');
+    assert.equal(darkNavActive, 'rgb(36, 48, 74)');
+    // The active-nav text keeps its exact original #c9d4ff tint: it is a
+    // one-off accent step (--ink-750), not the shared --ink-800 button text.
+    assert.equal(darkNavActiveColor, 'rgb(201, 212, 255)');
+    await assertTextContrast(page);
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.reload();
+    assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'light');
+    const lightCard = await page.evaluate(() => getComputedStyle(document.querySelector('.card')).backgroundColor);
+    const lightSidebar = await page.evaluate(() => getComputedStyle(document.querySelector('.sidebar')).backgroundColor);
+    const lightNavActive = await page.evaluate(() => getComputedStyle(document.querySelector('.nav.active')).backgroundColor);
+    assert.notEqual(lightCard, darkCard);
+    assert.notEqual(lightSidebar, darkSidebar);
+    assert.notEqual(lightNavActive, darkNavActive);
+    await assertTextContrast(page);
+    // Reduced-motion emulation must not break rendering of key elements.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    assert.equal(await page.locator('h1').textContent(), '网络概览');
+    assert.equal(await page.locator('.brand strong').textContent(), 'NMD');
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'no-preference' });
+    await page.reload();
+    await page.waitForFunction(() => document.querySelector('#connection').textContent.includes('尚无监控数据'));
     const refresh = async () => { await page.locator('#refresh').click(); await page.waitForFunction(() => !document.querySelector('#refresh').disabled); };
     snapshot = { schema_version: 1, generated_at: now, collector: { state: 'fresh', last_sample_at: now, interval_seconds: 30 }, samples: [
       { id: '<img src=x onerror="window.injected=true">', type: 'http', path: 'system', status: 'success', timings: { total: 0.125 }, observed_at: now },
@@ -369,6 +433,6 @@ const server = http.createServer((req, res) => {
     assert.deepEqual(errorPageRequests, []);
     await errorPage.close();
     assert.deepEqual(errors, []);
-    console.log('Dashboard browser tests passed: empty, fresh, failed paths, gaps, incidents, egress switch/delay/auto, one-click diagnose, channel subscription refresh, XSS, stale/future, HTTP/schema errors, recovery, mobile, polling, CSP.');
+    console.log('Dashboard browser tests passed: empty, fresh, failed paths, gaps, incidents, egress switch/delay/auto, one-click diagnose, channel subscription refresh, XSS, stale/future, HTTP/schema errors, recovery, mobile, polling, theme dark/light tokens, reduced motion, CSP.');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => server.close());
