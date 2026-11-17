@@ -88,7 +88,9 @@ rc 不是 0 时，传输不算完成。HTTP 200 不是 App 登录或聊天通过
 | 1 | `scripts/macos_coexist.py` 的规则、探针、代理和 status 白名单 | 仓库实现。不改网络 |
 | 2 | 只读适配：把完整 stdout 交给 `normalize_tailscale_status` | 已由 `scripts/macos_readonly.py` 接入。不在解析前按输出上限切片 |
 | 3 | 显式打开的 macOS 采样字段，默认关闭 | 已接入。`macos_readonly.enabled` 默认为 false |
-| 4 | 切网或回退控制器 | 不在产品里。隔离目录的启动器不是本仓库 |
+| 4 | 配置生成与启动前快照 | 已接入：`scripts/macos_prepare.py`（Phase A）。离线生成 + 只读快照；不启动进程、不改网络、不用 sudo |
+| 5 | 切网或回退控制器 | 已接入：`scripts/macos_takeover.py`（Phase B）。sudo 前台、绝对截止、幂等回退；未实机运行 |
+| 6 | 常驻守护与开机自启 | 已接入：`scripts/nmd_daemon.py`（Phase C）。root 管理器 + 用户 daemon、无绝对截止、健康/panic 回退、面板归属 daemon；未实机运行 |
 
 现有采集器 `scripts/nmd_monitor.py` 的 `_run` 在命令输出超过 65536 字节时返回 `output_too_large` 和空正文，不会把截断前缀解析成健康。Tailscale status 另有一条有界读取，上限是解析器的 1 MiB；超过上限或读到一半时丢掉正文，不解析前缀。仓库里没有先切 2000 字节再解析 Tailscale JSON 的实现。Linux 的 `local-setup.sh` 把完整 JSON 交给解析器，这次不改它。
 
@@ -181,13 +183,73 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 - `system_proxy` 同时带 `sources.scutil` 和 `sources.networksetup`。`disabled_saved_address_is_fault` 为 false。`bypass_reset`、`auto_disable`、`monitoring_prevents_reenable` 为 false。已关闭但保存的本机地址在 `disabled_saved`。失效的已启用代理是高优先级 `dead_proxy`，不能被 Tailscale 连通结果抵消。
 - `vps_tcp` 不保存主机地址，只保存端口、地址类别和指纹。未配置是 `not_configured`。单次 TCP 成功不等于业务稳定。
 
-第二阶段仍未实现，这里只留清单：配置生成、启动前快照、独立 watchdog、幂等回退、切网、开机自启。
+原第二阶段清单至此全部落地：开机自启已由常驻 daemon 提供（`scripts/nmd_daemon.py`，默认关闭、显式 `nmd macos daemon install` 安装）；配置生成与启动前快照由 `scripts/macos_prepare.py` 提供（离线与只读），单次有界接管由 `scripts/macos_takeover.py` 提供（sudo 前台、绝对截止），常驻接管与面板归属由 daemon 提供（无绝对截止，健康驱动回退与 panic 恢复，策略见 `DAEMON_POLICY`）。daemon 代码同样没有在实机运行。
 
 Linux 的 `config.yaml`、默认采集命令和 `local-setup.sh` 不改。Windows 仍只做原来的检查，不把这套 macOS 命令搬过去。此次新代码没有在实机运行。过夜 23 秒窗口的根因未定。
 
+## 配置生成（Phase A）
+
+`scripts/macos_prepare.py` 的 `config` 子命令从实验 profile 加用户输入离线生成一份 mihomo 可加载的 YAML。它不跑 `mihomo -t`（CI 没有 mihomo 二进制；实机 `-t` 是后续阶段步骤），校验全部离线完成：复用 `macos_coexist` 的 `validate_experiment_profile`、`validate_rule_order`、`insert_overseas_domain_rules`、`find_hardcoded_utun` 和 `mihomo_would_load`。
+
+- 输入：profile（默认 `examples/macos-mihomo-coexist.experiment.json`）+ inputs JSON（`server`/`port`，可选 `proxy_name`）。`server` 只接受 Tailnet 字面 IP（100.64.0.0/10 或 fd7a:115c:a1e0::/48）或恰好是文档占位 `203.0.113.20`；占位与真实值混用报错；端口 22 拒绝。
+- 相对 Linux `config.yaml` 的 macOS 适配（`validate_document` 逐条断言）：删 `iproute2-*`、`device`、代理 `interface-name`、`mixed-port`/`external-controller`、文档占位网段 DIRECT、`PROCESS-NAME,tailscaled` 与 Ubuntu 联网检测域名；TUN 加 `dns-mode: native`（mihomo ≥ 1.19.33，macOS 默认 disabled 故显式写明）；`nameserver-policy` 不绑定接口。
+- 真实地址永不进仓库：`--out` 拒绝仓库树内的路径，父目录 0700、文件 0600 原子写；仓库里只有占位版 `examples/macos-mihomo-takeover.inputs.example.json` 与黄金文件 `examples/macos-mihomo-takeover.example.yaml`（用 `--stdout` 刷新，字节级比对入测试）。输出确定性：无时间戳、固定键序。
+
+```bash
+PYTHONPATH=scripts python3 scripts/macos_prepare.py config \
+  --inputs examples/macos-mihomo-takeover.inputs.example.json --stdout
+```
+
+## 启动前快照（Phase A）
+
+`snapshot` 子命令按固定顺序只读采集系统状态，为后续幂等回退留证据：`netstat -rn -f inet/inet6`、`scutil --dns`、`scutil --proxy`、`ps -axo pid=,comm=`、`networksetup -listallnetworkservices` + 活跃服务（Wi-Fi 优先，≤8，跳过带星号）的 `-getdnsservers`、`tailscale status --json`，以及 `tailscale debug prefs`（ExitNodeID/ExitNodeIP/CorpDNS/RouteAll/ExitNodeAllowLANAccess/WantRunning——macOS 侧首个 prefs 读取，只读）。全部 argv 过本模块白名单后经 `macos_readonly.bounded_run` 执行；写 flag 与 `tailscale set` 在进程启动前就被拒绝。
+
+- 快照文件保留真实值（exit node id、解析器、网关、代理端点），写在默认 `~/.local/state/nmd-monitor/`（尊重绝对 XDG_STATE_HOME；与来源注册表同一私有信任域）的 `pre-start-<UTC时间戳>.json`，目录 0700、文件 0600 原子写；检查与写入都作用在解析后的真实路径上，符号链接无法把文件重定向进仓库。
+- stdout 只输出 `summarize_snapshot` 的脱敏视图：各段 status、计数、布尔和 exit node id 的 sha256 指纹，不回显任何地址。
+- `takeover_ready` 记录三个前置判断：scutil 无 198.18、无 mihomo 进程、是否选定 exit node；缺哪段读不到就进 notes，不猜。
+- 后续阶段的回退只消费这份文件：复验 scutil 无 198.18 后按 prefs 恢复 exit node / allow-lan / accept-dns，按 services 恢复网卡 DNS（空列表即 Automatic）；系统代理与 bypass 始终只读不回写。同秒重复回退的幂等风险继续由回退约束承担。
+- 非 macOS 平台返回 `not_applicable` 且零命令。新的 config/snapshot 代码没有在实机运行。
+
+```bash
+PYTHONPATH=scripts python3 scripts/macos_prepare.py snapshot [--state-dir DIR]
+```
+
+## 常驻守护（Phase C）
+
+`scripts/nmd_daemon.py` 把接管做成 Paseo 式常驻守护：daemon 拥有状态与本地
+API，UI 全是薄客户端。两个进程：root 管理器（`/Library/LaunchDaemons`，
+launchd KeepAlive，持有 `/var/run/nmd-daemon.sock`，root:admin 0660）监督
+接管——**无绝对截止**，替代语义是健康驱动回退（连续关键故障周期，默认 3，
+可配）+ panic 恢复（mihomo 退出立即回退）+ 手动停止（IPC `takeover.stop`，
+admin 组可用；面板按钮同路经）+ 开机策略（`daemon.json` 的 `on_boot`，默认
+关；同 boot 的 KeepAlive 重启永不自动续接，防振荡）。用户 daemon（登录
+LaunchAgent）监督采集线程（配置变更即重载）并常驻面板（复用
+`DashboardServer`）；桌面壳经既有复用路径连接，不再 spawn。每次接管前——
+包括开机——**重新快照**，永不跨会话恢复；root 启动时先按会话文件回收上次
+的残留（phase=active → 回退）。策略清单见 `macos_coexist.DAEMON_POLICY`；
+单次路径的 `ROLLBACK_POLICY` 不变，两者互斥靠既有 preflight 双向失败关闭。
+安装/卸载/生命周期：`nmd macos daemon install|uninstall|start|stop|status|
+takeover-start`（收据独立 `daemonReceipt`，sudo 只用于 root plist 与
+launchctl；面板只能停接管，启动需 `takeover-start` 的 uid-0 对端）。示例
+配置 `examples/macos-daemon.json`（占位地址，install/start 拒绝占位）。
+daemon 代码没有在实机运行。
+
+## 接管控制器（Phase B）
+
+`scripts/macos_takeover.py` 把上面的实验落成仓库内的 sudo 前台控制器，经 `sudo nmd macos takeover|rollback` 或直接 `sudo python3 scripts/macos_takeover.py …` 调用（非 root 自动把自身交还 sudo 重跑）。变更面是封闭集合，逐一在 `mutating_allowlisted` 里把关后才执行：`tailscale set` 仅限 `--exit-node*`/`--exit-node-allow-lan-access`/`--accept-dns=true|false`，`networksetup -setdnsservers`，以及对自己这台 mihomo 的 `-t` 校验与 `-f` 启动；系统代理与 bypass 永不触碰。
+
+一次 takeover 的顺序：生成配置并写入私有 state 目录 → `mihomo -t` 实机校验（失败即止，零变更）→ Phase A 快照与前置断言（scutil 已无 198.18、无 mihomo 进程）→ 清 exit node → 启动自有进程组 → 就绪轮询（native DNS 登记）→ watchdog（20 秒周期：Tailscale status + 经系统路径对 VPS SOCKS 的 TCP；任一关键检查失败的周期记一次故障，连续 3 个故障周期回退；全过的周期重置计数）→ STOP / 到期 / 故障阈任一触发回退。绝对截止默认 10 分钟、上限 8 小时、到期不续期；Ctrl-C（SIGINT/SIGTERM）即回退。回退幂等：flock 序列化同秒重复回退，每步先读现状一致即跳过；只回收自己启动的进程组；scutil 仍残留 198.18 时拒绝恢复并报 `rollback_blocked_dirty_dns`；快照读不到 prefs 时不动 exit node（宁可留下现状也不猜空值）。运行记录与心跳写入同一 state 目录（`takeover-*.json`、`watchdog-heartbeat`）。
+
+```bash
+sudo nmd macos takeover --inputs /path/to/inputs.json --minutes 10
+sudo nmd macos rollback            # 手动幂等回退，读最新快照
+```
+
+控制器代码没有在实机运行：上面的顺序有离线测试逐路径覆盖（含停止、到期、三个故障周期、就绪超时、进程早退、前置失败与各类回退），真实机器上的首次运行仍按上文的实机验收边界对待。
+
 ## 回退约束
 
-本仓库没有实验启动器，这次也不把风险网络控制器做进产品。下面只是以后若有独立实验工具时必须满足的清单；`implemented_in_this_repository` 为 false，校验函数不会快照、启动或回退。
+Phase B 起，`scripts/macos_takeover.py` 把下面的清单实现为 sudo 前台控制器，`implemented_in_this_repository` 已为 true。清单本身不变，控制器同样未在实机运行：
 
 - 先做快照，独立 watchdog 确认存活之后才切网
 - 绝对截止时间。短测 10 分钟，过夜最长 8 小时，到期不续期
