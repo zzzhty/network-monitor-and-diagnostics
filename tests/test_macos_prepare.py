@@ -189,12 +189,16 @@ class ConfigNegativeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mod.validate_inputs(value)
 
-    def test_placeholder_and_real_values_may_not_be_mixed(self):
-        for value in ({"server": macos_coexist.PLACEHOLDER_SOCKS_HOST, "port": 1081},
-                      {"server": "100.64.0.8", "port": macos_coexist.PLACEHOLDER_SOCKS_PORT}):
-            with self.subTest(value=value):
-                with self.assertRaises(ValueError):
-                    mod.validate_inputs(value)
+    def test_placeholder_pairing_and_real_standard_port(self):
+        # The placeholder server pins the example pair; a real tailnet server
+        # may use any valid port, including the standard SOCKS 1080.
+        with self.assertRaisesRegex(ValueError, "placeholder_server_requires"):
+            mod.validate_inputs({"server": macos_coexist.PLACEHOLDER_SOCKS_HOST, "port": 1081})
+        self.assertEqual(
+            mod.validate_inputs({"server": "100.64.0.8",
+                                 "port": macos_coexist.PLACEHOLDER_SOCKS_PORT}),
+            {"proxy_name": "VPS", "server": "100.64.0.8",
+             "port": macos_coexist.PLACEHOLDER_SOCKS_PORT})
 
     def test_invalid_profile_is_rejected_before_any_document(self):
         broken = json.loads(json.dumps(PROFILE))
@@ -296,13 +300,166 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(snapshot["routes"]["inet"]["tailnet"], {"interface": "utun7", "status": "observed"})
         self.assertEqual(snapshot["processes"]["mihomo"], [{"pid": 456, "comm": "mihomo"}])
         self.assertFalse(snapshot["takeover_ready"]["mihomo_absent"])
+        self.assertNotIn("ps_unavailable", snapshot["takeover_ready"]["notes"])
+        self.assertTrue(mod.summarize_snapshot(snapshot)["mihomo_running"])
         self.assertTrue(snapshot["takeover_ready"]["exit_node_selected"])
+
+    def test_observed_empty_ps_means_mihomo_is_absent(self):
+        table = fixtures()
+        table[("/bin/ps", "-axo", "pid=,comm=")] = (0, "  1 /sbin/launchd\n", None)
+        snapshot = self.build(table)
+        self.assertEqual(snapshot["processes"]["mihomo"], [])
+        self.assertTrue(snapshot["takeover_ready"]["mihomo_absent"])
+        self.assertNotIn("ps_unavailable", snapshot["takeover_ready"]["notes"])
+        self.assertFalse(mod.summarize_snapshot(snapshot)["mihomo_running"])
+
+    def test_failed_ps_is_unknown_and_names_the_cause_without_the_listing(self):
+        cases = (
+            ((None, "UNIQUE_PS_LISTING_TOKEN", "output_too_large"), "ps_output_too_large"),
+            ((None, "UNIQUE_PS_LISTING_TOKEN", "timeout"), "ps_timeout"),
+            ((2, "UNIQUE_PS_LISTING_TOKEN", None), "ps_command_failed"),
+            ((0, "UNIQUE_PS_LISTING_TOKEN", "command_failed"), "ps_command_failed"),
+            ((0, "UNIQUE_PS_LISTING_TOKEN", "invalid_text"), "ps_invalid_text"),
+            ((None, "UNIQUE_PS_LISTING_TOKEN", "tool_missing"), None),
+        )
+        for result, specific in cases:
+            with self.subTest(error=result[2], code=result[0]):
+                table = fixtures()
+                table[("/bin/ps", "-axo", "pid=,comm=")] = result
+                snapshot = self.build(table)
+                ready = snapshot["takeover_ready"]
+                encoded = json.dumps(snapshot)
+                self.assertIsNone(ready["mihomo_absent"])
+                self.assertIn("ps_unavailable", ready["notes"])
+                if specific is None:
+                    self.assertFalse(any(note != "ps_unavailable" and note.startswith("ps_")
+                                         for note in ready["notes"]))
+                else:
+                    self.assertIn(specific, ready["notes"])
+                self.assertEqual(snapshot["processes"]["mihomo"], [])
+                self.assertIsNone(mod.summarize_snapshot(snapshot)["mihomo_running"])
+                self.assertNotIn("UNIQUE_PS_LISTING_TOKEN", encoded)
+                self.assertIsNot(ready["mihomo_absent"], True)
+
+    def test_ps_past_64kib_keeps_full_path_matches_and_drops_the_listing(self):
+        marker = "UNIQUE_PS_LISTING_TOKEN"
+        filler = f"  1000 /System/Library/PrivateFrameworks/{marker}/helper\n"
+        repeats = (65536 // len(filler.encode())) + 2
+        text = filler * repeats
+        text += "  77 /usr/local/libexec/mihomo-helper\n"
+        text += "    88 /usr/libexec/mihomo\n"
+        text += "  90 /Library/SystemExtensions/tailscaled.systemextension/tailscaled\n"
+        self.assertGreater(len(text.encode()), 65536)
+        self.assertLess(len(text.encode()), mod._PS_SNAPSHOT_LIMIT)
+        table = fixtures()
+        table[("/bin/ps", "-axo", "pid=,comm=")] = (0, text, None)
+        snapshot = self.build(table)
+        ready = snapshot["takeover_ready"]
+        self.assertFalse(ready["mihomo_absent"])
+        self.assertNotIn("ps_unavailable", ready["notes"])
+        self.assertEqual(snapshot["processes"]["mihomo"], [{"pid": 88, "comm": "mihomo"}])
+        self.assertEqual(snapshot["processes"]["tailscale"], [{"pid": 90, "comm": "tailscaled"}])
+        self.assertEqual(snapshot["commands"][4], ["/bin/ps", "-axo", "pid=,comm="])
+        self.assertNotIn("-u", snapshot["commands"][4])
+        self.assertNotIn("-c", snapshot["commands"][4])
+        self.assertTrue(mod.summarize_snapshot(snapshot)["mihomo_running"])
+        self.assertNotIn(marker, json.dumps(snapshot))
+        self.assertNotIn("/usr/libexec/mihomo", json.dumps(snapshot))
+
+    def test_snapshot_ps_bound_keeps_a_busy_mac_table_and_drops_past_the_cap(self):
+        self.assertGreaterEqual(mod._PS_SNAPSHOT_LIMIT, 78965)
+        self.assertEqual(mod._PS_SNAPSHOT_LIMIT, 1024 * 1024)
+        self.assertLessEqual(mod._PS_SNAPSHOT_LIMIT, macos_readonly._PARSE_LIMIT)
+        self.assertEqual(mod._limit_for(("/bin/ps", "-axo", "pid=,comm=")), mod._PS_SNAPSHOT_LIMIT)
+        self.assertEqual(mod._limit_for(("/usr/sbin/netstat", "-rn", "-f", "inet")), mod._FIXED_LIMIT)
+        self.assertEqual(mod._limit_for(("/bin/ps", "-p", "42", "-o", "lstart=,args=")), mod._FIXED_LIMIT)
+        self.assertEqual(mod._FIXED_LIMIT, 65536)
+        with patch.object(macos_readonly, "bounded_run", return_value=(0, b"  1 /sbin/launchd\n", None)) as run:
+            code, text, error = mod.execute(["/bin/ps", "-axo", "pid=,comm="], 2)
+        self.assertEqual((code, error, text), (0, None, "  1 /sbin/launchd\n"))
+        self.assertEqual(run.call_args.args[2], mod._PS_SNAPSHOT_LIMIT)
+        script = "import sys; sys.stdout.buffer.write(b'A'*int(sys.argv[1]))"
+        code, data, error = macos_readonly.bounded_run(
+            [sys.executable, "-c", script, "78965"], 5, mod._PS_SNAPSHOT_LIMIT)
+        self.assertEqual((code, error, len(data)), (0, None, 78965))
+        code, data, error = macos_readonly.bounded_run(
+            [sys.executable, "-c", script, str(mod._PS_SNAPSHOT_LIMIT + 1)],
+            5, mod._PS_SNAPSHOT_LIMIT)
+        self.assertEqual((code, data, error), (None, b"", "output_too_large"))
+
+    def test_non_utf8_ps_is_invalid_text_and_does_not_return_the_bytes(self):
+        blob = b"  1 /sbin/launchd\n  9 /\xff\n  8 /usr/local/bin/mihomo\n"
+        with patch.object(macos_readonly, "bounded_run", return_value=(0, blob, None)):
+            code, text, error = mod.execute(["/bin/ps", "-axo", "pid=,comm="], 2)
+        self.assertEqual((code, text, error), (0, "", "invalid_text"))
+        table = fixtures()
+        table[("/bin/ps", "-axo", "pid=,comm=")] = (code, text, error)
+        snapshot = self.build(table)
+        self.assertIsNone(snapshot["takeover_ready"]["mihomo_absent"])
+        self.assertIn("ps_invalid_text", snapshot["takeover_ready"]["notes"])
+        self.assertEqual(snapshot["processes"]["mihomo"], [])
+        self.assertNotIn("/usr/local/bin/mihomo", json.dumps(snapshot))
 
     def test_services_wire_first_starred_skipped_automatic_empty(self):
         services = self.build()["dns"]["services"]
         self.assertEqual([row["service"] for row in services], ["Wi-Fi", "Thunderbolt Ethernet"])
         self.assertEqual(services[0]["dnsservers"], [])
         self.assertEqual(services[1]["dnsservers"], ["192.0.2.53"])
+
+    def test_exit_node_cli_prefers_the_peer_ip_over_the_stable_id(self):
+        stable = "n292kg92CNTRL"
+        prefs = {"status": "observed", "ExitNodeID": stable, "ExitNodeIP": None}
+        status = {
+            "MagicDNSSuffix": "example.ts.net.",
+            "Peer": {"k": {
+                "ID": stable,
+                "DNSName": "pinned-exit.example.ts.net.",
+                "HostName": "do-not-hardcode",
+                "TailscaleIPs": ["fd7a:115c:a1e0::2", "100.64.0.2"],
+                "ExitNodeOption": True,
+            }},
+        }
+        self.assertEqual(mod.exit_node_cli_value(prefs, status), "100.64.0.2")
+        nameless = json.loads(json.dumps(status))
+        nameless["Peer"]["k"]["TailscaleIPs"] = []
+        self.assertEqual(mod.exit_node_cli_value(prefs, nameless), "pinned-exit")
+        same_name = json.loads(json.dumps(nameless))
+        same_name["Peer"]["k"]["DNSName"] = stable + ".example.ts.net."
+        self.assertIsNone(mod.exit_node_cli_value(prefs, same_name))
+        self.assertIsNone(mod.exit_node_cli_value(prefs, {"Peer": {}}))
+        not_advertising = json.loads(json.dumps(status))
+        not_advertising["Peer"]["k"]["ExitNodeOption"] = False
+        self.assertIsNone(mod.exit_node_cli_value(prefs, not_advertising))
+        self.assertEqual(mod.exit_node_cli_value(
+            {"ExitNodeID": stable, "ExitNodeIP": "100.64.0.9"}, None), "100.64.0.9")
+        self.assertFalse(mod.cli_exit_token_allowed("auto:any"))
+        self.assertFalse(mod.cli_exit_token_allowed("nodekey:abc"))
+        self.assertTrue(mod.cli_exit_token_allowed("100.64.0.2"))
+        self.assertTrue(mod.cli_exit_token_allowed(""))
+
+    def test_snapshot_records_the_cli_target_and_the_summary_hides_it(self):
+        stable = "n292kg92CNTRL"
+        table = fixtures(prefs_text=json.dumps({
+            "ExitNodeID": stable, "ExitNodeIP": "", "CorpDNS": True,
+            "RouteAll": False, "ExitNodeAllowLANAccess": False, "WantRunning": True,
+        }))
+        table[(TAILSCALE, "status", "--json")] = (0, json.dumps({
+            "BackendState": "Running", "Self": {"Online": True, "HostName": "hidden-host"},
+            "MagicDNSSuffix": "example.ts.net.",
+            "Peer": {"k": {
+                "ID": stable, "Online": True, "ExitNodeOption": True,
+                "DNSName": "pinned-exit.example.ts.net.",
+                "HostName": "pinned-exit", "TailscaleIPs": ["100.64.0.2"],
+            }},
+        }), None)
+        snapshot = self.build(table)
+        self.assertEqual(snapshot["tailscale"]["exit_node_cli"], "100.64.0.2")
+        self.assertEqual(snapshot["tailscale"]["prefs"]["ExitNodeID"], stable)
+        summary = mod.summarize_snapshot(snapshot)
+        blob = json.dumps(summary)
+        self.assertNotIn("100.64.0.2", blob)
+        self.assertNotIn("pinned-exit", blob)
+        self.assertNotIn(stable, blob)
 
     def test_invalid_prefs_json_is_unavailable_and_noted(self):
         snapshot = self.build(fixtures(prefs_text="{not json"))

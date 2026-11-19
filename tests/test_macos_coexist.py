@@ -402,6 +402,10 @@ class EvidenceBoundaryTests(unittest.TestCase):
         # re-takes-over after a rollback and the panel cannot start one.
         self.assertFalse(m.DAEMON_POLICY["absolute_deadline"])
         self.assertFalse(m.DAEMON_POLICY["auto_retry_after_rollback"])
+        self.assertTrue(m.DAEMON_POLICY["retries_incomplete_rollback"])
+        self.assertTrue(m.DAEMON_POLICY["vps_tcp_is_critical_health_check"])
+        self.assertTrue(m.DAEMON_POLICY["independent_rollback_stops_recorded_mihomo"])
+        self.assertTrue(m.DAEMON_POLICY["startup_validation_confined_to_workdir"])
         self.assertFalse(m.DAEMON_POLICY["panel_may_start_takeover"])
         self.assertTrue(m.DAEMON_POLICY["snapshot_before_every_start_including_boot"])
         self.assertEqual(m.ROLLBACK_POLICY["short_test_minutes"], 10)
@@ -409,6 +413,11 @@ class EvidenceBoundaryTests(unittest.TestCase):
         self.assertFalse(m.ROLLBACK_POLICY["renew_deadline"])
         self.assertEqual(m.ROLLBACK_POLICY["consecutive_critical_failures_before_rollback"], 3)
         self.assertFalse(m.ROLLBACK_POLICY["guarantees_restore_if_watchdog_and_sampler_die"])
+        self.assertFalse(m.ROLLBACK_POLICY["guarantees_restore_if_watchdog_dies"])
+        self.assertTrue(m.ROLLBACK_POLICY["sleep_wake_revalidates_or_restores"])
+        self.assertFalse(m.UNVERIFIED_CLAIMS["sleep_wake_verified"])
+        self.assertTrue(m.DAEMON_POLICY["sleep_wake_revalidates_or_restores"])
+        self.assertTrue(m.DAEMON_POLICY["wake_does_not_start_takeover"])
         self.assertFalse(m.WATCHDOG_UNHEALTHY_OBSERVATION["required_fix"])
         self.assertFalse(m.WATCHDOG_UNHEALTHY_OBSERVATION["logic_conflict_established"])
         for key, flipped in (
@@ -417,6 +426,7 @@ class EvidenceBoundaryTests(unittest.TestCase):
             ("changes_bypass", True),
             ("consecutive_critical_failures_before_rollback", 1),
             ("guarantees_restore_if_watchdog_and_sampler_die", True),
+            ("guarantees_restore_if_watchdog_dies", True),
             ("requires_watchdog_unhealthy_logic_change", True),
         ):
             policy = dict(m.ROLLBACK_POLICY)

@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 import macos_coexist
 import nmd_daemon as d
-from test_macos_takeover import FakeProcess, Table, TS, MIHOMO
+from test_macos_takeover import EXIT_IP, FakeProcess, MIHOMO, PINNED_IP, Table, TS
 
 CONFIG = {"schema_version": 1, "dashboard": {"port": 8765},
           "takeover": {"inputs": {"proxy_name": "VPS", "server": "fd7a:115c:a1e0::abcd",
@@ -31,14 +31,19 @@ CONFIG = {"schema_version": 1, "dashboard": {"port": 8765},
                        "critical_failures": 3, "mihomo_path": MIHOMO, "state_dir": None}}
 
 
-def make_supervisor(state, table, config=None, *, on_boot=False, boottime=lambda: 111):
+def make_supervisor(state, table, config=None, *, on_boot=False, boottime=lambda: 111,
+                    validator=None, geodata_dir=None, wall=None):
     config = json.loads(json.dumps(config or CONFIG))
     config["takeover"]["on_boot"] = on_boot
     return d.RootSupervisor(
         config, state, runner=table.runner, mutator=table.mutator,
         spawner=table.spawner, tcp=table.tcp, exists=lambda path: path == TS,
-        sleep=table.sleep, now=lambda: table.clock, boottime=boottime,
-        socket_path=Path(state) / "nmd.sock")
+        sleep=table.sleep, now=lambda: table.clock,
+        wall=wall if wall is not None else (lambda: table.clock),
+        boottime=boottime,
+        socket_path=Path(state) / "nmd.sock",
+        validator=validator or (lambda mihomo, config_path, work_dir: (True, "")),
+        geodata_dir=geodata_dir)
 
 
 class ConfigTests(unittest.TestCase):
@@ -101,6 +106,32 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(d.DaemonError):
                 d.load_daemon_config(path)
 
+    def test_symlink_config_and_shared_parent_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real = base / "daemon.json"
+            d.write_daemon_config(real, CONFIG)
+            link = base / "linked.json"
+            link.symlink_to(real)
+            with self.assertRaisesRegex(d.DaemonError, "config_not_regular"):
+                d.load_daemon_config(link)
+            os.chmod(base, 0o755)
+            self.assertEqual(d.load_daemon_config(real)["schema_version"], 1)
+            os.chmod(base, 0o777)
+            with self.assertRaisesRegex(d.DaemonError, "config_group_or_world_writable"):
+                d.load_daemon_config(real)
+            os.chmod(base, 0o755)
+            real_dir = base / "real"
+            real_dir.mkdir(mode=0o755)
+            moved = real_dir / "daemon.json"
+            real.replace(moved)
+            link = base / "via"
+            link.symlink_to(real_dir, target_is_directory=True)
+            with self.assertRaisesRegex(d.DaemonError, "config_not_regular"):
+                d.load_daemon_config(link / "daemon.json")
+            self.assertEqual(d.load_daemon_config(moved)["schema_version"], 1)
+            self.assertIn("schema_version", moved.read_text(encoding="utf-8"))
+
 
 class IPCTests(unittest.TestCase):
     def serve(self, dispatch, peer):
@@ -150,6 +181,44 @@ class IPCTests(unittest.TestCase):
         with self.assertRaises(d.DaemonError):
             d.DaemonIPCClient(self.socket_path / "missing.sock").status()
 
+    def test_peer_uid_reads_the_connected_process(self):
+        seen = []
+
+        def dispatch(message, uid):
+            seen.append(uid)
+            return {"uid": uid}
+
+        server = d.DaemonIPCServer(self.socket_path, dispatch, group=None,
+                                   peer_uid_fn=d.peer_uid)
+        server.bind()
+        stop = threading.Event()
+        thread = threading.Thread(target=server.serve_forever, args=(stop,), daemon=True)
+        thread.start()
+        self.addCleanup(stop.set)
+        self.addCleanup(server.close)
+        time.sleep(0.05)
+        reply = d.DaemonIPCClient(self.socket_path).status()
+        self.assertEqual(reply["uid"], os.getuid())
+        self.assertEqual(seen, [os.getuid()])
+
+    def test_darwin_xucred_uid_is_not_a_twelve_byte_triple(self):
+        import struct
+        data = struct.pack("@Ii", 0, 501) + b"\x00" * 64
+        self.assertEqual(d._uid_from_cred("darwin", data), 501)
+        self.assertEqual(d._uid_from_cred("darwin", struct.pack("@Ii", 0, 0)), 0)
+        # The first int is the version. A buffer whose first int is a uid must
+        # not be accepted as that uid.
+        self.assertEqual(d._uid_from_cred("darwin", struct.pack("@iii", 501, 0, 0)), -1)
+        self.assertEqual(d._uid_from_cred("darwin", b"\x00" * 4), -1)
+        self.assertEqual(d._uid_from_cred("linux", struct.pack("@iii", 9, 501, 20)), 501)
+
+    def test_regular_file_at_the_socket_path_is_kept(self):
+        self.socket_path.write_text("keep", encoding="utf-8")
+        server = d.DaemonIPCServer(self.socket_path, lambda message, uid: {}, group=None)
+        with self.assertRaises(d.DaemonError):
+            server.bind()
+        self.assertEqual(self.socket_path.read_text(encoding="utf-8"), "keep")
+
 
 class SupervisorTests(unittest.TestCase):
     def setUp(self):
@@ -188,6 +257,50 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(sup.mutations, [])
         self.assertNotEqual(sup.status()["phase"], d.PHASE_ACTIVE)
 
+    def test_failed_validation_reports_the_stage_and_detail(self):
+        table = Table()
+        sup = make_supervisor(self.state, table,
+                              validator=lambda m, c, w: (False, "geodata not found"))
+        result = sup.dispatch({"cmd": "takeover.start"}, 0)
+        self.assertEqual(result["error"], "mihomo_t_failed")
+        self.assertEqual(result["detail"], "geodata not found")
+        self.assertEqual(result["geodata_staged"], [])
+        records = json.loads(sorted(self.state.glob("takeover-*.json"))[-1]
+                             .read_text(encoding="utf-8"))
+        self.assertEqual(records["result"], "mihomo_t_failed")
+        self.assertEqual(records["detail"], "geodata not found")
+        self.assertEqual(sup.mutations, [])
+
+    def test_geodata_is_staged_from_the_local_mihomo_dir(self):
+        geodata = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(geodata, ignore_errors=True))
+        (geodata / "geoip.metadb").write_bytes(b"geoip")
+        (geodata / "geosite.dat").write_bytes(b"geosite")
+        table = Table(dns_dirty_window=(1, 10 ** 9))
+        seen = {}
+
+        def validator(mihomo, config_path, work_dir):
+            seen["work_dir"] = str(work_dir)
+            return True, ""
+
+        sup = make_supervisor(self.state, table, validator=validator, geodata_dir=geodata)
+        result = sup.dispatch({"cmd": "takeover.start"}, 0)
+        self.assertEqual(result["result"], "takeover_active")
+        staged_dir = Path(seen["work_dir"])
+        self.assertEqual((staged_dir / "geoip.metadb").read_bytes(), b"geoip")
+        self.assertEqual((staged_dir / "geosite.dat").read_bytes(), b"geosite")
+        self.assertIn("geoip.metadb", result.get("geodata_staged", []))
+
+    def test_exit_node_clear_failure_reports_the_stage(self):
+        table = Table(fail_mutations=(((2, "--exit-node="),),))
+        sup = make_supervisor(self.state, table)
+        result = sup.dispatch({"cmd": "takeover.start"}, 0)
+        self.assertEqual(result["error"], "exit_node_clear_failed")
+        self.assertEqual(sup.mutations, [])
+        records = json.loads(sorted(self.state.glob("takeover-*.json"))[-1]
+                             .read_text(encoding="utf-8"))
+        self.assertEqual(records["result"], "exit_node_clear_failed")
+
     def test_health_failures_rollback_without_auto_retry(self):
         table = Table(dns_dirty_window=(1, 40), tcp_ok=False)
         sup = make_supervisor(self.state, table)
@@ -196,13 +309,32 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(sup.status()["failures"], 1)
         self.assertTrue(sup._watchdog_once())  # cycle 2
         self.assertEqual(sup.status()["failures"], 2)
+        table.dns_dirty_window = (1, 1)  # native DNS already gone, restore can finish
         self.assertFalse(sup._watchdog_once())  # cycle 3 → rollback
         status = sup.status()
         self.assertEqual((status["phase"], status["result"]),
                          (d.PHASE_ROLLED_BACK, "critical_failures"))
-        # No auto-retry: further cycles stay quiet, and a manual start works.
+        # No auto-retry of the takeover: further cycles stay quiet.
         self.assertTrue(sup._watchdog_once())
         self.assertEqual(sup.status()["phase"], d.PHASE_ROLLED_BACK)
+        self.assertFalse(sup.status()["takeover_active"])
+
+    def test_dirty_dns_stays_needs_rollback_until_a_later_retry(self):
+        table = Table(dns_dirty_window=(1, 40), tcp_ok=False)
+        sup = make_supervisor(self.state, table)
+        self.assertEqual(sup.start_takeover()["result"], "takeover_active")
+        sup._watchdog_once()
+        sup._watchdog_once()
+        self.assertFalse(sup._watchdog_once())
+        self.assertEqual(sup.status()["phase"], d.PHASE_NEEDS_ROLLBACK)
+        self.assertEqual(sup.status()["result"], "critical_failures")
+        self.assertEqual(sup.start_takeover(), {"error": "rollback_pending"})
+        self.assertFalse(sup._retry_rollback())
+        self.assertEqual(sup.status()["phase"], d.PHASE_NEEDS_ROLLBACK)
+        self.assertFalse(sup.status()["takeover_active"])
+        self.assertTrue(sup._retry_rollback())
+        self.assertEqual(sup.status()["phase"], d.PHASE_ROLLED_BACK)
+        self.assertFalse(sup.status()["takeover_active"])
 
     def test_a_passing_cycle_resets_the_failure_streak(self):
         table = Table(dns_dirty_window=(1, 10 ** 9))
@@ -225,6 +357,7 @@ class SupervisorTests(unittest.TestCase):
         sup = make_supervisor(self.state, table)
         sup.start_takeover()
         table.process_alive = False
+        table.dns_dirty_window = (1, 1)  # process stopped: native DNS cleared
         self.assertFalse(sup._watchdog_once())
         self.assertEqual(sup.status()["result"], "mihomo_exited")
         self.assertEqual(sup.status()["phase"], d.PHASE_ROLLED_BACK)
@@ -251,6 +384,29 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(sup.dispatch({"cmd": "takeover.start"}, 501),
                          {"error": "not_authorized"})
         self.assertEqual(sup.dispatch({"cmd": "nonsense"}, 0), {"error": "invalid_command"})
+        self.assertEqual(sup.dispatch({"cmd": "status", "path": "/etc/passwd"}, 0),
+                         {"error": "invalid_command"})
+        self.assertEqual(sup.dispatch({"cmd": 1}, 0), {"error": "invalid_command"})
+
+    def test_takeover_stop_cli_relay_matches_the_panel_action(self):
+        table = Table(dns_dirty_window=(1, 10 ** 9))
+        sup = make_supervisor(self.state, table)
+        # Start as the root peer would (uid 0); the socket below only carries
+        # the stop relay, which any admin-group peer may send — like the panel.
+        self.assertEqual(sup.dispatch({"cmd": "takeover.start"}, 0)["result"],
+                         "takeover_active")
+        server = d.DaemonIPCServer(
+            self.state / "cli.sock", sup.dispatch, group=None).bind()
+        self.addCleanup(server.close)
+        stop = threading.Event()
+        thread = threading.Thread(target=server.serve_forever, args=(stop,), daemon=True)
+        thread.start()
+        self.addCleanup(stop.set)
+        time.sleep(0.05)
+        table.dns_dirty_window = (1, 1)
+        reply = d.DaemonIPCClient(self.state / "cli.sock").stop_takeover()
+        self.assertEqual(reply["result"], "rollback_restored")
+        self.assertEqual(reply["reason"], "manual_stop")
 
     def test_boot_policy_takes_over_on_a_true_boot_with_fresh_snapshot(self):
         table = Table(dns_dirty_window=(1, 10 ** 9))
@@ -314,6 +470,124 @@ class SupervisorTests(unittest.TestCase):
         table.dns_dirty_window = (1, 10 ** 9)
         sup._boot_policy()
         self.assertEqual(sup.status()["phase"], d.PHASE_ACTIVE)  # resumed on true boot
+
+    def test_starting_crash_restores_the_pinned_snapshot(self):
+        pinned = "pre-start-20261117T000000Z.json"
+        self.state.joinpath(pinned).write_text(json.dumps({
+            "schema_version": 1, "kind": "macos_pre_start_snapshot", "phase": "A",
+            "tailscale": {"prefs": {"status": "observed", "ExitNodeID": "nodekey:pinned",
+                                     "ExitNodeIP": None, "CorpDNS": True, "RouteAll": False,
+                                     "ExitNodeAllowLANAccess": False, "WantRunning": True}},
+            "dns": {"services": []}}), encoding="utf-8")
+        self.state.joinpath("pre-start-20261118T000000Z.json").write_text(json.dumps({
+            "schema_version": 1, "kind": "macos_pre_start_snapshot", "phase": "A",
+            "tailscale": {"prefs": {"status": "observed", "ExitNodeID": None,
+                                     "ExitNodeIP": None, "CorpDNS": True, "RouteAll": False,
+                                     "ExitNodeAllowLANAccess": False, "WantRunning": True}},
+            "dns": {"services": []}}), encoding="utf-8")
+        session = {"schema_version": 1, "label": d.LABEL, "boot_id": 111,
+                   "phase": d.PHASE_STARTING, "result": None, "snapshot_name": pinned,
+                   "started_at": None}
+        (self.state / d.SESSION_FILE).write_text(json.dumps(session), encoding="utf-8")
+        table = Table(dns_dirty_window=(1, 1))
+        table.exit_node_cleared = True
+        sup = make_supervisor(self.state, table, on_boot=True, boottime=lambda: 111)
+        sup._recover_leftovers()
+        sup._boot_policy()
+        self.assertIn([TS, "set", "--exit-node=" + PINNED_IP], table.mutations)
+        self.assertFalse(any("evil" in json.dumps(item) for item in table.mutations))
+        status = sup.status()
+        self.assertEqual((status["phase"], status["result"]),
+                         (d.PHASE_ROLLED_BACK, "recovered_leftovers"))
+        self.assertFalse(status["takeover_active"])
+
+    def test_needs_rollback_blocks_a_boot_takeover(self):
+        name = "pre-start-20261117T000000Z.json"
+        self.state.joinpath(name).write_text(json.dumps({
+            "schema_version": 1, "kind": "macos_pre_start_snapshot", "phase": "A",
+            "tailscale": {"prefs": {"status": "observed", "ExitNodeID": "nodekey:abc",
+                                     "ExitNodeIP": None, "CorpDNS": True, "RouteAll": False,
+                                     "ExitNodeAllowLANAccess": False, "WantRunning": True}},
+            "dns": {"services": []}}), encoding="utf-8")
+        session = {"schema_version": 1, "label": d.LABEL, "boot_id": 111,
+                   "phase": d.PHASE_NEEDS_ROLLBACK, "result": "critical_failures",
+                   "snapshot_name": name, "started_at": None}
+        (self.state / d.SESSION_FILE).write_text(json.dumps(session), encoding="utf-8")
+        table = Table(dns_dirty_window=(0, 10 ** 9))
+        sup = make_supervisor(self.state, table, on_boot=True, boottime=lambda: 222)
+        sup._recover_leftovers()
+        sup._boot_policy()
+        self.assertEqual(sup.status()["phase"], d.PHASE_NEEDS_ROLLBACK)
+        self.assertEqual(sup.status()["result"], "critical_failures")
+        self.assertFalse(sup.status()["takeover_active"])
+        self.assertEqual([item for item in table.mutations if item[0] == TS], [])
+
+    def test_finished_pending_rollback_keeps_the_failure_and_does_not_restart(self):
+        name = "pre-start-20261117T000000Z.json"
+        self.state.joinpath(name).write_text(json.dumps({
+            "schema_version": 1, "kind": "macos_pre_start_snapshot", "phase": "A",
+            "tailscale": {"prefs": {"status": "observed", "ExitNodeID": "nodekey:abc",
+                                     "ExitNodeIP": None, "CorpDNS": True, "RouteAll": False,
+                                     "ExitNodeAllowLANAccess": False, "WantRunning": True}},
+            "dns": {"services": []}}), encoding="utf-8")
+        session = {"schema_version": 1, "label": d.LABEL, "boot_id": 111,
+                   "phase": d.PHASE_NEEDS_ROLLBACK, "result": "critical_failures",
+                   "snapshot_name": name, "started_at": None}
+        (self.state / d.SESSION_FILE).write_text(json.dumps(session), encoding="utf-8")
+        table = Table()
+        table.exit_node_cleared = True
+        sup = make_supervisor(self.state, table, on_boot=True, boottime=lambda: 222)
+        sup._recover_leftovers()
+        sup._boot_policy()
+        status = sup.status()
+        self.assertEqual((status["phase"], status["result"]),
+                         (d.PHASE_ROLLED_BACK, "critical_failures"))
+        self.assertFalse(status["takeover_active"])
+        self.assertIn([TS, "set", "--exit-node=" + EXIT_IP], table.mutations)
+        self.assertFalse(any(item[2:3] == ["--exit-node="] for item in table.mutations
+                             if item[0] == TS))
+
+    def test_state_dir_ancestor_symlink_and_shared_parent_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real = base / "real"
+            real.mkdir()
+            link = base / "link"
+            link.symlink_to(real, target_is_directory=True)
+            state = link / "state"
+            state.mkdir(mode=0o700)
+            with self.assertRaisesRegex(d.DaemonError, "state_dir_symlink"):
+                make_supervisor(state, Table())
+            base.chmod(0o777)
+            nested = base / "nested"
+            nested.mkdir(mode=0o700)
+            with self.assertRaisesRegex(d.DaemonError, "unsafe_state_dir"):
+                make_supervisor(nested, Table())
+
+    def test_state_dir_symlink_is_rejected(self):
+        real = self.state / "real"
+        real.mkdir()
+        link = self.state / "link"
+        link.symlink_to(real, target_is_directory=True)
+        with self.assertRaisesRegex(d.DaemonError, "state_dir_symlink"):
+            make_supervisor(link, Table())
+
+    def test_supervisor_records_vps_tcp_without_dialing_during_start(self):
+        table = Table(dns_dirty_window=(1, 10 ** 9))
+
+        def boom(*_args, **_kwargs):
+            raise AssertionError("dialed")
+
+        config = json.loads(json.dumps(CONFIG))
+        with patch("macos_readonly.tcp_connect", side_effect=boom):
+            sup = d.RootSupervisor(
+                config, self.state, runner=table.runner, mutator=table.mutator,
+                spawner=table.spawner, tcp=None, exists=lambda path: path == TS,
+                sleep=table.sleep, now=lambda: table.clock, boottime=lambda: 111,
+                socket_path=self.state / "tcp.sock",
+                validator=lambda *_args: (True, ""))
+        self.assertEqual(sup.start_takeover()["result"], "takeover_active")
+        self.assertIn("vps_socks_tcp", [name for name, _critical, _check in sup.checks])
 
 
 class UserDaemonTests(unittest.TestCase):
@@ -431,12 +705,26 @@ class DaemonInstallTests(unittest.TestCase):
             " *) echo '{}';; esac\n", encoding="utf-8")
         (self.bin / "sudo").chmod(0o755)
         self.manager = manager
+        self.launchctl = []
+        real_run = d.subprocess.run
+
+        def fake_launchctl(argv, **kwargs):
+            if argv and argv[0] == "/bin/launchctl":
+                self.launchctl.append(list(argv))
+                class R:
+                    returncode = 0
+                    stderr = ""
+                    stdout = ""
+                return R()
+            return real_run(argv, **kwargs)
+
         patches = [
             patch.object(d, "USER_PLIST_DIR", self.user_agents),
             patch.object(d, "ROOT_PLIST_DIR", self.root_daemons),
             patch.object(d, "SOCKET_PATH", self.base / "nmd.sock"),
             patch.object(manager, "ROOT", self.checkout),
             patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}),
+            patch.object(d.subprocess, "run", side_effect=fake_launchctl),
         ]
         for item in patches:
             item.start()
@@ -488,6 +776,9 @@ class DaemonInstallTests(unittest.TestCase):
         self.assertIsNone(d.daemon_receipt(self.checkout))
         self.assertEqual(self.manager.setting(self.checkout, "daemonInstalled"), "false")
         self.assertEqual(self.run_cli("uninstall")[0], 0)  # repeat is a no-op
+        self.assertTrue(any(
+            call[:2] == ["/bin/launchctl", "bootout"] and call[2].startswith("gui/")
+            for call in self.launchctl))
 
     def test_foreign_user_plist_blocks_install(self):
         self.user_agents.mkdir(parents=True)
@@ -527,6 +818,51 @@ class DaemonInstallTests(unittest.TestCase):
             with self.assertRaises(d.DaemonError):
                 d.install_root_plist(self.config_dir / "daemon.json", self.state_dir)
 
+    def test_start_bootstraps_when_kickstart_finds_the_job_unloaded(self):
+        plist = self.root_daemons / f"{d.LABEL}.plist"
+        plist.write_text("plist", encoding="utf-8")
+        calls = []
+        kicks = {"n": 0}
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            class R:
+                stdout = ""
+                stderr = ""
+                returncode = 0
+            result = R()
+            if argv[1] == "kickstart" and kicks["n"] == 0:
+                kicks["n"] += 1
+                result.returncode = 1
+                result.stderr = "Could not find service"
+            return result
+
+        with patch.object(d.os, "geteuid", return_value=0), \
+                patch.object(d.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(d._root_control("start"), {"result": "start"})
+        self.assertEqual([call[1] for call in calls], ["kickstart", "bootstrap", "kickstart"])
+
+    def test_start_refuses_a_symlink_plist(self):
+        target = self.root_daemons / "other.plist"
+        target.write_text("foreign", encoding="utf-8")
+        link = self.root_daemons / f"{d.LABEL}.plist"
+        link.symlink_to(target)
+
+        def fake_run(argv, **kwargs):
+            class R:
+                returncode = 1
+                stderr = "Could not find service"
+                stdout = ""
+            return R()
+
+        with patch.object(d.os, "geteuid", return_value=0), \
+                patch.object(d.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(d.DaemonError):
+                d._root_control("start")
+            with self.assertRaises(d.DaemonError):
+                d.install_root_plist(self.config_dir / "daemon.json", self.state_dir)
+        self.assertEqual(target.read_text(encoding="utf-8"), "foreign")
+
     def test_root_helpers_refuse_without_euid_zero(self):
         with patch.object(d.os, "geteuid", return_value=501):
             for helper in (lambda: d.install_root_plist("x", "y"), d.uninstall_root_plist,
@@ -545,6 +881,88 @@ class DaemonInstallTests(unittest.TestCase):
         with patch.object(self.manager.nmd_platform, "name", return_value="linux"):
             with self.assertRaises(SystemExit):
                 self.manager.main(["macos", "daemon", "status"])
+
+
+class WakeResidencyTests(unittest.TestCase):
+    """Sleep/wake for the supervisor. No LaunchDaemon is loaded and on_boot stays put."""
+
+    def setUp(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.state = Path(holder.name)
+
+    def test_broken_wake_restores_residency_and_does_not_start_another(self):
+        clocks = {"wall": 5_000.0}
+        table = Table(dns_dirty_window=(1, 10 ** 9))
+        sup = make_supervisor(self.state, table, on_boot=False, wall=lambda: clocks["wall"])
+        self.assertEqual(sup.start_takeover()["result"], "takeover_active")
+        self.assertFalse(sup.status()["on_boot"])
+        table.dns_dirty_window = None
+        clocks["wall"] += 40
+        decision = sup.observe_power()
+        self.assertEqual(decision["action"], "rollback")
+        self.assertIn("native_dns_missing", decision["reasons"])
+        status = sup.status()
+        self.assertEqual((status["phase"], status["result"], status["takeover_active"]),
+                         (d.PHASE_ROLLED_BACK, "wake_restore", False))
+        self.assertFalse(status["on_boot"])
+        clears = [item for item in table.mutations if item[:3] == [TS, "set", "--exit-node="]]
+        self.assertEqual(clears, [[TS, "set", "--exit-node="]])
+        self.assertIn([TS, "set", "--exit-node=" + EXIT_IP], table.mutations)
+        rendered = json.dumps(table.mutations)
+        self.assertNotIn("nodekey:", rendered)
+        self.assertNotIn("auto:any", rendered)
+
+    def test_healthy_wake_leaves_the_takeover_running(self):
+        clocks = {"wall": 8_000.0}
+        table = Table(dns_dirty_window=(1, 10 ** 9))
+        sup = make_supervisor(self.state, table, wall=lambda: clocks["wall"])
+        self.assertEqual(sup.start_takeover()["result"], "takeover_active")
+        before = len(table.mutations)
+        clocks["wall"] += 25
+        decision = sup.observe_power()
+        self.assertEqual(decision["action"], "continue")
+        self.assertEqual(decision["reasons"], [])
+        self.assertEqual(decision["proxy"]["expected_enabled"], {})
+        self.assertEqual(decision["proxy"]["live_enabled"], {})
+        self.assertNotIn("bypass", decision["proxy"])
+        self.assertTrue(sup.status()["takeover_active"])
+        self.assertEqual(len(table.mutations), before)
+        self.assertFalse(sup.status()["on_boot"])
+
+    def test_wake_while_direct_does_not_take_over_even_if_on_boot_is_configured(self):
+        clocks = {"wall": 100.0}
+        table = Table()
+        sup = make_supervisor(self.state, table, on_boot=True, wall=lambda: clocks["wall"])
+        self.assertIsNone(sup.observe_power())
+        clocks["wall"] += 50
+        decision = sup.observe_power()
+        self.assertEqual(decision["action"], "none")
+        self.assertEqual(sup.status()["phase"], d.PHASE_DIRECT)
+        self.assertEqual(table.mutations, [])
+        self.assertFalse(sup.status()["takeover_active"])
+        self.assertTrue(sup.status()["on_boot"])
+
+    def test_wake_during_start_restores_before_the_takeover_is_active(self):
+        clocks = {"wall": 300.0}
+        table = Table(dns_dirty_window=None)
+
+        def sleeping(seconds):
+            table.clock += seconds
+            clocks["wall"] += 30
+            table.route_text = ("Routing tables\n\nInternet:\n"
+                                "Destination Gateway Flags Netif Expire\n")
+
+        sup = make_supervisor(self.state, table, wall=lambda: clocks["wall"])
+        sup.sleep = sleeping
+        result = sup.start_takeover()
+        self.assertEqual(result["reason"], "wake_restore")
+        self.assertNotEqual(sup.status()["phase"], d.PHASE_ACTIVE)
+        self.assertFalse(sup.status()["takeover_active"])
+        self.assertIn("default_route_missing", sup.last_wake["reasons"])
+        self.assertIn([TS, "set", "--exit-node=" + EXIT_IP], table.mutations)
+        self.assertNotIn("nodekey:", json.dumps(table.mutations))
+        self.assertFalse(sup.config["takeover"]["on_boot"])
 
 
 class SourceSafetyTests(unittest.TestCase):

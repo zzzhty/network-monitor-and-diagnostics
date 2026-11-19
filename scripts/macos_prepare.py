@@ -65,12 +65,15 @@ _HEADER = (
 
 # --- snapshot: read-only commands, allowlisted before any spawn -------------
 
+# All users, full `comm` paths. Short names (`ucomm`, `-c`) truncate or are a
+# different field; a current-uid filter misses root and still grows past a cap.
+_PS_SNAPSHOT_ARGV = ("/bin/ps", "-axo", "pid=,comm=")
 _SNAPSHOT_COMMANDS = (
     (("/usr/sbin/netstat", "-rn", "-f", "inet"), 2),
     (("/usr/sbin/netstat", "-rn", "-f", "inet6"), 2),
     (("/usr/sbin/scutil", "--dns"), 2),
     (("/usr/sbin/scutil", "--proxy"), 2),
-    (("/bin/ps", "-axo", "pid=,comm="), 2),
+    (_PS_SNAPSHOT_ARGV, 2),
 )
 _SETUP = "/usr/sbin/networksetup"
 # Read forms only. A write flag is absent here, so it cannot match.
@@ -81,6 +84,13 @@ _TAILSCALE_TIMEOUT = 3
 _TAILSCALE_STATUS_LIMIT = macos_coexist.TAILSCALE_STATUS_PARSE_LIMIT
 _PREFS_LIMIT = 65536
 _FIXED_LIMIT = 65536
+# A busy Darwin 27 host printed 78965 bytes / 853 lines of full paths (median
+# comm 84 bytes, max 220) in about 20ms, exit 0, empty stderr, valid UTF-8.
+# The 64KiB cap read 65537 bytes, discarded the body, and the snapshot became
+# unknown. 1MiB is the shared reader's ceiling and about 13x that table.
+# Past it the body is dropped whole: a prefix is not a complete observation.
+# Other snapshot commands stay at 64KiB.
+_PS_SNAPSHOT_LIMIT = 1024 * 1024
 _PREFS_KEYS = ("ExitNodeID", "ExitNodeIP", "CorpDNS", "RouteAll",
                "ExitNodeAllowLANAccess", "WantRunning")
 
@@ -133,9 +143,12 @@ def validate_inputs(value):
         raise ValueError("invalid_port")
     if port == 22:
         raise ValueError("ssh_port_not_allowed")
-    placeholder_port = port == macos_coexist.PLACEHOLDER_SOCKS_PORT
-    if placeholder_server != placeholder_port:
-        raise ValueError("inputs must be all placeholders or all real")
+    if placeholder_server and port != macos_coexist.PLACEHOLDER_SOCKS_PORT:
+        # The placeholder anchor is the RFC 5737 server address, which can
+        # never be a real tailnet IP; port 1080 is the standard SOCKS port and
+        # perfectly valid with a real server. Only the checked-in example pair
+        # must stay exactly (203.0.113.20, 1080).
+        raise ValueError("placeholder_server_requires_placeholder_port")
     return {"proxy_name": _proxy_name(value.get("proxy_name", DEFAULT_PROXY_NAME)),
             "server": server, "port": port}
 
@@ -154,8 +167,13 @@ def build_rules(profile):
         guardrail_rules() + rules, profile["egress"]["group"])
 
 
-def build_mihomo_document(profile, inputs):
-    """The mihomo document with a fixed key order; deterministic by construction."""
+def build_mihomo_document(profile, inputs, *, geo_auto_update=True):
+    """The mihomo document with a fixed key order; deterministic by construction.
+
+    The short acceptance run turns geo auto-update off so a copied geodata
+    directory is not refreshed from the network during those two minutes.
+    Every other caller keeps the previous default.
+    """
     dns_mode = profile["dns_mode"]["selected"]
     return {
         "mode": "rule",
@@ -163,7 +181,7 @@ def build_mihomo_document(profile, inputs):
         "ipv6": False,
         "tcp-concurrent": True,
         "unified-delay": True,
-        "geo-auto-update": True,
+        "geo-auto-update": bool(geo_auto_update),
         "geo-update-interval": 72,
         "tun": {
             "enable": True,
@@ -301,13 +319,13 @@ def dump_yaml(document):
     return "\n".join(lines) + "\n"
 
 
-def render_config(profile, inputs):
+def render_config(profile, inputs, *, geo_auto_update=True):
     """Validate the whole chain, then return header + YAML text."""
     errors = macos_coexist.validate_experiment_profile(profile)
     if errors:
         raise ValueError("invalid_experiment_profile: " + "; ".join(errors))
     normalized = validate_inputs(inputs)
-    document = build_mihomo_document(profile, normalized)
+    document = build_mihomo_document(profile, normalized, geo_auto_update=geo_auto_update)
     errors = validate_document(document, profile["egress"]["group"])
     if errors:
         raise ValueError("invalid_document: " + "; ".join(errors))
@@ -360,6 +378,8 @@ def write_config(text, out_path, *, repo_root=REPO_ROOT):
 
 
 def _limit_for(key):
+    if key == _PS_SNAPSHOT_ARGV:
+        return _PS_SNAPSHOT_LIMIT
     for argv, _ in _SNAPSHOT_COMMANDS:
         if key == argv:
             return _FIXED_LIMIT
@@ -373,6 +393,15 @@ def _limit_for(key):
             return _TAILSCALE_STATUS_LIMIT
         if key[1:] == ("debug", "prefs"):
             return _PREFS_LIMIT
+    # One process's start time and argv. The pid is a canonical integer, so
+    # this cannot become ``ps`` with a free-form selector.
+    if (len(key) == 5 and key[0:2] == ("/bin/ps", "-p")
+            and key[3:] == ("-o", "lstart=,args=")):
+        pid_text = key[2]
+        if pid_text.isdigit():
+            pid = int(pid_text)
+            if 1 < pid <= 2 ** 31 - 1 and str(pid) == pid_text:
+                return _FIXED_LIMIT
     return None
 
 
@@ -422,6 +451,126 @@ def _parse_prefs(code, text, error):
     prefs["status"] = "observed"
     prefs["reason"] = None
     return prefs
+
+
+# Official `tailscale set --exit-node` (CLI 1.104) accepts an IP, a MagicDNS
+# base name, or auto:any. auto:any selects whichever exit is available, so it
+# cannot restore one pinned node. A StableNodeID matches none of those forms.
+_EXIT_HOSTNAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def _ip_or_none(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return None
+
+
+def exit_identity(prefs):
+    """Stable id and IP from prefs. Empty strings are absent, not selected."""
+    if not isinstance(prefs, dict):
+        return None, None
+    raw_id = prefs.get("ExitNodeID")
+    exit_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+    return exit_id, _ip_or_none(prefs.get("ExitNodeIP"))
+
+
+def exits_match(want, have):
+    """True when both prefs describe the same exit selection, including none."""
+    want_id, want_ip = exit_identity(want)
+    have_id, have_ip = exit_identity(have)
+    if want_id and have_id:
+        return want_id == have_id
+    if want_ip and have_ip:
+        return want_ip == have_ip
+    return not want_id and not want_ip and not have_id and not have_ip
+
+
+def cli_exit_token_allowed(value):
+    """Empty clears. Any other token must be an IP or one MagicDNS label."""
+    if value == "":
+        return True
+    if not isinstance(value, str):
+        return False
+    if _ip_or_none(value) is not None:
+        return True
+    return _EXIT_HOSTNAME.fullmatch(value) is not None
+
+
+def _magic_dns_base(dns_name, suffix):
+    if not isinstance(dns_name, str) or not dns_name.strip():
+        return None
+    name = dns_name.strip()
+    if name.endswith("."):
+        name = name[:-1]
+    if isinstance(suffix, str) and suffix.strip():
+        trimmed = suffix.strip()
+        if trimmed.endswith("."):
+            trimmed = trimmed[:-1]
+        if name.lower().endswith("." + trimmed.lower()):
+            name = name[:-(len(trimmed) + 1)]
+    base = name.split(".", 1)[0]
+    if _EXIT_HOSTNAME.fullmatch(base):
+        return base
+    return None
+
+
+def _peer_tailscale_ip(peer):
+    found = []
+    for raw in peer.get("TailscaleIPs") or []:
+        ip = _ip_or_none(raw)
+        if ip is None or ip.is_unspecified or ip.is_loopback or ip.is_multicast:
+            continue
+        found.append(ip)
+    for ip in found:
+        if ip.version == 4:
+            return ip
+    return found[0] if found else None
+
+
+def _peer_is_exit(peer, exit_id, exit_ip):
+    if not isinstance(peer, dict) or peer.get("ExitNodeOption") is not True:
+        return False
+    if exit_id and peer.get("ID") == exit_id:
+        return True
+    if exit_ip is None:
+        return False
+    return any(_ip_or_none(raw) == exit_ip for raw in (peer.get("TailscaleIPs") or []))
+
+
+def exit_node_cli_value(prefs, status):
+    """CLI argument for the pinned exit, or None when it cannot be named.
+
+    ``ExitNodeID`` is a StableNodeID. The official CLI rejects that form.
+    The peer's Tailscale IP is preferred; the MagicDNS base name is the
+    fallback. ``auto:any`` is never returned.
+    """
+    exit_id, exit_ip = exit_identity(prefs)
+    if exit_id is None and exit_ip is None:
+        return None
+    peers = []
+    suffix = None
+    if isinstance(status, dict):
+        suffix = status.get("MagicDNSSuffix")
+        raw = status.get("Peer")
+        if isinstance(raw, dict):
+            peers = [peer for peer in raw.values() if _peer_is_exit(peer, exit_id, exit_ip)]
+    for peer in peers:
+        ip = _peer_tailscale_ip(peer)
+        if ip is not None and str(ip) != exit_id:
+            return str(ip)
+    for peer in peers:
+        base = _magic_dns_base(peer.get("DNSName"), suffix)
+        if base and base != exit_id:
+            return base
+    if exit_ip is not None and str(exit_ip) != exit_id:
+        return str(exit_ip)
+    return None
 
 
 def _parse_scutil_dns(code, text, error):
@@ -504,6 +653,10 @@ def _parse_scutil_proxy(code, text, error):
     if error or code != 0:
         return {"status": "unavailable", "reason": error or "command_failed",
                 "protocols": {}, "bypass": []}
+    # A successful command that is not a scutil dictionary is not "no proxy".
+    if not isinstance(text, str) or "<dictionary>" not in text:
+        return {"status": "unknown", "reason": "invalid_proxy_output",
+                "protocols": {}, "bypass": []}
     protocols, bypass, in_exceptions = {}, [], False
     for line in text.splitlines():
         stripped = line.strip()
@@ -512,7 +665,11 @@ def _parse_scutil_proxy(code, text, error):
             continue
         match = re.fullmatch(r"(\w+)Enable\s*:\s*(\d+)", stripped)
         if match:
-            protocols.setdefault(match.group(1), {})["enabled"] = int(match.group(2)) == 1
+            row = protocols.setdefault(match.group(1), {})
+            # Only 0 and 1 are the documented flags. Any other number stays
+            # unset so a caller cannot treat it as disabled.
+            if match.group(2) in {"0", "1"}:
+                row["enabled"] = match.group(2) == "1"
             continue
         match = re.fullmatch(r"(\w+)Proxy\s*:\s*(\S+)", stripped)
         if match:
@@ -532,10 +689,36 @@ def _parse_scutil_proxy(code, text, error):
     return {"status": "observed", "reason": None, "protocols": protocols, "bypass": bypass}
 
 
+def _ps_failure(error, code):
+    """Why this ps read cannot decide absence. None means the listing is complete."""
+    if not error and code == 0:
+        return None
+    if error == "timeout":
+        return "timeout"
+    if error == "output_too_large":
+        return "output_too_large"
+    if error == "invalid_text":
+        return "invalid_text"
+    # Non-zero exit and command_failed are one class. tool_missing,
+    # permission_denied, and launch_error stay the generic unknown.
+    if error == "command_failed" or (error is None and code not in (0, None)):
+        return "command_failed"
+    return "unavailable"
+
+
+_PS_NOTES = {
+    "timeout": "ps_timeout",
+    "output_too_large": "ps_output_too_large",
+    "invalid_text": "ps_invalid_text",
+    "command_failed": "ps_command_failed",
+}
+
+
 def _parse_ps(code, text, error):
     result = {"mihomo": [], "sing_tun": [], "tailscale": []}
-    if error or code != 0:
-        return result, "unavailable"
+    reason = _ps_failure(error, code)
+    if reason is not None:
+        return result, reason
     for line in text.splitlines():
         parts = line.split(None, 1)
         if len(parts) != 2 or not parts[0].isdigit():
@@ -661,6 +844,7 @@ def build_snapshot(platform, *, runner=None, exists=None, now=None):
     tailscale_path = _first_tailscale(exists)
     status_view = {"availability": "unavailable", "reason": "binary_missing"}
     prefs = {"status": "unavailable", "reason": "binary_missing"}
+    status_document = None
     if tailscale_path is not None:
         code, text, error = _run(runner, (tailscale_path, "status", "--json"),
                                  _TAILSCALE_TIMEOUT, commands)
@@ -668,22 +852,38 @@ def build_snapshot(platform, *, runner=None, exists=None, now=None):
             status_view = {"availability": "unavailable", "reason": error or "command_failed"}
         else:
             status_view = macos_coexist.normalize_tailscale_status(text, returncode=code)
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                status_document = parsed
         code, text, error = _run(runner, (tailscale_path, "debug", "prefs"),
                                  _TAILSCALE_TIMEOUT, commands)
         prefs = _parse_prefs(code, text, error)
     else:
         notes.append("tailscale_binary_missing")
+    exit_node_cli = exit_node_cli_value(prefs, status_document) if prefs.get("status") == "observed" else None
 
     if dns["status"] != "observed":
         notes.append("scutil_dns_unavailable")
     if prefs["status"] != "observed":
         notes.append("tailscale_prefs_unavailable")
+    if ps_reason is not None:
+        # A failed or truncated ps is unknown. null is not "mihomo is absent".
+        # The specific token names timeout / non-zero / over-limit / bad text.
+        # Neither token carries process text.
+        notes.append("ps_unavailable")
+        specific = _PS_NOTES.get(ps_reason)
+        if specific:
+            notes.append(specific)
 
     has_198_18 = dns["has_198_18"]
     exit_node_selected = bool(prefs.get("ExitNodeID") or prefs.get("ExitNodeIP"))
     takeover_ready = {
         "scutil_has_no_198_18": None if has_198_18 is None else not has_198_18,
-        "mihomo_absent": not processes["mihomo"] if ps_reason is None else None,
+        # None means the ps read did not succeed. It must not be used as ready.
+        "mihomo_absent": None if ps_reason is not None else not processes["mihomo"],
         "exit_node_selected": exit_node_selected,
         "notes": notes,
     }
@@ -694,7 +894,7 @@ def build_snapshot(platform, *, runner=None, exists=None, now=None):
         created_at=_timestamp(now)[1],
         created_at_unix=int(now),
         commands=commands,
-        tailscale={"status": status_view, "prefs": prefs},
+        tailscale={"status": status_view, "prefs": prefs, "exit_node_cli": exit_node_cli},
         dns=dict(dns, services=service_rows),
         proxy=proxy,
         routes={"inet": routes, "inet6": routes6},
@@ -703,8 +903,22 @@ def build_snapshot(platform, *, runner=None, exists=None, now=None):
     )
 
 
+def _summary_mihomo_running(snapshot, processes):
+    ready = snapshot.get("takeover_ready")
+    if isinstance(ready, dict) and "mihomo_absent" in ready:
+        absent = ready.get("mihomo_absent")
+        if absent is None:
+            return None
+        return not bool(absent)
+    return bool(processes.get("mihomo"))
+
+
 def summarize_snapshot(snapshot, path=None):
-    """The public, redacted view: statuses, counts, booleans, fingerprints."""
+    """The public, redacted view: statuses, counts, booleans, fingerprints.
+
+    ``mihomo_running`` is null when the ps read failed. That null is not a
+    ready signal and is not rewritten to false.
+    """
     prefs = (snapshot.get("tailscale") or {}).get("prefs") or {}
     dns = snapshot.get("dns") or {}
     processes = snapshot.get("processes") or {}
@@ -722,7 +936,9 @@ def summarize_snapshot(snapshot, path=None):
         "exit_node_id_fingerprint": hashlib.sha256(
             exit_node.encode()).hexdigest()[:16] if isinstance(exit_node, str) and exit_node else None,
         "has_198_18": dns.get("has_198_18"),
-        "mihomo_running": bool(processes.get("mihomo")),
+        # null when ps was not observed. An empty list is "not running" only
+        # after a successful read; a failed read must not look like ready.
+        "mihomo_running": _summary_mihomo_running(snapshot, processes),
         "tailscale": {"status": ((snapshot.get("tailscale") or {}).get("status") or {}).get("availability"),
                       "prefs": prefs.get("status")},
         "dns": {"status": dns.get("status"), "service_count": len(dns.get("services") or [])},

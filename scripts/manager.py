@@ -418,6 +418,15 @@ def update(root, check_only):
             setting(root, "pendingApply", "true")
             git(root, "merge", "--ff-only", target)
         print("代码更新完成；没有应用网络配置或重启服务。需要时运行 nmd apply。", flush=True)
+        if nmd_platform.name() == "macos":
+            # launchd keeps running the old code until the daemon restarts.
+            try:
+                from nmd_daemon import daemon_receipt
+                installed = daemon_receipt(root) is not None
+            except Exception:
+                installed = False
+            if installed:
+                print("常驻守护仍在运行旧代码；执行 nmd macos daemon stop && nmd macos daemon start 重载。", flush=True)
 
 
 def monitor_install(root):
@@ -877,9 +886,10 @@ def main(argv=None):
                   "  bootstrap --manager-only  建立管理安装（macOS 必须 --manager-only）\n"
                   "  update [--check]  快进更新代码，不部署网络\n"
                   "  desktop install/uninstall/status/autostart on|off  桌面壳，见 docs/desktop.md\n"
+                  "  macos accept           2 分钟验收：独立 root 回退进程就绪后才改网络\n"
                   "  macos takeover|rollback  实验性 sudo 前台接管（绝对截止，STOP/到期幂等回退），\n"
                   "                         见 docs/macos-mihomo-tailscale.md\n"
-                  "  macos daemon install/uninstall/start/stop/status/takeover-start\n"
+                  "  macos daemon install/uninstall/start/stop/status/takeover-start/takeover-stop\n"
                   "                         常驻守护（root supervisor + 用户 daemon），默认不自动接管\n"
                   "Linux 网络管理、apply 与 systemd 生命周期在 macOS 不支持。")
             return
