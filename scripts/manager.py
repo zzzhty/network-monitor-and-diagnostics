@@ -306,15 +306,68 @@ def network_command(root, command):
     run("bash", root / "local-setup.sh", command, "--sources-dir", source_directory(root))
 
 
-def deploy(root, command="deploy"):
-    ensure_assets(root)
-    # Pending is written before privileged work. A failed sudo/validation/service
-    # operation remains visible and retryable; never report it as applied.
+def apply(root):
+    """Make this checkout the running revision. One transaction on every platform.
+
+    Pending is written before activation. A failed activation stays pending
+    and does not record a revision. The only platform difference is
+    ``activate``: Linux deploys mihomo and verifies it; macOS reloads an
+    installed daemon and does not deploy the network.
+    """
+    # Pending is written before privileged work. A failed download, sudo,
+    # validation, or service operation remains visible and retryable.
     setting(root, "pendingApply", "true")
-    network_command(root, command)
-    network_command(root, "verify")
+    lines = activate(root)
     setting(root, "appliedRevision", git(root, "rev-parse", "HEAD"))
     setting(root, "pendingApply", "false")
+    for line in lines:
+        print(line, flush=True)
+
+
+def activate(root):
+    """Bring the installed runtime in line with this revision.
+
+    Returns lines to print after the revision is recorded. Raising leaves
+    pending set.
+    """
+    if nmd_platform.name() == "macos":
+        return _activate_macos_daemon(root)
+    ensure_assets(root)
+    network_command(root, "apply")
+    network_command(root, "verify")
+    return ()
+
+
+def _activate_macos_daemon(root):
+    """Reload the installed daemon after geodata ensure and a read-only preflight.
+
+    ``restart`` is stop then start, and start bootstraps a root job that is
+    not loaded. The user LaunchAgent is not restarted and ``on_boot`` is not
+    edited. Stopping an active takeover rolls the network back. A start that
+    the supervisor treats as a new boot can begin a takeover when ``on_boot``
+    is true, and a pending rollback session is finished on start.
+    """
+    from nmd_daemon import DaemonError, cli_daemon, daemon_receipt
+    try:
+        installed = daemon_receipt(root) is not None
+    except DaemonError as exc:
+        raise ManagerError("常驻守护收据无法读取；待应用状态保留。再次运行 nmd apply 重试。") from exc
+    if not installed:
+        return ("未安装常驻守护，没有执行 sudo，也没有重载进程。",
+                "没有改路由、DNS、系统代理或 Tailscale。")
+    try:
+        code = cli_daemon(["restart"])
+    except DaemonError as exc:
+        raise ManagerError("常驻守护重载失败；待应用状态保留。再次运行 nmd apply 重试。") from exc
+    if code != 0:
+        raise ManagerError("常驻守护重载失败；待应用状态保留。再次运行 nmd apply 重试。")
+    return ("已通过 nmd macos daemon restart 重载常驻守护（先 stop 再 start）。"
+            "用户 LaunchAgent 不在这次重载里。",
+            "这次不调用 takeover-start，也不部署 Linux 网络。"
+            "若当时有进行中的接管，stop 会先按快照回退，路由、DNS 或 Tailscale exit node 会变。"
+            "若 daemon.json 的 on_boot 为 true，且这次启动被管理器当成新的一次开机，它可能开始接管。"
+            "会话若停在 active、starting 或 needs_rollback，启动会先把那次回退做完。"
+            "缺少的地理数据会在预检前补齐；下载或预检未通过时不会 stop，也不会 sudo。")
 
 
 def bootstrap(args):
@@ -377,8 +430,9 @@ def bootstrap(args):
             install_links(root, bindir, scope == "user" and not args.no_path)
             if args.manager_only:
                 if nmd_platform.name() == "macos":
-                    print("管理安装已就绪；可选：nmd macos daemon install 安装常驻守护，"
-                          "或 nmd desktop install 安装桌面壳。不部署网络。", flush=True)
+                    print("管理安装已就绪。常驻守护要先写入真实地址的 daemon.json，"
+                          "顺序见 docs/macos.md。可选：nmd desktop install 安装桌面壳。"
+                          "不部署网络。", flush=True)
                 else:
                     print("管理安装已就绪；运行 nmd monitor install 安装采集服务。网络配置仅由 nmd apply 显式应用。", flush=True)
             else:
@@ -399,7 +453,11 @@ def update(root, check_only):
         if check_only:
             print("有更新" if previous != target else "已是最新版本", flush=True)
             if setting(root, "pendingApply") == "true":
-                print("当前安装仍待系统部署；运行 nmd apply 显式应用。", flush=True)
+                if nmd_platform.name() == "macos":
+                    print("当前安装仍待应用；运行 nmd apply。已安装常驻守护时，会先做只读预检，"
+                      "通过后才执行 daemon restart。", flush=True)
+                else:
+                    print("当前安装仍待系统部署；运行 nmd apply 显式应用。", flush=True)
             return
         if previous != target:
             # Validate a candidate without replacing the working installation.
@@ -426,7 +484,10 @@ def update(root, check_only):
             except Exception:
                 installed = False
             if installed:
-                print("常驻守护仍在运行旧代码；执行 nmd macos daemon stop && nmd macos daemon start 重载。", flush=True)
+                print("常驻守护仍在运行旧代码；执行 nmd apply 会先做只读预检，通过后才重载"
+                      "（即 nmd macos daemon restart，先 stop 再 start）。"
+                      "若当时有接管，stop 会回退网络；on_boot 为 true 时，"
+                      "新的一次开机可能开始接管。", flush=True)
 
 
 def monitor_install(root):
@@ -836,6 +897,9 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     command = argv[0] if argv else "help"
     platform = nmd_platform.name()
+    if command == "onboard":
+        from nmd_onboard import main as onboard_main
+        raise SystemExit(onboard_main(argv[1:]))
     service_actions = {"install", "uninstall", "start", "stop", "restart", "enable", "disable", "logs", "service-status"}
     if platform == "windows":
         rejected = set(SERVICE_COMMANDS) | set(MUTATING_COMMANDS) | {
@@ -865,16 +929,19 @@ def main(argv=None):
     if platform not in ("linux", "windows"):
         allowed = {"monitor", "gui", "machine", "demo", "help", "--help", "-h", "version"}
         if platform == "macos":
-            # User-level shell lifecycle and managed-install code updates only;
-            # deployment and systemd stay Linux-only. `macos` is the Phase B
-            # experimental sudo-foreground takeover controller.
-            allowed |= {"desktop", "bootstrap", "update", "macos"}
+            # User-level shell lifecycle, code update, and an explicit apply that
+            # reloads an installed daemon after preflight. That reload can roll
+            # back an active takeover. Linux network deploy and systemd stay
+            # unsupported. `macos` is the experimental takeover controller.
+            allowed |= {"desktop", "bootstrap", "update", "apply", "refresh", "macos", "onboard"}
         if (command not in allowed
                 or (command == "monitor" and len(argv) > 1 and argv[1] in service_actions)):
             raise ManagerError("此命令仅支持 Linux；macOS 仅支持源码诊断 CLI、只读诊断 GUI"
                                "（「设置与帮助」页可编辑监控配置）、模拟 demo、"
-                               "管理安装（bootstrap --manager-only）、代码更新、用户级桌面壳"
-                               "与常驻守护（nmd macos daemon）；不管理网络部署或 systemd。")
+                               "管理安装（bootstrap --manager-only）、代码更新、"
+                               "nmd apply / refresh（预检通过后才重载已安装的常驻守护）、"
+                               "用户级桌面壳与常驻守护（nmd macos daemon）；"
+                               "不管理 Linux 网络部署或 systemd。")
         if command in {"help", "--help", "-h"}:
             print("NMD macOS：只读诊断（不接管流量）与用户级桌面壳\n"
                   "  demo [--once] [--port PORT]  临时合成数据演示，不采集本机、不读取来源配置\n"
@@ -883,15 +950,37 @@ def main(argv=None):
                   "  monitor status --state-dir DIR\n"
                   "  gui [--state-dir DIR] [--config FILE] [--port PORT]  面板可在「设置与帮助」编辑监控配置\n"
                   "  machine capabilities | machine status --state-dir DIR\n"
+                  "  onboard                 在交互终端里逐项填写。确认前不下载、不写配置\n"
+                  "  onboard --server ADDR --port PORT  或 --inputs FILE  非交互；非终端请用这种写法\n"
+                  "                         检查官方 Tailscale 与 mihomo。缺了就停止，不写配置、不接管。\n"
+                  "                         macOS 不安装 Tailscale。mihomo 不在时才放到当前用户可写的目录。\n"
+                  "                         不加载守护，不把 on_boot 改成 true，不执行 apply。不要 sudo\n"
                   "  bootstrap --manager-only  建立管理安装（macOS 必须 --manager-only）\n"
-                  "  update [--check]  快进更新代码，不部署网络\n"
+                  "  update [--check]  快进更新代码，不部署网络、不重载守护\n"
+                  "  apply / refresh       记录当前版本；已安装守护时先补齐缺少的地理数据，再做只读预检，通过后才 daemon restart。"
+                  "不部署 Linux 网络。下载或预检失败不 stop。进行中的接管会被 stop 回退；on_boot 为 true 时，新的一次开机可能开始接管\n"
                   "  desktop install/uninstall/status/autostart on|off  桌面壳，见 docs/desktop.md\n"
                   "  macos accept           2 分钟验收：独立 root 回退进程就绪后才改网络\n"
                   "  macos takeover|rollback  实验性 sudo 前台接管（绝对截止，STOP/到期幂等回退），\n"
                   "                         见 docs/macos-mihomo-tailscale.md\n"
-                  "  macos daemon install/uninstall/start/stop/status/takeover-start/takeover-stop\n"
-                  "                         常驻守护（root supervisor + 用户 daemon），默认不自动接管\n"
-                  "Linux 网络管理、apply 与 systemd 生命周期在 macOS 不支持。")
+                  "  macos preflight [--tier readonly|daemon|takeover]\n"
+                  "                         只读预检。默认 readonly，不要求 mihomo；"
+                  "daemon 在 start/restart 之前；takeover 在改网络之前。不会下载\n"
+                  "  macos geodata ensure [--geodata-dir DIR] [--inputs FILE]\n"
+                  "                         下载生成规则缺少的 geosite.dat / geoip.metadb。"
+                  "不要 sudo。预检、help、status 和面板不会跑这一步\n"
+                  "  macos daemon init --inputs FILE [--mihomo PATH]\n"
+                  "                         用真实 Tailnet 地址写入 daemon.json。on_boot 固定为 JSON false。"
+                  "不安装、不加载、不 sudo，拒绝占位地址 203.0.113.20，不覆盖已有文件\n"
+                  "  macos daemon on-boot [on|off|status]\n"
+                  "                         只读写 daemon.json 的 takeover.on_boot（JSON 布尔）。"
+                  "不加载守护，也不开始接管。不要 sudo。"
+                  "之后的 start 或 apply 只有在被当成新的一次开机时才可能马上接管\n"
+                  "  macos daemon install/uninstall/start/stop/restart/status/takeover-start/takeover-stop\n"
+                  "                         常驻守护（root supervisor + 用户 daemon），默认不自动接管；"
+                  "这些动作不改 on_boot。restart 等于先 stop 再 start。预检失败则不 stop。"
+                  "进行中的接管会被这次 stop 回退\n"
+                  "Linux 的网络部署与 systemd 生命周期在 macOS 不支持。")
             return
         if command == "version":
             if argv[1:]:
@@ -963,6 +1052,12 @@ def main(argv=None):
         if platform != "macos":
             print(f"未知命令: {command}", file=sys.stderr)
             raise SystemExit(2)
+        if argv[1:2] == ["preflight"]:
+            from macos_preflight import main as preflight_main
+            raise SystemExit(preflight_main(argv[2:]))
+        if argv[1:2] == ["geodata"]:
+            from macos_geodata import main as geodata_main
+            raise SystemExit(geodata_main(argv[2:]))
         if argv[1:2] == ["daemon"]:
             from nmd_daemon import cli_daemon
             raise SystemExit(cli_daemon(argv[2:]))
@@ -1018,7 +1113,13 @@ def main(argv=None):
         bootstrap(parser.parse_args(argv[1:]))
         return
     if command in ("help", "--help", "-h"):
-        print("通道管理：nmd channel --help（兼容 nmd source；私有配置、显式刷新和选择）\n独立诊断：nmd monitor --help | nmd gui --help | nmd machine capabilities | nmd demo\n\nNMD 生命周期：\n  install      安装当前 scope 的 monitor 单元（不自动启动）\n"
+        print("通道管理：nmd channel --help（兼容 nmd source；私有配置、显式刷新和选择）\n独立诊断：nmd monitor --help | nmd gui --help | nmd machine capabilities | nmd demo\n\n"
+              "  onboard                 交互终端逐项填写。端口直接回车为 1080。确认前不下载、不写配置。\n"
+              "                         非终端请用 onboard --server ADDR --port 1080 或 --inputs FILE。\n"
+              "                         Tailscale 缺失则停止（仓库没有安装器）。\n"
+              "                         mihomo 缺失时只跑 fetch-assets.sh 下载 deb，不 dpkg、不 setup、不 apply。\n"
+              "                         /usr/bin/mihomo 仍不可执行则不写端点文件。不要 sudo\n\n"
+              "NMD 生命周期：\n  install      安装当前 scope 的 monitor 单元（不自动启动）\n"
               "  update --check  拉取 main 并查看可用更新\n  update       校验、快进更新代码（不 apply）\n"
               "  apply / refresh  重新应用当前版本，不拉取远端\n"
               "  monitor install/start/stop/restart/enable/disable/logs/service-status/uninstall\n"
@@ -1052,7 +1153,7 @@ def main(argv=None):
                     print("已卸载 monitor 和所属命令链接；保留代码、配置与历史，不影响 mihomo/tailscaled。")
     elif command in ("apply", "refresh"):
         with lock(ROOT / ".git" / "nmd.lock"):
-            deploy(ROOT, "apply")
+            apply(ROOT)
     elif command == "install-cli":
         with lock(ROOT / ".git" / "nmd.lock"):
             install_links(ROOT, Path(setting(ROOT, "binDir")), register_path=scope_of(ROOT) == "user")

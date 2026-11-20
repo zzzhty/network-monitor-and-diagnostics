@@ -237,15 +237,26 @@ LaunchAgent）监督采集线程（配置变更即重载）并常驻面板（复
 `macos_coexist.DAEMON_POLICY`；单次路径的 `ROLLBACK_POLICY` 不变，两者互斥靠
 既有 preflight 双向失败关闭。健康检查含 Tailscale status 和配置里的 VPS SOCKS
 TCP 连接；TCP 成功只说明端口接受了握手，不是应用成功，HTTP 200 不在这项检查里。
-安装/卸载/生命周期：`nmd macos daemon install|uninstall|start|stop|status|
+新机器上的顺序见 [macos.md](macos.md) 的「新机器：实验性常驻守护」。入口是 `nmd onboard`：交互终端里逐项填写并确认后才继续；不下载或安装官方 Tailscale；mihomo 缺失时只在当前用户可写的目录放入与 `fetch-assets.sh` 同一发布的 darwin 二进制，放不进去就不写配置。不用占位地址。`nmd macos daemon init --inputs FILE` 仍只写 `daemon.json`，不下载，`on_boot` 固定为 JSON false；不要 sudo，不覆盖已有文件。开机策略用 `nmd macos daemon on-boot on|off|status` 读写 `takeover.on_boot`。这条命令只改这个 JSON 布尔值，不加载 LaunchDaemon，也不开始接管。`onboard` 也不会把 `on_boot` 从 false 改成 true。之后的 `daemon start` 或 `nmd apply` 只有在管理器把这次启动当成新的一次开机时才可能马上接管。
+安装/卸载/生命周期：`nmd macos daemon install|uninstall|start|stop|restart|status|
 takeover-start|takeover-stop`（收据独立 `daemonReceipt`，sudo 只用于 root plist 与
-launchctl；面板只能停接管，启动需 `takeover-start` 的 uid-0 对端）。`stop` 会
+launchctl；这些动作不改 `on_boot`。面板只能停接管，启动需 `takeover-start` 的 uid-0 对端）。`restart`
+等于先 `stop` 再 `start`；`stop` 失败则不 `start`。`stop` 会
 `bootout` 系统任务，`start` 在 `kickstart` 发现任务未加载时用已安装的 plist
 重新 `bootstrap` 再 `kickstart`。卸载同时 `bootout` 当前用户的 LaunchAgent。
-示例配置 `examples/macos-daemon.json`（占位地址，install/start 拒绝占位）。
-**`nmd update` 只更新磁盘代码，launchd 里的 root 管理器仍在跑旧代码**——更新后
-需 `nmd macos daemon stop && nmd macos daemon start` 重载（update 会在安装了
-守护时提示）。daemon 代码没有在实机运行。另一终端的
+示例配置 `examples/macos-daemon.json`（占位地址 `203.0.113.20`，`init` / `install` / `start` 都拒绝占位，不会拿它生成一份可用配置）。
+**`nmd update` 只更新磁盘代码，不重载进程。** 已安装守护时，`nmd apply`
+（`refresh` 同义）若这次重载需要地理数据，先补齐缺少的文件，再做只读预检，通过后才执行 `nmd macos daemon restart`。
+它不跑 Linux 的网络部署，不调用 `takeover-start`，也不改 `on_boot`。
+预检失败则不 stop、不 sudo，待应用保留。若当时有进行中的接管，stop 会先按
+快照回退，路由、DNS 或 Tailscale exit node 会变。若 `on_boot` 为 true，且
+这次启动被管理器当成新的一次开机，它可能开始接管。会话若停在 active、
+starting 或 needs_rollback，启动会先把那次回退做完。未安装守护时 `nmd apply`
+只记录版本，不执行 sudo。`start` 会在任务未加载时 bootstrap，因此已安装但未
+加载的 root 管理器会被 `apply` 拉起。用户 LaunchAgent 不在这次重载里。
+显式只读入口是 `nmd macos preflight --tier readonly|daemon|takeover`：面板档
+不要求 mihomo；守护档在 start/restart 之前；接管档在改网络之前。`fail` 和
+`unknown` 都不继续。daemon 代码没有在实机运行。另一终端的
 `sudo nmd macos rollback` 不拿管理器的锁：它读 pin，只在 `owned-mihomo.json`
 里的 pid、`ps` 的启动时间、完整 argv（含精确的 `-d` 工作目录）和会话组
 长身份同时对得上时才发信号，再按这份原始快照恢复。pid 被同名进程复用、
@@ -264,7 +275,9 @@ node 或系统代理漂移不对，就按本次 pin 回退。直接或已经回�
 
 state 目录、mihomo 工作目录和 daemon 配置在写入或读取前按路径分量 `lstat`，不 `resolve` 整条路径。除了 root 拥有、且目标正好是 `/private/tmp`、`/private/var`、`/private/etc` 的 `/tmp`、`/var`、`/etc` 之外，任何祖先符号链接都拒绝。组或其他人可写只允许出现在 `/tmp`、`/private/tmp`、`/var/tmp`、`/private/var/tmp` 这四个 sticky 目录上；叶子目录本身有组/其他写位也拒绝。这挡的是替换父目录，挡不住检查返回之后的替换。
 
-geodata 只从显式 `--geodata-dir`，或从当前账户的 `~/.config/mihomo` 复制普通文件。`sudo` 把 HOME 设成 `/var/root`，所以 euid 0 时不用 `Path.home()`：前台用 `SUDO_USER` 的家目录，launchd 没有这个变量，就用 daemon 配置文件所有者的家目录。uid 0、目录是符号链接、祖先不安全、或缺账户时不复制任何文件，校验失败即零网络变更。显式传入的目录如果不安全，在任何变更之前直接报错。
+地理数据先由 `nmd macos geodata ensure` 补齐，再复制普通文件。复制来源是显式 `--geodata-dir`，否则是当前账户的 `~/.config/mihomo`。`sudo` 把 HOME 设成 `/var/root`，所以 euid 0 时不用 `Path.home()`：前台用 `SUDO_USER` 的家目录，launchd 没有这个变量，就用 daemon 配置文件所有者的家目录。ensure 要由这个账户自己运行，不要 sudo，这样写出来的文件和后面 root 复制的是同一目录。`--geodata-dir` 在规则来自 `--inputs` 或已安装 `daemon.json` 时都是写入目录。uid 0、目录是符号链接、祖先不安全、或缺账户时不复制任何文件。root 只在文件已经通过格式校验时继续，不会下载，也不会改权限。校验失败即零网络变更。显式传入的目录如果不安全，在任何变更之前直接报错。复制名单包含 `geoip.db`，避免只认这个别名时工作目录里没有 MMDB。
+
+生成配置不写 `geodata-mode`。mihomo 1.19 的 `GEOIP` 因此读 MMDB：`geoip.metadb`，或目录里已有且带 MaxMind 标记的 `Country.mmdb` / `geoip.db`。`geoip.dat` 只在 `geodata-mode` 打开时使用，ensure 不下载它。空文件、网页或截断内容不会被当成已经备好；下载失败时原文件保持不变，并且这次启动、重启或接管不会继续。`GEOSITE` 读 `geosite.dat`（与 `GeoSite.dat` 大小写不敏感）。下载地址与 Linux `fetch-assets.sh` 相同，是 MetaCubeX `meta-rules-dat` `latest` 上的这两个文件，并用旁边的 `.sha256sum` 核对；Linux 脚本本身不改，也不做这项核对。规则没有对应前缀时不下载那个文件。已有合法文件时不访问网络。下载失败不会替换原文件，也不会进入 sudo、stop 或改网络。`preflight` 只报告，并给出这条命令。
 
 一次 takeover 的顺序：确认 state 与 geodata 路径 → 生成配置并写入私有 state 目录 → 按上面的 argv 做 `mihomo -t`（失败即止，零变更）→ Phase A 快照与前置断言（scutil 已无 198.18、无 mihomo 进程）→ 把快照文件名写入 `rollback-pin.json` → 清 exit node → 启动自有进程组，并用 `ps -p <pid> -o lstart=,args=` 记下启动时间和完整 argv → 就绪轮询（native DNS 登记）→ watchdog（20 秒周期：Tailscale status + 经系统路径对 VPS SOCKS 的 TCP；TCP 成功不是应用成功；任一关键检查失败的周期记一次故障，连续 3 个故障周期回退；全过的周期重置计数）→ STOP / 到期 / 故障阈任一触发回退。绝对截止默认 10 分钟、上限 8 小时、到期不续期；Ctrl-C（SIGINT/SIGTERM）即回退。回退幂等：flock 序列化同秒重复回退，每步先读现状一致即跳过。独立 `rollback` 先读 pin（没有 pin 才用最新的普通 `pre-start-*.json`，跳过符号链接），再只在启动时间、完整 argv 和 `-d` 工作目录都与记录一致、且该 pid 仍是会话组长时发信号。对不上就不发信号。然后确认 scutil 无 198.18，再恢复 exit node、allow-lan（`=true`/`=false`）、accept-dns 和每块网卡 DNS。exit node 先按当时的 `tailscale status --json` 把 ExitNodeID 对上仍在通告出口的对端，取它的 Tailscale IP；没有 IP 才用 MagicDNS 基名。对不上时用快照里的 `exit_node_cli`，再不行用 prefs 里的 ExitNodeIP。这些都不是 CLI 接受的形式时记 `exit_node_unrestorable`，不把 StableNodeID 发给 `tailscale set`。`tailscale set` 非零时，stderr 的一行写进私有回退结果的 `failures`（凭据形如 `tskey-` 会抹掉），进程输出的 JSON 也带这个 `failures`；这一步失败不会跳过 accept-dns、allow-lan 和后面的网卡 DNS。198.18 还在时报 `rollback_blocked_dirty_dns` 并且不恢复 exit node。快照里没有可读 prefs 时不动 exit node。某一块网卡失败不会跳过后面的网卡，结果是 `rollback_incomplete`。回退不删除 state 目录里的已有文件、pin 或快照。运行记录与心跳写入同一 state 目录（`takeover-*.json`、`watchdog-heartbeat`）。
 
@@ -278,7 +291,18 @@ sudo nmd macos rollback --state-dir DIR
 
 ## 两分钟验收
 
-`nmd macos accept` 是固定 2 分钟的短时入口。它不改变上面默认 10 分钟、最长 8 小时的 takeover，不加载、不安装 launchd，不改 `on_boot`，也不停止已经在跑的 run-user。`--state-dir` 必须指向这次的私有目录，不能是 `~/.local/state/nmd-monitor`。普通用户可以先准备 inputs 和这个目录；sudo 之后核对所有者、权限、祖先符号链接和路径，不从 PATH 找 sudo 或解释器。geodata 只复制普通文件。这次生成的配置把 `geo-auto-update` 写成 false，避免这两分钟里自动联网更新；其它生成路径和示例配置仍是 true。
+`nmd macos accept` 是固定 2 分钟的短时入口。它不改变上面默认 10 分钟、最长 8 小时的 takeover，不加载、不安装 launchd，不改 `on_boot`，也不停止已经在跑的 run-user。`--state-dir` 必须指向这次的私有目录，不能是 `~/.local/state/nmd-monitor`。普通用户可以先准备 inputs 和这个目录；sudo 之前若地理数据还缺，会先按上面的 ensure 补齐，sudo 之后只复制普通文件，并核对所有者、权限、祖先符号链接和路径，不从 PATH 找 sudo 或解释器。这次生成的配置把 `geo-auto-update` 写成 false，避免这两分钟里自动联网更新；其它生成路径和示例配置仍是 true。
+
+### 谁把网络装回去
+
+一次 `accept` 里，能把网络装回切网前快照的有四个角色。它们都不是平时的网络维护者；平时的出口由 Tailscale 自己保持。长时 `takeover` 不拉起独立 watchdog 和 sentinel，回滚只写在那个前台进程的 `finally` 里，这个进程被 SIGKILL 后只剩下人。常驻 daemon 不使用这条链：launchd 重新拉起 supervisor，由 supervisor 回收残留，没有 sentinel。
+
+- 控制器还在时自己回滚。停止、SIGINT、SIGTERM、到期，以及它发现 watchdog 消失，都调用现有 `rollback`。SIGKILL 跳过 `finally`，这条不会执行。
+- watchdog 是切网前拉起的独立进程，不在控制器进程组里。它确认 pin 和快照可读之后等待，直到两分钟到期，或者控制器进程消失，然后用这份 pin 调用同一个 `rollback`。它不监视 sentinel，也不处理自己的死亡。
+- sentinel 只监视这个 watchdog。watchdog 还活着，并且还没超过到期后的 45 秒时，sentinel 不改网络。watchdog 中途退出时，sentinel 用同一份 pin 回滚，`trigger` 为 `watchdog_dead`。到期后再过 45 秒，仍没有一份 pin、绝对截止和 watchdog pid 都对得上的 `rollback_restored` 时，sentinel 把 watchdog 当成卡住并回滚，`trigger` 为 `watchdog_stuck`。watchdog 已经恢复成功时，sentinel 只记下 `watchdog_restored`，steps 为空，不再改网络。控制器已经死了而 watchdog 仍在工作时，sentinel 不动。
+- 人在这三个进程之外。产品不通知人，accept 也不安装 LaunchDaemon，没有进程会把死掉的 sentinel 拉起来。watchdog 和 sentinel 都没了、网络仍处于接管状态时，人执行 `nmd macos rollback --state-dir DIR`。这条命令不依赖那两个进程还活着：读 pin，只停止身份对得上的 mihomo，确认 scutil 里没有 198.18，再按快照恢复 exit node、allow-lan、accept-dns 和网卡 DNS。198.18 还在则结果是 `rollback_blocked_dirty_dns`，不改 exit node。官方回滚没有把出口装回去时，人再执行 `tailscale set --exit-node=<IP 或 MagicDNS 基名>`。
+
+`guarantees_restore_if_watchdog_dies` 不参与分支，在代码里固定为 false，并写入 ready 和 result。`restore_sentinel_armed` 为 true 只表示 sentinel 的握手成功。只杀掉 watchdog 时 sentinel 会恢复，这个结果不能把字段改成 true。watchdog 和 sentinel 一起死掉时，产品里没有进程会恢复。`guarantees_restore_if_watchdog_and_sampler_die` 同样固定为 false。
 
 任何网络变更之前，一个已经是 root、且不在控制器进程组里的 deadline 进程必须写好 ready，并且 ready 里的 pin 就是变更前钉死的快照。同一个握手还要确认第二个独立进程 restore sentinel。watchdog 或 sentinel 起不来、握手失败、或 ready 不是明确的 true，就零网络变更退出。控制器被杀掉后，watchdog 仍按最初的 pin 调用现有 rollback。watchdog 在回退完成前退出（崩溃、被杀、异常退出，或过了宽限仍没有这一轮的 `rollback_restored`）时，sentinel 用同一份 pin 调用现有 rollback。上一轮留在同一目录里的 `rollback-watch-result.json` 和 `rollback-sentinel-result.json` 会在拉起子进程之前删掉；符号链接或不是普通文件就零变更。只有 pin、绝对截止和 watchdog pid 都对得上，才算这一轮已经恢复。控制器若还活着，发现 watchdog 消失也会走这条回退。回退一开始先记下 engaged；控制器若还想继续清 exit node 或启动 mihomo，会在变更前停住。完成前用现有 rollback 核对恢复。身份对不上的 mihomo 不发信号。重复 rollback 仍是幂等。exit node 仍只按官方 CLI 接受的形式恢复：对端 Tailscale IP、MagicDNS 基名、快照里的 `exit_node_cli`，再不行用 prefs 的 ExitNodeIP。StableNodeID、node key 和 `auto:any` 不会传给 `tailscale set`。
 
@@ -306,7 +330,7 @@ Phase B 起，`scripts/macos_takeover.py` 把下面的清单实现为 sudo 前�
 - 连续 3 次关键故障才回退
 - 不自愈循环，不安装 daemon 或自动启动，不改电源设置
 - 睡眠唤醒之后仍按绝对截止时间计算。唤醒后重读 native DNS、IPv4 默认路由、exit node 和 scutil proxy；托管状态仍正确就继续，不对就按 pin 回退。`takeover-*.json` 的 `wake.proxy` 只含 enabled 布尔表和 status/reason
-- 不保证 watchdog 自己死掉之后一定能恢复：sentinel 还活着时会回退，sentinel 也死掉则没有保证
+- 不保证 watchdog 自己死掉之后一定能恢复。sentinel 还活着时会回退；两个都死掉之后，产品里没有进程恢复，要由人执行 rollback。字段固定 false，见「谁把网络装回去」
 - 不保证 watchdog 和采样进程都被杀掉之后还能恢复
 
 ## 后续实机验收
