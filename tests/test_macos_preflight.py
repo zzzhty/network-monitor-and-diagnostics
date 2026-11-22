@@ -133,6 +133,80 @@ class AssessTests(unittest.TestCase):
         self.assertEqual(pf.exit_code(unknown), 3)
         self.assertTrue(unknown["blocking"])
 
+    def test_matching_collector_is_expected_and_other_owners_are_not(self):
+        collector = {"status": "pass", "reason": "ok", "path": "/tmp/collector"}
+        match = pf.assess("readonly", {
+            "platform": "macos", "collector": collector,
+            "dashboard_port": 8765, "listen": {8765: "busy"},
+            "dashboard_owner": {"status": "match", "reason": "running"},
+        })
+        check = one(match, "dashboard_port")
+        self.assertEqual(check["status"], "pass")
+        self.assertEqual(check["reason"], "collector_running")
+        self.assertIn("采集器已运行", check["summary"])
+        self.assertNotIn("remediation", check)
+        self.assertEqual(match["result"], "pass")
+        self.assertNotIn("停掉", json.dumps(match, ensure_ascii=False))
+
+        foreign = pf.assess("readonly", {
+            "platform": "macos", "collector": collector,
+            "dashboard_port": 8765, "listen": {8765: "busy"},
+            "dashboard_owner": {"status": "other", "reason": "busy"},
+        })
+        self.assertEqual(one(foreign, "dashboard_port")["status"], "fail")
+        self.assertIn("停掉占用它的程序", one(foreign, "dashboard_port")["remediation"])
+        self.assertNotIn("采集器已运行", one(foreign, "dashboard_port")["summary"])
+
+        wrong = pf.assess("readonly", {
+            "platform": "macos", "collector": collector,
+            "dashboard_port": 8765, "listen": {8765: "busy"},
+            "dashboard_owner": {"status": "other", "reason": "wrong_config"},
+        })
+        self.assertEqual(one(wrong, "dashboard_port")["reason"], "wrong_config")
+        self.assertEqual(wrong["result"], "fail")
+        self.assertNotIn("采集器已运行", one(wrong, "dashboard_port")["summary"])
+
+        forged = pf.assess("readonly", {
+            "platform": "macos", "collector": collector,
+            "dashboard_port": 8765, "listen": {8765: "busy"},
+            "dashboard_owner": {"status": "other", "reason": "wrong_instance"},
+        })
+        self.assertEqual(forged["result"], "fail")
+        self.assertNotIn("采集器已运行", one(forged, "dashboard_port")["summary"])
+
+        unclear = pf.assess("readonly", {
+            "platform": "macos", "collector": collector,
+            "dashboard_port": 8765, "listen": {8765: "busy"},
+            "dashboard_owner": {"status": "unknown", "reason": "job_unreadable"},
+        })
+        self.assertEqual(unclear["result"], "unknown")
+        self.assertEqual(pf.exit_code(unclear), 3)
+        self.assertNotIn("采集器已运行", json.dumps(unclear, ensure_ascii=False))
+        self.assertNotIn("停掉", one(unclear, "dashboard_port")["remediation"])
+
+        unhealthy = pf.assess("readonly", {
+            "platform": "macos",
+            "collector": {"status": "fail", "reason": "not_private", "path": "/tmp/collector"},
+            "dashboard_port": 8765, "listen": {8765: "busy"},
+            "dashboard_owner": {"status": "match", "reason": "running"},
+        })
+        self.assertEqual(one(unhealthy, "dashboard_port")["reason"], "collector_unhealthy")
+        self.assertEqual(unhealthy["result"], "fail")
+        self.assertNotIn("采集器已运行", one(unhealthy, "dashboard_port")["summary"])
+        self.assertNotIn("停掉", one(unhealthy, "dashboard_port")["remediation"])
+
+    def test_takeover_stays_strict_when_a_collector_matches(self):
+        report = pf.assess("takeover", takeover_facts(
+            listen={1053: "busy"},
+            dashboard_port=8765,
+            dashboard_owner={"status": "match", "reason": "running"},
+            collector={"status": "pass", "reason": "ok", "path": "/tmp/collector"},
+        ))
+        self.assertEqual(one(report, "dns_listen")["status"], "fail")
+        self.assertEqual(one(report, "dns_listen")["reason"], "busy")
+        self.assertNotIn("dashboard_port", [item["id"] for item in report["checks"]])
+        self.assertNotIn("采集器已运行", json.dumps(report, ensure_ascii=False))
+
     def test_daemon_tier_does_not_require_takeover_checks(self):
         report = pf.assess("daemon", daemon_facts(
             geodata={"status": "fail", "reason": "geodata_missing", "missing": ["geosite.dat"]},
@@ -607,6 +681,8 @@ class CommandTests(unittest.TestCase):
         self.assertIn("daemon", output.getvalue())
         self.assertIn("takeover", output.getvalue())
         self.assertIn("unknown", output.getvalue())
+        self.assertIn("--json", output.getvalue())
+        self.assertIn("--summary", output.getvalue())
 
     def test_main_prints_json_and_the_matching_exit_code(self):
         for result, code in (("pass", 0), ("fail", 1), ("unknown", 3), ("not_applicable", 0)):
@@ -615,12 +691,139 @@ class CommandTests(unittest.TestCase):
                       "checks": [], "remediation": ["请在本机安装官方 mihomo。不会自动下载。"],
                       "effects": {"preflight_mutates": False}}
             output = io.StringIO()
+            error = io.StringIO()
             with patch.object(pf, "run", return_value=report), \
-                    contextlib.redirect_stdout(output):
+                    contextlib.redirect_stdout(output), \
+                    contextlib.redirect_stderr(error):
                 self.assertEqual(pf.main(["--tier", "readonly"]), code)
             body = json.loads(output.getvalue())
             self.assertEqual(body["result"], result)
             self.assertIn("不会自动下载", body["remediation"][0])
+            self.assertEqual(error.getvalue(), "")
+
+    def test_conflicting_format_flags_do_not_probe(self):
+        with patch.object(pf, "run", side_effect=AssertionError("probed")), \
+                contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(pf.main(["--json", "--summary"]), 2)
+        self.assertIn("--json", error.getvalue())
+
+    def test_tty_defaults_to_summary_and_explicit_json_stays_clean(self):
+        report = {"schema_version": 1, "kind": "macos_preflight", "tier": "readonly",
+                  "result": "fail", "blocking": True,
+                  "checks": [
+                      {"id": "collector_directory", "status": "pass", "required": True,
+                       "summary": "当前用户可以使用采集目录。"},
+                      {"id": "dashboard_port", "status": "fail", "required": True,
+                       "summary": "面板端口 8765 已有程序在监听。",
+                       "remediation": "换一个端口，或停掉占用它的程序后再开面板。预检不会结束那个进程。"},
+                  ],
+                  "remediation": ["换一个端口，或停掉占用它的程序后再开面板。预检不会结束那个进程。"],
+                  "effects": {"preflight_mutates": False}}
+        seen = {}
+
+        def fake_run(tier, on_check=None):
+            seen["on_check"] = on_check
+            if on_check is not None:
+                on_check(report["checks"][0])
+                on_check(report["checks"][1])
+            return report
+
+        class Stream(io.StringIO):
+            def __init__(self, tty):
+                super().__init__()
+                self._tty = tty
+
+            def isatty(self):
+                return self._tty
+
+        cases = (
+            ("tty-default", [], True, False, True),
+            ("pipe-default", [], False, False, False),
+            ("tty-json", ["--json"], True, True, False),
+            ("pipe-summary", ["--summary"], False, False, True),
+            ("tty-summary", ["--summary"], True, True, True),
+        )
+        for name, args, out_tty, err_tty, human in cases:
+            with self.subTest(name=name):
+                seen.clear()
+                stdout, stderr = Stream(out_tty), Stream(err_tty)
+                with patch.object(pf, "run", side_effect=fake_run), \
+                        patch.object(sys, "stdout", stdout), \
+                        patch.object(sys, "stderr", stderr):
+                    self.assertEqual(pf.main(["--tier", "readonly", *args]), 1)
+                if human:
+                    self.assertIsNotNone(seen["on_check"])
+                    self.assertIn("预检（readonly）：失败", stdout.getvalue())
+                    self.assertIn("阻塞：", stdout.getvalue())
+                    self.assertEqual(stdout.getvalue().count("不会结束那个进程"), 1)
+                    self.assertNotIn("schema_version", stdout.getvalue())
+                    self.assertNotIn("\x1b", stdout.getvalue() + stderr.getvalue())
+                    self.assertIn("采集目录", stderr.getvalue())
+                    if err_tty:
+                        self.assertIn("\r", stderr.getvalue())
+                    else:
+                        self.assertNotIn("\r", stderr.getvalue())
+                else:
+                    self.assertIsNone(seen["on_check"])
+                    self.assertEqual(stderr.getvalue(), "")
+                    body = json.loads(stdout.getvalue())
+                    self.assertEqual(body, report)
+                    self.assertTrue(stdout.getvalue().startswith("{"))
+
+    def test_summary_exit_codes_match_pass_fail_and_unknown(self):
+        labels = {"pass": "通过", "fail": "失败", "unknown": "未知",
+                  "not_applicable": "不适用"}
+        for result, code in (("pass", 0), ("fail", 1), ("unknown", 3), ("not_applicable", 0)):
+            report = {"schema_version": 1, "kind": "macos_preflight", "tier": "daemon",
+                      "result": result, "blocking": result in ("fail", "unknown"),
+                      "checks": [], "remediation": [],
+                      "effects": {"preflight_mutates": False}}
+            output = io.StringIO()
+            with patch.object(pf, "run", return_value=report), \
+                    contextlib.redirect_stdout(output), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(pf.main(["--summary"]), code)
+            text = output.getvalue()
+            self.assertIn(labels[result], text)
+            self.assertNotIn("schema_version", text)
+            self.assertNotIn("\x1b", text)
+            if result == "not_applicable":
+                self.assertIn("没有执行检查", text)
+
+    def test_duplicate_remediation_is_listed_once(self):
+        report = pf.assess("takeover", takeover_facts(snapshot={
+            "status": "unknown", "reason": "timeout",
+            "has_198_18": None, "mihomo_running": None}))
+        text = pf.render_summary(report)
+        self.assertEqual(text.count("不会当成没有冲突"), 1)
+        self.assertIn("预检（takeover）：未知", text)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\r", text)
+        self.assertNotIn("{", text)
+
+    def test_library_entry_points_do_not_print_human_text(self):
+        output, error = io.StringIO(), io.StringIO()
+        with patch.object(pf, "host_is_darwin", return_value=False), \
+                contextlib.redirect_stdout(output), \
+                contextlib.redirect_stderr(error):
+            self.assertEqual(pf.for_foreground({})["result"], "not_applicable")
+            self.assertEqual(pf.for_daemon_lifecycle()["result"], "not_applicable")
+            self.assertEqual(pf.for_installed_takeover()["result"], "not_applicable")
+            self.assertEqual(pf.run("readonly")["result"], "not_applicable")
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(error.getvalue(), "")
+
+    def test_non_darwin_summary_explains_the_early_exit(self):
+        output, error = io.StringIO(), io.StringIO()
+        with patch.object(pf, "host_is_darwin", return_value=False), \
+                patch.object(pf, "collect", side_effect=AssertionError("probed")), \
+                contextlib.redirect_stdout(output), \
+                contextlib.redirect_stderr(error):
+            self.assertEqual(pf.main(["--tier", "takeover", "--summary"]), 0)
+        self.assertIn("不适用", output.getvalue())
+        self.assertIn("没有执行检查", output.getvalue())
+        self.assertEqual(error.getvalue(), "")
+        self.assertNotIn("\x1b", output.getvalue())
 
     def test_non_darwin_run_does_not_probe_and_does_not_block(self):
         with patch.object(pf, "host_is_darwin", return_value=False), \
@@ -630,6 +833,50 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(report["result"], "not_applicable")
         self.assertFalse(report["blocking"])
         self.assertEqual(pf.host_is_darwin(), sys.platform == "darwin")
+
+
+RECORDED_MAC = ROOT / "tests" / "fixtures" / "macos"
+RECORDED_ARGUMENTS = [
+    "/Users/alice/.local/bin/python3",
+    "/Users/alice/.nmd/scripts/nmd_daemon.py",
+    "run-user",
+    "--config",
+    "/Users/alice/.config/nmd/daemon.json",
+]
+
+
+def installed_lsof():
+    """First absolute lsof. absolute_lsof_regression always called /usr/sbin/lsof."""
+    for path in ("/usr/sbin/lsof", "/usr/bin/lsof"):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    raise unittest.SkipTest("no absolute lsof on this host")
+
+
+class RecordedMacServiceTests(unittest.TestCase):
+    """Verbatim command output from the 2026-11-22 gui/501 acceptance."""
+
+    def test_recorded_launchctl_print_is_the_running_job(self):
+        text = (RECORDED_MAC / "launchctl-print-gui-501-nmd-daemon.txt").read_text(
+            encoding="utf-8")
+        self.assertIn("\tstate = running\n", text)
+        self.assertIn("\t\tstate = active\n", text)
+        self.assertIn("\tjob state = running\n", text)
+        self.assertEqual(pf._parse_launchctl_job(text), {
+            "state": "running",
+            "pid": 25353,
+            "arguments": list(RECORDED_ARGUMENTS),
+        })
+
+    def test_recorded_columnar_lsof_is_not_an_f_field_proof(self):
+        text = (RECORDED_MAC / "lsof-pid-25353-columnar.txt").read_text(encoding="utf-8")
+        self.assertIn("TCP 127.0.0.1:8765 (LISTEN)", text)
+        self.assertIs(pf._lsof_loopback(text, 8765), False)
+
+    def test_recorded_ps_image_is_the_plist_command(self):
+        text = (RECORDED_MAC / "ps-pid-25353.txt").read_text(encoding="utf-8")
+        self.assertIn("25353 ", text)
+        self.assertIn(" ".join(RECORDED_ARGUMENTS), text)
 
 
 class _Tree(unittest.TestCase):
@@ -722,6 +969,376 @@ class CollectTests(_Tree):
         self.assertNotIn("mihomo_executable", [item["id"] for item in report["checks"]])
         self.assertNotIn(TOKEN, json.dumps(report))
         self.assertNotIn(TAILNET, json.dumps(report))
+
+    def _agent_plist(self, script, config_path, arguments=None):
+        import plistlib
+        directory = Path.home() / "Library" / "LaunchAgents"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "io.github.zzzhty.nmd-daemon.plist"
+        path.write_bytes(plistlib.dumps({
+            "Label": "io.github.zzzhty.nmd-daemon",
+            "Note": "HTTP/1.1 200 nmd",
+            "ProgramArguments": arguments or [
+                "/usr/bin/python3", str(script), "run-user", "--config", str(config_path)],
+            "RunAtLoad": True,
+        }))
+        path.chmod(0o644)
+        return path
+
+    def _job_text(self, script, config_path, *, state="running", pid="25353"):
+        args = "\n".join([
+            "\t\t/usr/bin/python3", f"\t\t{script}", "\t\trun-user",
+            "\t\t--config", f"\t\t{config_path}"])
+        return (
+            "gui/501/io.github.zzzhty.nmd-daemon = {\n"
+            "\tstate = " + state + "\n"
+            "\tpath = /tmp/nmd HTTP/1.1 200\n"
+            "\targuments = {\n" + args + "\n\t}\n"
+            "\tpid = " + pid + "\n"
+            "}\n")
+
+    def test_running_collector_matches_only_with_the_job_and_the_socket(self):
+        self.write_config(mihomo_path=str(self.base / "missing-mihomo"), port=8765)
+        script = self.base / "scripts" / "nmd_daemon.py"
+        script.parent.mkdir()
+        script.write_text("print('nmd')\n", encoding="utf-8")
+        config_path = self.config_dir / "daemon.json"
+        self._agent_plist(script, config_path)
+        calls = []
+
+        def runner(argv):
+            calls.append(argv)
+            if argv[:2] == ["/bin/launchctl", "print"]:
+                self.assertEqual(argv[2], f"gui/{os.geteuid()}/io.github.zzzhty.nmd-daemon")
+                return {"code": 0, "error": None, "stderr": "",
+                        "stdout": self._job_text(script, config_path)}
+            self.assertEqual(argv, pf._lsof_argv(25353, 8765))
+            self.assertIn("-iTCP@127.0.0.1:8765", argv)
+            self.assertFalse(any(part.startswith("-iTCP:") for part in argv))
+            return {"code": 0, "error": None, "stderr": "", "stdout": "n127.0.0.1:8765\n"}
+
+        def refuse_connect(self, *_args, **_kwargs):
+            raise AssertionError("connect")
+
+        with self.context(), patch.object(pf, "probe_listen", return_value="busy"), \
+                patch.object(pf, "_bounded_text", side_effect=runner), \
+                patch.object(socket.socket, "connect", refuse_connect):
+            report = pf.run("readonly")
+        check = one(report, "dashboard_port")
+        self.assertEqual(report["result"], "pass")
+        self.assertEqual(check["reason"], "collector_running")
+        self.assertIn("采集器已运行", check["summary"])
+        self.assertNotIn("停掉", json.dumps(report, ensure_ascii=False))
+        self.assertEqual([item[0] for item in calls], ["/bin/launchctl", pf._lsof_binary()])
+
+    def test_recorded_job_shape_matches_only_through_the_at_address(self):
+        """The absolute_lsof_regression query ``-iTCP:127.0.0.1:port`` is not a loopback listener.
+
+        lsof's address is ``[46][protocol][@host][:port]``. A colon before the
+        host is a service name, so that query exits 1 with
+        ``unacceptable port specification`` and empty stdout. The recorded
+        ``launchctl print`` already parses as running. Coalition ``state =
+        active`` lines stay in the text; only the pid and the five arguments
+        are pointed at this process so the socket check can run for real.
+        """
+        binary = installed_lsof()
+        recorded = (RECORDED_MAC / "launchctl-print-gui-501-nmd-daemon.txt").read_text(
+            encoding="utf-8")
+        loop = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(loop.close)
+        loop.bind(("127.0.0.1", 0))
+        loop.listen(1)
+        port = loop.getsockname()[1]
+        wider = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(wider.close)
+        wider.bind(("0.0.0.0", 0))
+        wider.listen(1)
+        other_port = wider.getsockname()[1]
+        free = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        free.bind(("127.0.0.1", 0))
+        free_port = free.getsockname()[1]
+        free.close()
+
+        historical = [
+            binary, "-nP", "-a", "-p", str(os.getpid()),
+            f"-iTCP:127.0.0.1:{port}", "-sTCP:LISTEN", "-F", "n"]
+        rejected = pf._bounded_text(historical)
+        self.assertIsNone(rejected["error"])
+        self.assertEqual(rejected["code"], 1)
+        self.assertEqual(rejected["stdout"], "")
+        self.assertIn(
+            f"unacceptable port specification in: -i TCP:127.0.0.1:{port}",
+            rejected["stderr"])
+        self.assertIs(pf._lsof_loopback(rejected["stdout"], port), False)
+
+        self.write_config(mihomo_path=str(self.base / "missing-mihomo"), port=port)
+        script = self.base / "scripts" / "nmd_daemon.py"
+        script.parent.mkdir()
+        script.write_text("print('nmd')\n", encoding="utf-8")
+        config_path = self.config_dir / "daemon.json"
+        arguments = [sys.executable, str(script), "run-user", "--config", str(config_path)]
+        self._agent_plist(script, config_path, arguments=arguments)
+        text = recorded
+        for old, new in zip(RECORDED_ARGUMENTS, arguments):
+            needle = f"\t\t{old}"
+            self.assertIn(needle, text)
+            text = text.replace(needle, f"\t\t{new}", 1)
+        self.assertIn("\tpid = 25353\n", text)
+        text = text.replace("\tpid = 25353\n", f"\tpid = {os.getpid()}\n", 1)
+        self.assertEqual(pf._parse_launchctl_job(text)["pid"], os.getpid())
+        self.assertEqual(pf._parse_launchctl_job(text)["arguments"], arguments)
+        self.assertIn("\t\tstate = active\n", text)
+        self.assertIn("\tprogram = /Users/alice/.local/bin/python3\n", text)
+        seen = []
+        real = pf._bounded_text
+
+        def runner(argv):
+            if argv[:2] == ["/bin/launchctl", "print"]:
+                self.assertEqual(argv[2], f"gui/{os.geteuid()}/io.github.zzzhty.nmd-daemon")
+                return {"code": 0, "error": None, "stderr": "", "stdout": text}
+            seen.append(list(argv))
+            return real(argv)
+
+        def refuse_connect(*_args, **_kwargs):
+            raise AssertionError("connect")
+
+        with self.context(), patch.object(pf, "probe_listen", return_value="busy"), \
+                patch.object(pf, "_bounded_text", side_effect=runner), \
+                patch.object(socket.socket, "connect", refuse_connect):
+            report = pf.run("readonly")
+            wildcard = pf.inspect_dashboard_owner(other_port, config_path)
+            absent = pf.inspect_dashboard_owner(free_port, config_path)
+        check = one(report, "dashboard_port")
+        self.assertEqual(
+            (report["result"], check["reason"]),
+            ("pass", "collector_running"), check["summary"])
+        self.assertIn("采集器已运行", check["summary"])
+        self.assertNotIn("停掉", json.dumps(report, ensure_ascii=False))
+        self.assertTrue(seen)
+        self.assertIn(f"-iTCP@127.0.0.1:{port}", seen[0])
+        self.assertFalse(any(part.startswith("-iTCP:") for part in seen[0]))
+        self.assertEqual(seen[0][0], binary)
+        self.assertEqual(wildcard, {"status": "other", "reason": "busy"})
+        self.assertEqual(absent, {"status": "other", "reason": "busy"})
+
+    def test_rejected_lsof_query_is_unknown_not_another_listener(self):
+        self.write_config(mihomo_path=str(self.base / "missing-mihomo"), port=8765)
+        script = self.base / "scripts" / "nmd_daemon.py"
+        script.parent.mkdir()
+        script.write_text("# nmd\n", encoding="utf-8")
+        config_path = self.config_dir / "daemon.json"
+        self._agent_plist(script, config_path)
+
+        def runner(argv):
+            if argv[0] == "/bin/launchctl":
+                return {"code": 0, "error": None, "stderr": "",
+                        "stdout": self._job_text(script, config_path)}
+            return {
+                "code": 1, "error": None, "stdout": "",
+                "stderr": ("lsof: unacceptable port specification in: "
+                           "-i TCP:127.0.0.1:8765\n"),
+            }
+
+        with self.context(), patch.object(pf, "probe_listen", return_value="busy"), \
+                patch.object(pf, "_bounded_text", side_effect=runner):
+            report = pf.run("readonly")
+        check = one(report, "dashboard_port")
+        self.assertEqual(report["result"], "unknown")
+        self.assertEqual(pf.exit_code(report), 3)
+        self.assertEqual(check["reason"], "listener_unreadable")
+        self.assertNotIn("采集器已运行", check["summary"])
+        self.assertNotIn("停掉占用它的程序", check.get("remediation") or "")
+
+    def test_extra_lsof_name_stays_unknown(self):
+        self.write_config(mihomo_path=str(self.base / "missing-mihomo"), port=8765)
+        script = self.base / "scripts" / "nmd_daemon.py"
+        script.parent.mkdir()
+        script.write_text("# nmd\n", encoding="utf-8")
+        config_path = self.config_dir / "daemon.json"
+        self._agent_plist(script, config_path)
+
+        def runner(argv):
+            if argv[0] == "/bin/launchctl":
+                return {"code": 0, "error": None, "stderr": "",
+                        "stdout": self._job_text(script, config_path)}
+            return {"code": 0, "error": None, "stderr": "",
+                    "stdout": "n127.0.0.1:8765\nn*:8765\n"}
+
+        with self.context(), patch.object(pf, "probe_listen", return_value="busy"), \
+                patch.object(pf, "_bounded_text", side_effect=runner):
+            report = pf.run("readonly")
+        self.assertEqual(report["result"], "unknown")
+        self.assertEqual(one(report, "dashboard_port")["reason"], "listener_unreadable")
+        self.assertNotIn("采集器已运行", json.dumps(report, ensure_ascii=False))
+
+    def test_other_listener_forged_argv_and_unknown_job_do_not_pass(self):
+        self.write_config(mihomo_path=str(self.base / "missing-mihomo"), port=8765)
+        script = self.base / "scripts" / "nmd_daemon.py"
+        script.parent.mkdir()
+        script.write_text("# nmd\n", encoding="utf-8")
+        config_path = self.config_dir / "daemon.json"
+        self._agent_plist(script, config_path)
+
+        def other_socket(argv):
+            if argv[0] == "/bin/launchctl":
+                return {"code": 0, "error": None, "stderr": "",
+                        "stdout": self._job_text(script, config_path)}
+            return {"code": 1, "error": None, "stderr": "", "stdout": ""}
+
+        with self.context(), patch.object(pf, "probe_listen", return_value="busy"), \
+                patch.object(pf, "_bounded_text", side_effect=other_socket):
+            other = pf.run("readonly")
+        self.assertEqual(one(other, "dashboard_port")["status"], "fail")
+        self.assertEqual(one(other, "dashboard_port")["reason"], "busy")
+        self.assertIn("停掉占用它的程序", one(other, "dashboard_port")["remediation"])
+        self.assertNotIn("采集器已运行", one(other, "dashboard_port")["summary"])
+
+        self._agent_plist(script, config_path, arguments=[
+            "/usr/bin/python3", "/tmp/nmd", "run-user", "--config", str(config_path)])
+
+        def forbidden(argv):
+            raise AssertionError(argv)
+
+        with self.context(), patch.object(pf, "probe_listen", return_value="busy"), \
+                patch.object(pf, "_bounded_text", side_effect=forbidden):
+            forged = pf.run("readonly")
+        self.assertEqual(one(forged, "dashboard_port")["reason"], "wrong_instance")
+        self.assertNotIn("采集器已运行", one(forged, "dashboard_port")["summary"])
+
+        other_config = self.base / "other-daemon.json"
+        other_config.write_text("{}\n", encoding="utf-8")
+        self._agent_plist(script, other_config)
+        with self.context(), patch.object(pf, "probe_listen", return_value="busy"), \
+                patch.object(pf, "_bounded_text", side_effect=forbidden):
+            wrong = pf.run("readonly")
+        self.assertEqual(one(wrong, "dashboard_port")["reason"], "wrong_config")
+
+        self._agent_plist(script, config_path)
+        with self.context(), patch.object(pf, "probe_listen", return_value="busy"), \
+                patch.object(pf, "_bounded_text",
+                             return_value={"code": None, "stdout": "", "stderr": "",
+                                           "error": "tool_missing"}):
+            unclear = pf.run("readonly")
+        self.assertEqual(unclear["result"], "unknown")
+        self.assertEqual(pf.exit_code(unclear), 3)
+        self.assertEqual(one(unclear, "dashboard_port")["reason"], "job_unreadable")
+        self.assertNotIn("采集器已运行", json.dumps(unclear, ensure_ascii=False))
+
+        plist = self._agent_plist(script, config_path)
+        plist.chmod(0o666)
+        with self.context(), patch.object(pf, "probe_listen", return_value="busy"), \
+                patch.object(pf, "_bounded_text", side_effect=forbidden):
+            alien = pf.run("readonly")
+        self.assertEqual(one(alien, "dashboard_port")["reason"], "plist_untrusted")
+        self.assertEqual(alien["result"], "unknown")
+
+        self._agent_plist(script, config_path)
+        plist = Path.home() / "Library" / "LaunchAgents" / "io.github.zzzhty.nmd-daemon.plist"
+        plist.chmod(0o644)
+
+        def waiting(argv):
+            if argv[0] == "/bin/launchctl":
+                return {"code": 0, "error": None, "stderr": "",
+                        "stdout": self._job_text(script, config_path, state="waiting")}
+            raise AssertionError(argv)
+
+        with self.context(), patch.object(pf, "probe_listen", return_value="busy"), \
+                patch.object(pf, "_bounded_text", side_effect=waiting):
+            sick = pf.run("readonly")
+        self.assertEqual(one(sick, "dashboard_port")["reason"], "job_unhealthy")
+        self.assertEqual(sick["result"], "unknown")
+        self.assertNotIn("采集器已运行", json.dumps(sick, ensure_ascii=False))
+
+    def test_daemon_start_does_not_ask_who_owns_the_dashboard(self):
+        self.write_config(mihomo_path=str(self.base / "missing-mihomo"), port=8765)
+        with self.context(), \
+                patch.object(pf, "inspect_dashboard_owner", side_effect=AssertionError("owner")), \
+                patch.object(pf, "probe_listen", return_value="busy"):
+            report = pf.run("daemon")
+        self.assertNotIn("dashboard_port", [item["id"] for item in report["checks"]])
+        self.assertNotIn("采集器已运行", json.dumps(report, ensure_ascii=False))
+
+    def test_progress_is_flushed_before_the_next_probe_starts(self):
+        self.write_config(mihomo_path=str(self.base / "missing-mihomo"), port=8765)
+        err = _Capture()
+        out = io.StringIO()
+        entered = {}
+
+        def blocking_listen(port):
+            text = err.getvalue()
+            self.assertGreater(err.flushes, 0, text)
+            self.assertIn("采集目录", text)
+            self.assertNotIn("面板端口", text)
+            self.assertNotIn("\x1b", text)
+            self.assertNotIn("\r", text)
+            entered["ok"] = True
+            return "busy"
+
+        with self.context(), patch.object(pf, "probe_listen", side_effect=blocking_listen), \
+                patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            code = pf.main(["--summary"])
+        self.assertTrue(entered.get("ok"))
+        self.assertEqual(code, 1)
+        summary = out.getvalue()
+        self.assertIn("预检（readonly）：失败", summary)
+        self.assertIn("面板端口", summary)
+        self.assertEqual(summary.count("不会结束那个进程"), 1)
+        self.assertNotIn("schema_version", summary)
+        self.assertNotIn("\x1b", err.getvalue())
+        self.assertIn("[失败] 面板端口", err.getvalue())
+
+    def test_explicit_json_matches_the_report_and_has_no_progress(self):
+        err = _Capture()
+        out = io.StringIO()
+        with self.context(), patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            expected = pf.run("readonly")
+            code = pf.main(["--json"])
+        self.assertEqual(code, pf.exit_code(expected))
+        self.assertEqual(out.getvalue(),
+                         json.dumps(expected, ensure_ascii=False, indent=2) + "\n")
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(err.flushes, 0)
+
+    def test_missing_daemon_config_summary_names_the_gap(self):
+        err = _Capture()
+        out = io.StringIO()
+        with self.context(), \
+                patch.object(pf, "probe_activity", return_value=dict(INACTIVE)), \
+                patch.object(pf, "probe_snapshot", side_effect=AssertionError("snapshot")), \
+                patch.object(pf, "probe_listen", side_effect=AssertionError("listen")), \
+                patch.object(pf, "probe_version", side_effect=AssertionError("version")), \
+                patch.object(pf, "probe_geodata", side_effect=AssertionError("geodata")), \
+                patch.object(pf, "probe_tailscale_status", side_effect=AssertionError("status")), \
+                patch.object(sys, "stdout", out), patch.object(sys, "stderr", err):
+            code = pf.main(["--tier", "daemon", "--summary"])
+        self.assertEqual(code, 1)
+        text = out.getvalue()
+        self.assertIn("预检（daemon）：失败", text)
+        self.assertIn("没有 daemon.json", text)
+        self.assertIn("nmd macos daemon init", text)
+        self.assertNotIn("schema_version", text)
+        self.assertNotIn("\x1b", err.getvalue())
+        self.assertNotIn("\r", err.getvalue())
+        self.assertIn("[失败] 守护配置", err.getvalue())
+
+
+class _Capture(io.TextIOBase):
+    def __init__(self):
+        self.parts = []
+        self.flushes = 0
+
+    def write(self, data):
+        self.parts.append(data)
+        return len(data)
+
+    def flush(self):
+        self.flushes += 1
+
+    def isatty(self):
+        return False
+
+    def getvalue(self):
+        return "".join(self.parts)
 
 
 class LifecycleTests(_Tree):

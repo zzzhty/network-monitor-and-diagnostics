@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import shlex
 import shutil
 import subprocess
@@ -439,6 +440,19 @@ def bootstrap(args):
                 monitor_install(root)
 
 
+def _restore_pending(root, previous):
+    """Put pendingApply back when the fast-forward did not change HEAD.
+
+    An unset value stays unset. Writing ``false`` over an absent key would
+    make ``nmd status`` report a pending state the installation did not have.
+    """
+    if previous:
+        setting(root, "pendingApply", previous)
+        return
+    subprocess.run(["git", "config", "--file", str(root / ".git/config"),
+                    "--unset", "nmd.pendingApply"], check=False)
+
+
 def update(root, check_only):
     managed(root)
     with lock(root / ".git" / "nmd.lock"):
@@ -473,9 +487,18 @@ def update(root, check_only):
             clean(root)
             if git(root, "rev-parse", "HEAD") != previous:
                 raise ManagerError("校验期间安装版本被其他程序修改；未更新。")
+            previous_pending = setting(root, "pendingApply")
             setting(root, "pendingApply", "true")
-            git(root, "merge", "--ff-only", target)
+            try:
+                git(root, "merge", "--ff-only", target)
+            except subprocess.CalledProcessError:
+                _restore_pending(root, previous_pending)
+                raise
         print("代码更新完成；没有应用网络配置或重启服务。需要时运行 nmd apply。", flush=True)
+        if nmd_platform.name() == "macos" and setting(root, "desktopInstalled") == "true":
+            print("桌面壳仍是已安装的那一份；这次更新没有重装 ~/Applications 里的应用，"
+                  "菜单名和目录大小写也不会变。需要时运行 nmd desktop install"
+                  "（无 sudo，会构建）。", flush=True)
         if nmd_platform.name() == "macos":
             # launchd keeps running the old code until the daemon restarts.
             try:
@@ -564,6 +587,7 @@ def _macos_info_plist(executable, identifier, version, name):
             f'\t<key>CFBundleIdentifier</key><string>{_xml(identifier)}</string>\n'
             '\t<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n'
             f'\t<key>CFBundleName</key><string>{_xml(name)}</string>\n'
+            f'\t<key>CFBundleDisplayName</key><string>{_xml(name)}</string>\n'
             '\t<key>CFBundlePackageType</key><string>APPL</string>\n'
             '\t<key>CFBundleIconFile</key><string>AppIcon</string>\n'
             f'\t<key>CFBundleShortVersionString</key><string>{_xml(version)}</string>\n'
@@ -725,6 +749,257 @@ def desktop_main(root, args):
         _desktop_status(root, paths)
 
 
+def _dir_identity(path):
+    """Device and inode via lstat, so a symlink is not the directory it names."""
+    info = os.lstat(path)
+    return (info.st_dev, info.st_ino)
+
+
+def _stored_dir_entry(path):
+    """The directory entry as stored, not the case requested by ``path``.
+
+    Returns the entry, ``None`` when nothing matches, or ``"ambiguous"`` when
+    more than one case variant exists. An exact name wins over a folded one.
+    """
+    parent = path.parent
+    try:
+        names = [entry.name for entry in parent.iterdir()]
+    except OSError:
+        return None
+    if path.name in names:
+        return parent / path.name
+    folded = [name for name in names if name.casefold() == path.name.casefold()]
+    if len(folded) == 1:
+        return parent / folded[0]
+    if folded:
+        return "ambiguous"
+    return None
+
+
+def _desired_occupied(stored, desired):
+    """``absent``, ``same`` inode, or ``other``. Existence alone is not enough."""
+    try:
+        exists = desired.exists()
+    except OSError as exc:
+        raise ManagerError(
+            "desktop_bundle_case_failed:无法确认目标目录;未改名、未删除") from exc
+    if not exists:
+        return "absent"
+    try:
+        same = _dir_identity(stored) == _dir_identity(desired)
+    except OSError as exc:
+        raise ManagerError(
+            "desktop_bundle_case_failed:无法确认目标目录;未改名、未删除") from exc
+    return "same" if same else "other"
+
+
+def _two_step_case_rename(stored, desired):
+    """Change only the stored case of one directory. Never unlinks it."""
+    try:
+        stored_id = _dir_identity(stored)
+    except OSError as exc:
+        raise ManagerError(
+            "desktop_bundle_case_failed:无法确认应用包;未改名、未删除") from exc
+    temp = stored.parent / f".nmd-bundle-case-{os.getpid()}-{stored_id[1]}"
+    try:
+        if temp.exists():
+            raise ManagerError(
+                "desktop_bundle_case_busy:临时改名路径已存在;未改名、未删除")
+    except ManagerError:
+        raise
+    except OSError as exc:
+        raise ManagerError(
+            "desktop_bundle_case_failed:无法确认临时路径;未改名、未删除") from exc
+    try:
+        os.rename(stored, temp)
+        try:
+            os.rename(temp, desired)
+        except OSError:
+            try:
+                os.rename(temp, stored)
+            except OSError:
+                pass
+            raise
+    except ManagerError:
+        raise
+    except OSError as exc:
+        raise ManagerError(
+            "desktop_bundle_case_failed:应用包大小写未能改好;未删除原目录") from exc
+    after = _stored_dir_entry(desired)
+    ok = isinstance(after, Path) and after.name == desired.name
+    if ok:
+        try:
+            ok = _dir_identity(after) == stored_id
+        except OSError:
+            ok = False
+    if not ok:
+        try:
+            if (not stored.exists() and desired.exists() and not desired.is_symlink()
+                    and _dir_identity(desired) == stored_id):
+                os.rename(desired, stored)
+        except OSError:
+            pass
+        raise ManagerError(
+            "desktop_bundle_case_failed:应用包大小写未能改好;未删除原目录")
+    return after
+
+
+def _align_bundle_directory(current, desired):
+    """Point a receipt bundle at the product name when only case differs.
+
+    ``exists(NMD.app)`` is true for ``nmd.app`` on a case-insensitive volume,
+    and both names are one inode. This renames that entry. It does not treat
+    the two spellings as different apps and does not delete either.
+    """
+    stored = _stored_dir_entry(current)
+    if stored is None:
+        return current
+    if stored == "ambiguous":
+        raise ManagerError(
+            "desktop_bundle_case_conflict:目标目录大小写不唯一;未改名、未删除")
+    if stored.is_symlink() or not stored.is_dir():
+        raise ManagerError(
+            "desktop_bundle_case_failed:应用包不是普通目录;未改名、未删除")
+    if stored.name == desired.name:
+        return stored
+    if stored.parent != desired.parent or stored.name.casefold() != desired.name.casefold():
+        return current
+    if desired.is_symlink():
+        raise ManagerError(
+            "desktop_bundle_case_failed:目标路径是符号链接;未改名、未删除")
+    if _desired_occupied(stored, desired) == "other":
+        raise ManagerError(
+            "desktop_bundle_case_conflict:目标目录已被另一份应用占用;未改名、未删除")
+    return _two_step_case_rename(stored, desired)
+
+
+def _retarget_paths(paths, old_app, new_app):
+    old, new = str(old_app), str(new_app)
+    updated = {}
+    for key, path in paths.items():
+        text = str(path)
+        if text == old or text.startswith(old + os.sep):
+            updated[key] = Path(new + text[len(old):])
+        else:
+            updated[key] = path
+    return updated
+
+
+def _rewrite_autostart_binary(root, receipt, paths, old_binary, new_binary):
+    """Point an existing login item at the renamed bundle.
+
+    The plist stores the path as XML, so a home directory containing ``&``,
+    ``<``, ``>`` or quotes is not the raw string on disk. Parse the values and
+    replace only an argument equal to the old path. Other keys stay. This does
+    not create a login item and does not turn RunAtLoad on.
+    """
+    path = paths.get("autostart")
+    if path is None or str(old_binary) == str(new_binary):
+        return
+    if "autostart" not in (receipt.get("files") or {}) or not path.is_file():
+        return
+    old, new = str(old_binary), str(new_binary)
+    try:
+        data = plistlib.loads(path.read_bytes())
+    except (OSError, ValueError, TypeError, plistlib.InvalidFileException) as exc:
+        raise ManagerError(
+            "desktop_autostart_unreadable:登录项不是可解析的 plist;未改写、未删除") from exc
+    if not isinstance(data, dict):
+        raise ManagerError(
+            "desktop_autostart_unreadable:登录项不是可解析的 plist;未改写、未删除")
+    arguments = data.get("ProgramArguments")
+    if (not isinstance(arguments, list)
+            or any(not isinstance(item, str) for item in arguments)):
+        raise ManagerError(
+            "desktop_autostart_unreadable:登录项没有程序参数;未改写、未删除")
+    if old not in arguments:
+        return
+    updated = dict(data)
+    updated["ProgramArguments"] = [new if item == old else item for item in arguments]
+    text = plistlib.dumps(updated, sort_keys=False).decode("utf-8")
+    _desktop_write_file(root, receipt, "autostart", path, text)
+
+
+def _macos_refresh_bundle_case(root, receipt, paths):
+    """Rename nmd.app to NMD.app when the product name changed only by case."""
+    _, _, product = _desktop_metadata(root / DESKTOP_CRATE)
+    desired = Path.home() / "Applications" / f"{product}.app"
+    current = _macos_bundle_root(paths)
+    if (current.parent != desired.parent
+            or current.name.casefold() != desired.name.casefold()
+            or not current.exists()):
+        return paths
+    install_scope._plain_path(current)
+    new_app = _align_bundle_directory(current, desired)
+    if new_app.name == current.name and str(new_app) == str(current):
+        return paths
+    new_paths = _retarget_paths(paths, current, new_app)
+    previous = dict(receipt["paths"])
+    receipt["paths"] = {key: str(path) for key, path in new_paths.items()}
+    try:
+        _save_desktop_receipt(root, receipt)
+    except Exception:
+        receipt["paths"] = previous
+        try:
+            if not current.exists() and new_app.exists() and not new_app.is_symlink():
+                os.rename(new_app, current)
+        except OSError:
+            pass
+        raise
+    try:
+        _rewrite_autostart_binary(
+            root, receipt, new_paths, paths["binary"], new_paths["binary"])
+    except Exception:
+        # The directory and the receipt already agree. Leave both; do not delete.
+        raise
+    return new_paths
+
+
+def _plist_visible_name(info_path):
+    try:
+        import plistlib
+        data = plistlib.loads(info_path.read_bytes())
+    except (OSError, ValueError, TypeError, plistlib.InvalidFileException):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in ("CFBundleDisplayName", "CFBundleName"):
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _macos_name_hint(root, paths):
+    try:
+        _, _, product = _desktop_metadata(root / DESKTOP_CRATE)
+    except ManagerError:
+        return None
+    app = _macos_bundle_root(paths)
+    try:
+        present = app.exists()
+    except OSError:
+        return None
+    if not present:
+        return None
+    stored = _stored_dir_entry(app)
+    stored_name = stored.name if isinstance(stored, Path) else None
+    visible = None
+    info = paths.get("info")
+    if info is not None and info.is_file():
+        visible = _plist_visible_name(info)
+    wanted = f"{product}.app"
+    folder_mismatch = (stored_name is not None and stored_name.casefold() == wanted.casefold()
+                       and stored_name != wanted)
+    name_mismatch = visible is not None and visible != product
+    if not folder_mismatch and not name_mismatch:
+        return None
+    shown = visible or stored_name or product
+    return (f"显示名称: {shown}。源码产品名是 {product}。"
+            "nmd update 不会重装桌面壳；要改菜单名和目录大小写，请运行 "
+            "nmd desktop install（无 sudo，会构建）。")
+
+
 def _macos_install(root, receipt, paths, built, crate):
     """Wrap the cargo binary in a minimal unsigned local .app; no bundler dependency."""
     identifier, version, product = _desktop_metadata(crate)
@@ -765,6 +1040,7 @@ def _desktop_install(root, paths):
                           "paths": {key: str(path) for key, path in paths.items()}, "files": {}}
     _save_desktop_receipt(root, receipt)
     if sys.platform == "darwin":
+        paths = _macos_refresh_bundle_case(root, receipt, paths)
         _macos_install(root, receipt, paths, built, crate)
     else:
         for key, source, mode in (("binary", built, 0o755),
@@ -835,11 +1111,14 @@ def _desktop_status(root, paths):
     installed = paths["binary"].is_file()
     if sys.platform == "darwin":
         app = _macos_bundle_root(paths)
+        hint = _macos_name_hint(root, paths)
         print(f"安装范围: {scope_of(root)}\n"
               f"桌面壳: {'已安装' if installed else '未安装'}\n"
               f"应用包: {app} ({'存在' if app.is_dir() else '不存在'})\n"
               f"开机自启: {'已开启' if paths['autostart'].is_file() else '未开启'}\n"
-              f"提示: 开启自启 nmd desktop autostart on;卸载 nmd desktop uninstall", flush=True)
+              + (f"{hint}\n" if hint else "")
+              + "提示: 开启自启 nmd desktop autostart on;卸载 nmd desktop uninstall",
+              flush=True)
         return
     print(f"安装范围: {scope_of(root)}\n"
           f"桌面壳: {'已安装' if installed else '未安装'}\n"
@@ -893,10 +1172,86 @@ def installation_status(root):
           f"工作区: {'有修改' if git(root, 'status', '--porcelain') else '干净'}", flush=True)
 
 
+MACOS_HELP = """\
+NMD macOS：默认只做监控和诊断，不接管流量
+
+监控和诊断
+  monitor config-check --config FILE
+  monitor run --config FILE --state-dir DIR [--once]
+  monitor status [--state-dir DIR] [--dry-run]
+                                       --dry-run 打印合成快照后退出，不读本机、不建状态目录
+  gui [--state-dir DIR] [--config FILE] [--port PORT] [--dry-run]
+                                       面板可在「设置与帮助」编辑监控配置。
+                                       --dry-run 用合成数据打开面板，不采集本机、不读来源配置
+  machine capabilities | machine status --state-dir DIR
+  desktop install|uninstall|status|autostart on|off
+                                       用户级桌面壳，见 docs/desktop.md
+
+安装、更新、应用
+  bootstrap --manager-only             建立管理安装。macOS 必须带 --manager-only
+  update [--check]                     快进代码。不部署网络，不重载守护
+  apply / refresh                      记录当前版本。已安装守护时先补齐缺少的地理数据，
+                                       再做只读预检，通过后才 daemon restart。
+                                       restart 等于先 stop 再 start。下载或预检失败不 stop。
+                                       不部署 Linux 网络，不改 on_boot，不调用 takeover-start。
+                                       用户 LaunchAgent 不在这次重载里。
+                                       进行中的接管会被 stop 回退。
+                                       on_boot 为 true 时，新的一次开机可能开始接管
+
+实验性常驻守护（按下面的顺序；不是与外部客户端一起用时的默认路径）
+  onboard                              交互终端逐项填写。确认前不下载、不写配置
+  onboard --server ADDR --port PORT
+  onboard --inputs FILE                非交互。不安装 Tailscale。mihomo 不在时才放到
+                                       当前用户可写目录。不加载守护，不把 on_boot 改成 true，
+                                       不执行 apply。不要 sudo
+  macos geodata ensure [--geodata-dir DIR] [--inputs FILE]
+                                       下载缺少的 geosite.dat / geoip.metadb。不要 sudo。
+                                       预检、help、status 和面板不会跑这一步
+  macos preflight [--tier readonly|daemon|takeover] [--json|--summary]
+                                       只读预检。终端逐项显示并在末尾给中文摘要；
+                                       非终端默认仍是完整 JSON。--json 只要 JSON。
+                                       --summary 在非终端也给摘要。默认 readonly。不会下载
+  macos daemon init --inputs FILE [--mihomo PATH]
+                                       写入 daemon.json。on_boot 固定为 JSON false。
+                                       拒绝占位地址 203.0.113.20。不覆盖已有文件。不要 sudo
+  macos daemon on-boot [on|off|status]
+                                       只读写 takeover.on_boot。不加载守护，也不开始接管。
+                                       不要 sudo。之后的 start 或 apply 只有在被当成新的一次开机时
+                                       才可能马上接管
+  macos daemon install|uninstall|start|stop|restart|status|takeover-start|takeover-stop
+                                       root supervisor 与用户 daemon。这些动作不改 on_boot。
+                                       restart 等于先 stop 再 start。预检失败则不 stop。
+                                       进行中的接管会被这次 stop 回退
+  macos accept                         2 分钟验收：独立 root 回退进程就绪后才改网络
+  macos takeover|rollback              实验性 sudo 前台接管。见 docs/macos-mihomo-tailscale.md
+
+Linux 的网络部署与 systemd 生命周期在 macOS 不支持。
+子命令一览：nmd macos
+"""
+
+MACOS_SUBCOMMANDS = """\
+nmd macos 子命令。这是实验路径，不是默认监控。总览见 nmd help。
+
+  geodata ensure [--geodata-dir DIR] [--inputs FILE]
+  preflight [--tier readonly|daemon|takeover] [--json|--summary]
+  daemon init --inputs FILE [--mihomo PATH]
+  daemon on-boot [on|off|status]
+  daemon install|uninstall|start|stop|restart|status|takeover-start|takeover-stop
+  accept --inputs FILE --state-dir DIR
+  takeover --inputs FILE
+  rollback [--state-dir DIR]
+
+restart 等于先 stop 再 start。install、start、restart 和 apply 不改 on_boot。
+init 拒绝占位地址 203.0.113.20。某一条的参数：nmd macos <子命令> --help
+"""
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     command = argv[0] if argv else "help"
     platform = nmd_platform.name()
+    if command == "demo":
+        raise ManagerError("没有 demo 命令。合成数据用 nmd gui --dry-run，或 nmd monitor status --dry-run。")
     if command == "onboard":
         from nmd_onboard import main as onboard_main
         raise SystemExit(onboard_main(argv[1:]))
@@ -910,15 +1265,14 @@ def main(argv=None):
                 "网络部署、出口来源、systemd 和桌面壳安装不在此平台。")
         if command in {"help", "--help", "-h"}:
             print("NMD Windows：本机采集与诊断（不接管流量）\n"
-                  "  demo [--once] [--port PORT]  临时合成数据演示\n"
                   "  monitor config-check --config FILE\n"
                   "  monitor run --config FILE [--state-dir DIR] [--once]  前台采集\n"
-                  "  monitor status [--state-dir DIR]\n"
+                  "  monitor status [--state-dir DIR] [--dry-run]  --dry-run 只打印合成快照\n"
                   "  monitor install    登记当前用户的计划任务，不启动、不设登录触发\n"
                   "  monitor enable     登录时启动；不立即采集\n"
                   "  monitor disable    取消登录触发；不停止正在运行的采集\n"
                   "  monitor start|stop|restart|service-status|logs|uninstall\n"
-                  "  gui [--port PORT]  面板可在「设置与帮助」编辑监控配置\n"
+                  "  gui [--port PORT] [--dry-run]  面板可编辑监控配置；--dry-run 只用合成数据\n"
                   "  machine capabilities | machine status\n"
                   "  bootstrap          当前用户安装（不要加 --system）\n"
                   "  update [--check]   快进更新代码，不部署网络、不重启任务\n"
@@ -927,7 +1281,7 @@ def main(argv=None):
                   "计划任务在登录后运行，不等同于开机即采集。详见 docs/windows.md。")
             return
     if platform not in ("linux", "windows"):
-        allowed = {"monitor", "gui", "machine", "demo", "help", "--help", "-h", "version"}
+        allowed = {"monitor", "gui", "machine", "help", "--help", "-h", "version"}
         if platform == "macos":
             # User-level shell lifecycle, code update, and an explicit apply that
             # reloads an installed daemon after preflight. That reload can roll
@@ -937,50 +1291,13 @@ def main(argv=None):
         if (command not in allowed
                 or (command == "monitor" and len(argv) > 1 and argv[1] in service_actions)):
             raise ManagerError("此命令仅支持 Linux；macOS 仅支持源码诊断 CLI、只读诊断 GUI"
-                               "（「设置与帮助」页可编辑监控配置）、模拟 demo、"
+                               "（「设置与帮助」页可编辑监控配置）、"
                                "管理安装（bootstrap --manager-only）、代码更新、"
                                "nmd apply / refresh（预检通过后才重载已安装的常驻守护）、"
                                "用户级桌面壳与常驻守护（nmd macos daemon）；"
                                "不管理 Linux 网络部署或 systemd。")
         if command in {"help", "--help", "-h"}:
-            print("NMD macOS：只读诊断（不接管流量）与用户级桌面壳\n"
-                  "  demo [--once] [--port PORT]  临时合成数据演示，不采集本机、不读取来源配置\n"
-                  "  monitor config-check --config FILE\n"
-                  "  monitor run --config FILE --state-dir DIR [--once]  显式前台采集\n"
-                  "  monitor status --state-dir DIR\n"
-                  "  gui [--state-dir DIR] [--config FILE] [--port PORT]  面板可在「设置与帮助」编辑监控配置\n"
-                  "  machine capabilities | machine status --state-dir DIR\n"
-                  "  onboard                 在交互终端里逐项填写。确认前不下载、不写配置\n"
-                  "  onboard --server ADDR --port PORT  或 --inputs FILE  非交互；非终端请用这种写法\n"
-                  "                         检查官方 Tailscale 与 mihomo。缺了就停止，不写配置、不接管。\n"
-                  "                         macOS 不安装 Tailscale。mihomo 不在时才放到当前用户可写的目录。\n"
-                  "                         不加载守护，不把 on_boot 改成 true，不执行 apply。不要 sudo\n"
-                  "  bootstrap --manager-only  建立管理安装（macOS 必须 --manager-only）\n"
-                  "  update [--check]  快进更新代码，不部署网络、不重载守护\n"
-                  "  apply / refresh       记录当前版本；已安装守护时先补齐缺少的地理数据，再做只读预检，通过后才 daemon restart。"
-                  "不部署 Linux 网络。下载或预检失败不 stop。进行中的接管会被 stop 回退；on_boot 为 true 时，新的一次开机可能开始接管\n"
-                  "  desktop install/uninstall/status/autostart on|off  桌面壳，见 docs/desktop.md\n"
-                  "  macos accept           2 分钟验收：独立 root 回退进程就绪后才改网络\n"
-                  "  macos takeover|rollback  实验性 sudo 前台接管（绝对截止，STOP/到期幂等回退），\n"
-                  "                         见 docs/macos-mihomo-tailscale.md\n"
-                  "  macos preflight [--tier readonly|daemon|takeover]\n"
-                  "                         只读预检。默认 readonly，不要求 mihomo；"
-                  "daemon 在 start/restart 之前；takeover 在改网络之前。不会下载\n"
-                  "  macos geodata ensure [--geodata-dir DIR] [--inputs FILE]\n"
-                  "                         下载生成规则缺少的 geosite.dat / geoip.metadb。"
-                  "不要 sudo。预检、help、status 和面板不会跑这一步\n"
-                  "  macos daemon init --inputs FILE [--mihomo PATH]\n"
-                  "                         用真实 Tailnet 地址写入 daemon.json。on_boot 固定为 JSON false。"
-                  "不安装、不加载、不 sudo，拒绝占位地址 203.0.113.20，不覆盖已有文件\n"
-                  "  macos daemon on-boot [on|off|status]\n"
-                  "                         只读写 daemon.json 的 takeover.on_boot（JSON 布尔）。"
-                  "不加载守护，也不开始接管。不要 sudo。"
-                  "之后的 start 或 apply 只有在被当成新的一次开机时才可能马上接管\n"
-                  "  macos daemon install/uninstall/start/stop/restart/status/takeover-start/takeover-stop\n"
-                  "                         常驻守护（root supervisor + 用户 daemon），默认不自动接管；"
-                  "这些动作不改 on_boot。restart 等于先 stop 再 start。预检失败则不 stop。"
-                  "进行中的接管会被这次 stop 回退\n"
-                  "Linux 的网络部署与 systemd 生命周期在 macOS 不支持。")
+            print(MACOS_HELP, end="")
             return
         if command == "version":
             if argv[1:]:
@@ -1061,16 +1378,25 @@ def main(argv=None):
         if argv[1:2] == ["daemon"]:
             from nmd_daemon import cli_daemon
             raise SystemExit(cli_daemon(argv[2:]))
+        if len(argv) == 1 or argv[1] in {"help", "-h", "--help"}:
+            print(MACOS_SUBCOMMANDS, end="")
+            return
+        if argv[1] not in {"accept", "takeover", "rollback",
+                           "rollback-watch", "rollback-sentinel"}:
+            print(MACOS_SUBCOMMANDS, end="", file=sys.stderr)
+            raise SystemExit(2)
         from macos_takeover import main as takeover_cli
         raise SystemExit(takeover_cli(argv[1:]))
-    if command in {"monitor", "gui", "machine", "demo"}:
+    if command in {"monitor", "gui", "machine"}:
         # Observability also works in an uninstalled checkout, without sudo.
-        from observability import main as observe
+        from observability import main as observe, run_synthetic_if_requested
         try:
+            if run_synthetic_if_requested(argv):
+                return
             kwargs = {"sources_dir": None}
-            if platform == "linux" and command != "demo":
+            if platform == "linux":
                 kwargs["sources_dir"] = source_directory(ROOT)
-            if (platform == "linux" and command != "demo"
+            if (platform == "linux"
                     and (ROOT / ".git").is_dir() and setting(ROOT, "home") == str(ROOT)):
                 scope = scope_of(ROOT)
                 kwargs = {"state_dir": Path(setting(ROOT, "stateDir")),
@@ -1085,7 +1411,7 @@ def main(argv=None):
                         raise ManagerError("系统 monitor 尚未安装；管理员先运行 nmd monitor install。")
                     if _euid() != account.pw_uid:
                         raise ManagerError("系统监控数据仅限 nmd-monitor UID；GUI/读取请由管理员以该身份运行，或使用个人模式。不会放宽权限。")
-            elif (platform == "windows" and command != "demo"
+            elif (platform == "windows"
                     and (ROOT / ".git").is_dir() and setting(ROOT, "home") == str(ROOT)):
                 kwargs = {"state_dir": Path(setting(ROOT, "stateDir")),
                           "config_file": Path(setting(ROOT, "configDir")) / "monitor.json",
@@ -1113,7 +1439,7 @@ def main(argv=None):
         bootstrap(parser.parse_args(argv[1:]))
         return
     if command in ("help", "--help", "-h"):
-        print("通道管理：nmd channel --help（兼容 nmd source；私有配置、显式刷新和选择）\n独立诊断：nmd monitor --help | nmd gui --help | nmd machine capabilities | nmd demo\n\n"
+        print("通道管理：nmd channel --help（兼容 nmd source；私有配置、显式刷新和选择）\n独立诊断：nmd monitor --help | nmd gui --help | nmd machine capabilities\n合成数据：nmd monitor status --dry-run | nmd gui --dry-run\n\n"
               "  onboard                 交互终端逐项填写。端口直接回车为 1080。确认前不下载、不写配置。\n"
               "                         非终端请用 onboard --server ADDR --port 1080 或 --inputs FILE。\n"
               "                         Tailscale 缺失则停止（仓库没有安装器）。\n"

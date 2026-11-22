@@ -11,21 +11,21 @@ Channel 管理连接来源，Node 表示实际出口，Policy 只引用两个明
 中的节点，不再要求“一条订阅 + 一条 Tailnet”。`nmd channel` 与旧 `nmd source` 共用后端。
 Linux GUI 可添加/重命名并管理明确主备；保存只写私有配置，不自动刷新、探测、部署或切换。
 添加、订阅刷新、网络 apply、节点选择仍是独立动作。macOS 面板可编辑监控配置（仅写用户
-自己的 monitor.json，不启动采集）；出口控制仍仅 Linux，demo 完全只读。
+自己的 monitor.json，不启动采集）；出口控制仍仅 Linux，`--dry-run` 完全只读。
 
 ## macOS 实验性只读诊断
 
 源码 CLI 与浏览器面板现支持 macOS；需要已有的 Python 3.9+ 与 Bash，无原生 `.app` 包装。
-本节默认不安装服务、不配置代理，也不接管系统流量；例外是两条显式的实验路径：`sudo nmd macos takeover`（单次 sudo 前台、绝对截止、幂等回退）与 `nmd macos daemon install`（Paseo 式常驻守护：root 管理器监督接管、健康驱动回退、面板归属 daemon，默认关），见 [docs/macos-mihomo-tailscale.md](docs/macos-mihomo-tailscale.md)。先用安全演示查看现有面板：
+本节默认不安装服务、不配置代理，也不接管系统流量；例外是两条显式的实验路径：`sudo nmd macos takeover`（单次 sudo 前台、绝对截止、幂等回退）与 `nmd macos daemon install`（Paseo 式常驻守护：root 管理器监督接管、健康驱动回退、面板归属 daemon，默认关），见 [docs/macos-mihomo-tailscale.md](docs/macos-mihomo-tailscale.md)。先用合成数据查看现有面板：
 
 ```bash
 cd ~/Projects/network-monitor-and-diagnostics
 ./nmd machine capabilities
-./nmd demo --once          # 临时合成快照 JSON；不运行真实采集或 HTTP 服务
-./nmd demo --port 8765     # 前台只读演示，浏览器访问 http://127.0.0.1:8765/
+./nmd monitor status --dry-run   # 临时合成快照 JSON；不运行真实采集或 HTTP 服务
+./nmd gui --dry-run --port 8765  # 前台只读面板，浏览器访问 http://127.0.0.1:8765/
 ```
 
-演示只使用自动清理的临时数据库；页面明确标记模拟样本，不读取真实出口来源或网络工具配置。
+`--dry-run` 只使用自动清理的临时数据库；页面明确标记模拟样本，不读取真实出口来源或网络工具配置。
 CLI、SQLite 历史、事件/空窗逻辑及只读 GUI 复用现有实现。macOS 的本机适配器只提供接口名称、
 可用的链路状态、IPv4 路由指纹与默认路由条数；缺失信息明确为未知，systemd 服务不可用。
 真实本机采样需另行显式运行前台 `monitor run`；本次验证仅用 fixtures 与回环服务。
@@ -171,6 +171,7 @@ nmd test-stop        # 临时停 mihomo 验证 Tailscale，结束时恢复原运
 `nmd onboard` 在 Linux 上把 `NMD_VPS_TS_IP` 写到当前用户的端点文件（已记录的 `configDir/nmd-local.env`，否则是 `~/.config/nmd/nmd-local.env`），不写 `/etc/mihomo/nmd-local.env`，也不填文档占位的公网地址。端口只能是现有路径里的 1080，地址只能是 Tailnet 的 IPv4。交互询问里的代理名会核对，但不会写入这个文件。它不执行 `apply`。无参数只在交互终端里询问；管道或脚本里请带 `--server` 和 `--port`，或使用 `--inputs`。macOS 上的同名命令见 [docs/macos.md](docs/macos.md)，不下载 Tailscale。
 
 `nmd update` 不再隐式部署网络，即使显示待应用也不会自动重试 apply。
+快进失败时当前版本不变，`pendingApply` 恢复为更新前的值（原先未设置则仍不设置），不会把未改变的修订标成待应用。
 macOS 的 `nmd apply` / `refresh` 不做上面的 Linux 网络部署。它记录当前版本；已安装常驻守护时，若这次重载需要地理数据，先补齐缺少的文件，再做只读预检，通过后才执行 `nmd macos daemon restart`（先 stop 再 start）。下载或预检失败不 stop、不 sudo。若当时有进行中的接管，这次 stop 会按快照回退路由、DNS 或 Tailscale exit node；`on_boot` 为 true 时，新的一次开机可能开始接管。见 [docs/macos.md](docs/macos.md) 与 [docs/macos-mihomo-tailscale.md](docs/macos-mihomo-tailscale.md)。
 `nmd status` 的“待应用”表示当前代码尚未完成显式网络部署，不表示 monitor 安装失败；
 只使用诊断时无需为了清除该状态而运行 apply。网络部署失败后，修复问题并显式重试
@@ -245,6 +246,8 @@ CLI、持续采集与本机浏览器面板分别运行；关闭面板不停止�
 Tauri 桌面壳（托盘、自动切换系统通知；逻辑仍唯一由 Python 拥有），Linux/macOS 上
 `nmd desktop install` 一条命令用户级安装（需 Rust 工具链；macOS 无需证书、不生成
 DMG，首次先 `./install.sh --manager-only`，见 [docs/desktop.md](docs/desktop.md)）。
+`nmd update` 不会重装已经装好的桌面壳；macOS 上要更新菜单名或 `NMD.app` 时再跑一次
+`nmd desktop install`。
 
 ```bash
 # 先验证本地观测配置；不会发出主动网络探测

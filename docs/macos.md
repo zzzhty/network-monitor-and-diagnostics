@@ -16,19 +16,19 @@ macOS 是桌面机。NMD 在这里的定位是监控（monitor）和诊断（dia
 ```bash
 cd ~/Projects/network-monitor-and-diagnostics
 ./nmd machine capabilities
-./nmd demo --once
-./nmd demo --port 8765
+./nmd monitor status --dry-run
+./nmd gui --dry-run --port 8765
 ```
 
-`--once` 输出合成快照 JSON 后退出，不启动 HTTP 服务。普通 demo 在前台绑定
-`127.0.0.1:8765`，浏览器手动访问 `http://127.0.0.1:8765/`；Ctrl+C 关闭并自动清理
-临时状态目录。所有样本带 `synthetic: true`，快照标记 `collector.data_origin: demo`，
-页面始终显示“模拟演示”，采集器卡片显示“模拟样本”。未启动真实采集器、没有主动探测，
-也不读取 HOME 下的出口来源、代理、VPN 或其他网络工具配置。
-演示记录只生成一次，稍后显示过期属于预期行为，不会后台刷新假数据。
+`monitor status --dry-run` 输出合成快照 JSON 后退出，不启动 HTTP 服务。
+`gui --dry-run` 在前台绑定 `127.0.0.1:8765`，浏览器手动访问 `http://127.0.0.1:8765/`；
+Ctrl+C 关闭并自动清理临时状态目录。所有样本带 `synthetic: true`，快照标记
+`collector.data_origin: demo`，页面始终显示“模拟演示”，采集器卡片显示“模拟样本”。
+未启动真实采集器、没有主动探测，也不读取 HOME 下的出口来源、代理、VPN 或其他网络工具配置。
+合成记录只生成一次，稍后显示过期属于预期行为，不会后台刷新假数据。
 
 只读面板与采集器独立。启动普通 `gui` 或刷新页面不会启动采集；`monitor status` 只读取
-已有 SQLite，状态不存在时返回 `no_data` 且不创建目录。Linux 的新出口控制界面与自动故障切换保留。macOS 和 demo 的出口控制按钮禁用，
+已有 SQLite，状态不存在时返回 `no_data` 且不创建目录。Linux 的新出口控制界面与自动故障切换保留。macOS 和 `--dry-run` 的出口控制按钮禁用，
 macOS 拒绝通道保存/重命名、策略、测速和选择等五类出口 POST 端点及 `monitor run --sources-dir`，不会执行来源自动评估。
 macOS 的 `/api/sources` 固定为
 未配置状态，不读取私有来源注册表或查询控制器。
@@ -55,7 +55,7 @@ systemd 安装管理，面板不提供编辑。
 | systemd 服务 | 不支持；`services` 为空，`service_observation_error` 为 `unsupported_platform` |
 | DNS/TCP/TLS/HTTP 探测 | 复用显式配置的既有探测逻辑；默认 `probes: []`；本次未访问真实外部目标 |
 | 浏览器面板 | 诊断只读、仅回环、相同账户读取私有状态；静态首页允许顶层导航，数据 API 拒绝跨站请求、写方法与陌生 Host；macOS 额外仅开放 `/api/config` 编辑自己的 monitor 配置（不启动采集） |
-| 用户级桌面壳 | 可选；`nmd desktop install` 本机构建 `~/Applications/NMD.app`（无需证书），登录自启为可选 LaunchAgent，仅启动 GUI 壳本身 |
+| 用户级桌面壳 | 可选；`nmd desktop install` 本机构建 `~/Applications/NMD.app`（无需证书），登录自启为可选 LaunchAgent，仅启动 GUI 壳本身。`nmd update` 不重装这个应用 |
 | 后台采集/网络服务安装、来源控制、网络管理 | 常驻守护可选（`nmd macos daemon install`，默认关，含采集监督与面板服务）。`nmd apply` / `refresh` 在已安装守护时，若这次重载需要地理数据，先补齐缺少的文件，再做只读预检，通过后才执行 `nmd macos daemon restart`（先 stop 再 start）。下载或预检失败不 stop、不 sudo。进行中的接管会被这次 stop 回退；`on_boot` 为 true 时，新的一次开机可能开始接管。来源控制、Linux 网络部署与 systemd 仍在执行动作前拒绝 |
 | 实验性自管接管（单次） | `sudo nmd macos takeover`：sudo 前台运行 mihomo 接管出口，绝对截止（默认 10 分钟、上限 8 小时，按墙钟），STOP/到期/连续 3 个故障周期幂等回退；唤醒后复查或回退。仅显式运行，无常驻组件。accept 的 sentinel 有一次实机恢复记录；睡眠唤醒尚未验收。见 [macos-mihomo-tailscale.md](macos-mihomo-tailscale.md) |
 | 实验性自管接管（常驻 daemon） | `nmd macos daemon install`：root 管理器（launchd KeepAlive）常驻监督接管——无绝对截止，健康故障（默认连续 3 周期）或 mihomo 退出即自动回退，唤醒后复查托管状态且不因此启动接管，手动停止走 CLI 或面板。开机策略用 `nmd macos daemon on-boot` 读写 `daemon.json` 的 `on_boot`（JSON 布尔，默认关）；这条命令不加载守护，也不开始接管。`install`、`start`、`apply` 不改这个字段。面板归属 daemon，桌面壳自动复用。未实机验证。策略见 `DAEMON_POLICY`。 |
@@ -71,6 +71,7 @@ macOS 支持 `bootstrap --manager-only`、`update`、`apply` / `refresh` 与 `de
 `apply` 记录当前版本；已安装常驻守护时，若这次重载会用到接管规则，先运行与 `nmd macos geodata ensure` 相同的补齐，再做只读预检，通过后才重载 root 管理器（`daemon restart` 等于先 stop 再 start）。
 它不下载 Linux 的 mihomo 安装包，也不调用 `takeover-start`。下载失败或预检失败时不会 stop，也不会 sudo，待应用状态保留。
 若当时有进行中的接管，stop 会先按快照回退，路由、DNS 或 Tailscale exit node 会变。
+回退没有完成时，`nmd macos daemon stop` 和 `takeover-stop` 失败，并且不会 bootout 仍在恢复的管理器。
 `on_boot` 只由 `nmd macos daemon on-boot` 修改。`apply` 不改这个字段。若它已经是 true，且这次启动被管理器当成新的一次开机，它可能开始接管。
 会话若停在 `active`、`starting` 或 `needs_rollback`，启动会先把那次回退做完。
 `start` 在任务未加载时会 bootstrap，所以未加载的 root 管理器会被 `apply` 拉起。
@@ -87,17 +88,33 @@ macOS 支持 `bootstrap --manager-only`、`update`、`apply` / `refresh` 与 `de
 ./nmd macos preflight --tier readonly
 ./nmd macos preflight --tier daemon
 ./nmd macos preflight --tier takeover
+./nmd macos preflight --summary
+./nmd macos preflight --json
 ```
 
 | 档 | 什么时候用 | 查什么 |
 | --- | --- | --- |
-| `readonly` | 面板、只读诊断。默认就是这一档 | 当前用户能不能用采集目录；已安装守护时面板端口是否被占用。不查 mihomo、Tailscale、geodata |
+| `readonly` | 面板、只读诊断。默认就是这一档 | 当前用户能不能用采集目录；已安装守护时面板端口由谁占用。当前用户这份配置的健康采集器占着端口是预期通过。不查 mihomo、Tailscale、geodata |
 | `daemon` | `daemon start` / `restart`，以及已安装守护时的 `apply` / `refresh` | mihomo 是否可执行、官方 Tailscale 命令行、`daemon.json`、状态目录权限。`on_boot` 为 true，或看不清守护是否正在接管时，同时要求下一档。守护自己正在接管时，它占用的 mihomo、198.18 和 DNS 端口不算另一份实例；缺组件或 Tailscale 没在运行仍然会拦住 |
 | `takeover` | `accept`、`takeover`、`daemon takeover-start` 改网络之前 | 上一档之外，还有版本能力、离线配置、geodata、Tailscale 是否在运行、198.18 / 已有 mihomo / DNS 端口 |
 
 `tun.dns-mode: native` 需要 mihomo 1.19.33 或更新。这是文档里 native 模式的要求，不是把曾经观测到的 1.19.34 当成最低版本。`dns-mode: disabled` 没有这道下限。
 
-输出是一份 JSON：`result` 为 `pass`、`fail` 或 `unknown`。`unknown` 是探测没有得到结果，不会当成通过。退出码分别是 0、1、3。`fail` 和 `unknown` 都不会 sudo、stop、start 或改网络。失败项带一句中文的下一步，例如把官方 mihomo 或官方 Tailscale 装到哪。缺地理数据时，下一步是下面的 `nmd macos geodata ensure`。预检本身不会安装或下载，也不会打印配置正文、地址或密钥。
+交互终端里，每项检查在真正完成时就写到标准错误并立刻 flush，结束时清掉这行进度，标准输出只留一份短中文摘要：总体是通过、失败、未知或不适用，加上阻塞项和去重后的建议。非终端默认仍打印原来的一整份 JSON，脚本可以继续解析标准输出。`--json` 在任何情况下都只打印这份 JSON，不混入进度。`--summary` 在管道里也给摘要；此时进度是标准错误上的普通文本行，不用 ANSI 控制符。`--json` 和 `--summary` 不能一起用。`result` 仍是 `pass`、`fail` 或 `unknown`。`unknown` 是探测没有得到结果，不会当成通过。退出码分别是 0、1、3。`fail` 和 `unknown` 都不会 sudo、stop、start 或改网络。失败项带一句中文的下一步，例如把官方 mihomo 或官方 Tailscale 装到哪。缺地理数据时，下一步是下面的 `nmd macos geodata ensure`。预检本身不会安装或下载，也不会打印配置正文、地址或密钥。守护、安装和 apply 的预检门禁仍读内存里的报告，不走这套终端文字。只读档里，面板端口若由当前用户这份 `daemon.json` 的健康采集器监听，这一项通过，摘要写「采集器已运行」。归属要同时对上用户 LaunchAgent 的 `run-user --config`、`launchctl print` 里正在运行的 pid，以及该 pid 的 `lsof -nP -a -sTCP:LISTEN -F n` 只列出 `127.0.0.1:端口`（程序先用 `/usr/sbin/lsof`，没有这个文件时用 `/usr/bin/lsof`；地址选择是 `TCP@127.0.0.1:端口`），并且采集目录可用。lsof 拒绝这条查询或列出别的地址时，这一项是 unknown，不会当成另一个程序占用。HTTP 状态码或命令行里出现 `nmd` 不能单独放行。其他进程、另一份配置、读不准归属或不健康的采集目录仍然失败或 unknown。daemon 和 takeover 不使用这条例外。壳启动时仍只复用 capabilities 组件为 `nmd-observability` 的已有面板，不会把别人占用的端口当成自己的。
+
+示例（格式示意，不是某台机器的实测；非终端 `--summary` 时进度在标准错误，摘要在标准输出）：
+
+```text
+[失败] 面板端口：面板端口 8765 已有程序在监听。
+
+预检（readonly）：失败
+
+阻塞：
+- 面板端口：面板端口 8765 已有程序在监听。
+
+建议：
+- 换一个端口，或停掉占用它的程序后再开面板。预检不会结束那个进程。
+```
 
 这些检查在本仓库里用替身和离线用例验证。它们不是实机验收，也不表示睡眠唤醒或 watchdog 恢复已经在真机上通过。
 
@@ -128,7 +145,7 @@ nmd macos geodata ensure --geodata-dir /path/to/dir --inputs inputs.json
 
 - 机器上已有 Python 3.9+、Git 和 Bash。`./install.sh --manager-only` 会再用 Git 克隆一份独立的 `main` 到 `~/.nmd`。凭证用你已经配好的 Git，命令行里不放 token。
 - 官方 Tailscale。`onboard` 不下载、不安装、不登录，也不执行 `tailscale set`。命令需要已经出现在下面之一：`/Applications/Tailscale.app/Contents/MacOS/Tailscale`、`/usr/local/bin/tailscale`、`/opt/homebrew/bin/tailscale`、`/usr/bin/tailscale`。缺了或不可执行时命令停止，并说明要自己安装官方客户端。真正接管之前，客户端要已经连上。
-- 官方 mihomo。已经在 `/usr/local/bin/mihomo`、`/opt/homebrew/bin/mihomo` 或 `/usr/local/sbin/mihomo` 且可执行时，`onboard` 直接用它，不再下载。否则只在当前用户拥有、且组和其他人不可写的目录里放一份：先看已经存在的 `/opt/homebrew/bin`、`/usr/local/bin`，再看 `~/.local/bin`（没有就建成 0700）。二进制来自与 `fetch-assets.sh` 同一条 `VER=` 的 MetaCubeX 发布，资源名是 `mihomo-darwin-<arch>-<VER>.gz`。`fetch-assets.sh` 本身只下 Linux deb，macOS 不跑它，也不调用 `brew`，也不使用 sudo。下载失败、解开后不是 Mach-O，或没有这样的目录，命令停止，不写配置。这一步只检查 gzip 和 Mach-O 文件头，发布页没有校验和文件，`fetch-assets.sh` 也不核对 deb。实验 profile 的 `tun.dns-mode` 是 `native`，接管预检仍要求 mihomo 1.19.33 或更新；`fetch-assets.sh` 钉住的版本可能更旧，放进去之后预检仍可能失败。需要更新的版本时，先自己把官方二进制放到上述候选路径，`onboard` 看到可执行文件就不会再下载。
+- 官方 mihomo。已经在 `/usr/local/bin/mihomo`、`/opt/homebrew/bin/mihomo` 或 `/usr/local/sbin/mihomo` 且可执行时，`onboard` 直接用它，不再下载。否则只在当前用户拥有、且组和其他人不可写的目录里放一份：先看已经存在的 `/opt/homebrew/bin`、`/usr/local/bin`，再看 `~/.local/bin`（没有就建成 0700）。二进制来自单独固定的 MetaCubeX Darwin 发布（当前 `v1.19.34`），资源名是 `mihomo-darwin-<arch>-<VER>.gz`。`fetch-assets.sh` 本身只下 Linux deb，macOS 不跑它，也不调用 `brew`，也不使用 sudo。下载失败、解开后不是 Mach-O，或没有这样的目录，命令停止，不写配置。这一步只检查 gzip 和 Mach-O 文件头，发布页没有校验和文件，`fetch-assets.sh` 也不核对 deb。实验 profile 的 `tun.dns-mode` 是 `native`，接管预检仍要求 mihomo 1.19.33 或更新；Linux 安装包仍沿用原版本，Darwin 固定版本不得低于这一下限。发现已有可执行文件时，不会覆盖或替换它；若版本过旧或无法确认，则请先更新该文件，再运行 `onboard`。完整接管预检仍须单独运行。
 - 一份你自己的 SOCKS 输入。`server` 必须是 Tailnet 地址（`100.64.0.0/10` 或 `fd7a:115c:a1e0::/48`），`port` 是 1–65535 且不能是 22。`examples/macos-daemon.json` 和 `examples/macos-mihomo-takeover.inputs.example.json` 里的 `203.0.113.20` 是文档占位，`onboard`、`init` 和 `install` 都拒绝它，也不会拿它生成一份新配置。
 
 ### 1. 管理安装
@@ -199,7 +216,7 @@ nmd macos preflight --tier daemon
 nmd macos preflight --tier takeover
 ```
 
-`geodata ensure` 不带 `--inputs` 时读刚才的 `daemon.json`，把缺少的 `geosite.dat` / `geoip.metadb` 下载到当前账户的 `~/.config/mihomo`。不要 sudo。`preflight` 默认是 `readonly`，不要求 mihomo。`daemon` 档检查 mihomo 能否执行、官方 Tailscale 命令行、`daemon.json` 和状态目录；`on_boot` 仍是 false 且看得到守护没在接管时，这一档不要求 Tailscale 已连接，也不要求地理数据。`takeover` 档才要求地理数据、Tailscale 正在运行，以及 198.18 / 端口没有被别人占用。`fail` 和 `unknown` 都不会 sudo，也不会改网络。
+`geodata ensure` 不带 `--inputs` 时读刚才的 `daemon.json`，把缺少的 `geosite.dat` / `geoip.metadb` 下载到当前账户的 `~/.config/mihomo`。不要 sudo。`preflight` 默认是 `readonly`，不要求 mihomo。在终端里它逐项显示并给出中文摘要；要给脚本解析时加 `--json`，在管道里只要摘要时加 `--summary`。`daemon` 档检查 mihomo 能否执行、官方 Tailscale 命令行、`daemon.json` 和状态目录；`on_boot` 仍是 false 且看得到守护没在接管时，这一档不要求 Tailscale 已连接，也不要求地理数据。`takeover` 档才要求地理数据、Tailscale 正在运行，以及 198.18 / 端口没有被别人占用。`fail` 和 `unknown` 都不会 sudo，也不会改网络。
 
 ### 4. 安装并加载
 
@@ -285,4 +302,4 @@ bash -n nmd
 
 Channel 扩展仍不开放 macOS 来源配置：`nmd channel` 与 `nmd source` 均提前拒绝，
 GUI 的 `channel_management` 为 false，新建/重命名接口在读取私有来源前拒绝。
-安全 demo 不读取真实通道，也不会因为新通道模型开始自动探测或切换。
+`gui --dry-run` 与 `monitor status --dry-run` 不读取真实通道，也不会因为新通道模型开始自动探测或切换。
