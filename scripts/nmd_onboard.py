@@ -8,13 +8,16 @@ writes a user-owned env file. It does not run ``dpkg``, ``setup``, or
 macOS never downloads or installs Tailscale. When mihomo is missing it may
 place the separately pinned official darwin binary into a directory the
 current user can write, without
-sudo. A missing component, a failed download, or an invalid address stops
-the command before any config is written.
+sudo. The downloaded ``.gz`` is checked against a SHA-256 pin for that exact
+asset filename before it is unpacked. A missing component, a failed download,
+a missing or mismatched pin, or an invalid address stops the command before
+any config is written.
 """
 from __future__ import annotations
 
 import contextlib
 import gzip
+import hashlib
 import ipaddress
 import json
 import os
@@ -49,6 +52,17 @@ _MACHO = (
 _DOC_PREFIXES = ("192.0.2.", "198.51.100.", "203.0.113.")
 _ENV_LINE = re.compile(r"^(NMD_VPS_PUB|NMD_VPS_TS_IP)=([0-9.]+)$")
 DARWIN_MIHOMO_VERSION = (1, 19, 34)
+# SHA-256 of the official .gz bytes, keyed by the exact release asset
+# filename. Values are the GitHub release asset ``digest`` fields, not a
+# separate checksum file or signature. A match means the download equals that
+# asset. It depends on the recorded digest and this repository; it does not
+# prove builder identity. Bump these filenames together with the version.
+DARWIN_ASSET_SHA256 = {
+    "mihomo-darwin-arm64-v1.19.34.gz":
+        "1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c",
+    "mihomo-darwin-amd64-v1.19.34.gz":
+        "089b033be801ff365b6558851115238b443b237433aa0841bc3fa41ad75a3927",
+}
 _RELEASE = "https://github.com/MetaCubeX/mihomo/releases/download/"
 _CANDIDATE_DIRS = ("/usr/local/bin", "/opt/homebrew/bin", "/usr/local/sbin")
 _DEFAULT = object()
@@ -73,8 +87,10 @@ Linux 上端口直接回车使用 1080。代理名直接回车使用 VPS。地�
 
 macOS 不下载、不安装 Tailscale。mihomo 不在候选路径上时，只有存在当前用户
 可写的目录（优先 /opt/homebrew/bin，其次 /usr/local/bin，否则 ~/.local/bin）
-才会下载单独固定版本的官方 darwin 包并放入该目录。
-下载失败、没有可写目录，或已有二进制不满足 native DNS 版本要求时停止，不写 daemon.json。
+才会下载单独固定版本的官方 darwin 包。解压前按完整资产文件名核对整个 .gz 的
+SHA-256，相符才放入该目录。已有可执行文件不会被覆盖。
+下载失败、摘要缺失或不符、没有可写目录，或已有二进制不满足 native DNS
+版本要求时停止，不写 daemon.json。
 on_boot 保持 false，
 不加载 LaunchDaemon，不执行 nmd apply。
 
@@ -136,6 +152,10 @@ def _remediation(token):
         "mihomo_download_failed": (
             "官方 mihomo 发布包没有下载成功。没有写入配置，也没有开始接管。"),
         "mihomo_download_invalid": "下载内容不是可用的 mihomo 可执行文件。没有写入配置。",
+        "mihomo_checksum_missing": (
+            "当前版本和架构没有固定的 SHA-256 摘要，已停止下载。没有写入配置。"),
+        "mihomo_checksum_mismatch": (
+            "下载包与该版本和架构的固定 SHA-256 摘要不符，已停止安装。没有写入配置。"),
         "mihomo_install_unavailable": (
             "没有当前用户可写、且不需要 sudo 的目录来放置 mihomo。"
             "fetch-assets.sh 只下载 Linux deb，不能代替这一步。没有写入配置。"),
@@ -771,7 +791,13 @@ def _ensure_mihomo(platform, *, find_mihomo, fetch_linux_assets, download,
         raise OnboardError("mihomo_install_unavailable")
     version = darwin_release_version()
     url = darwin_asset_url(version, machine or os.uname().machine)
+    filename = url.rsplit("/", 1)[-1]
+    expected = DARWIN_ASSET_SHA256.get(filename)
+    if expected is None:
+        raise OnboardError("mihomo_checksum_missing")
     blob = (download or curl_bytes)(url)
+    if hashlib.sha256(blob).hexdigest() != expected:
+        raise OnboardError("mihomo_checksum_mismatch")
     binary = unpack_darwin_gzip(blob)
     placed = place_user_binary(directory, binary)
     return str(placed), True
