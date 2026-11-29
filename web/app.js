@@ -18,6 +18,7 @@
   const delayResults = new Map(), pendingDelay = new Set(), renameDrafts = new Map(), pendingRefresh = new Set();
   let pendingChannel = false, pendingPolicy = false, candidateDrafts = null, diagnoseReport = null, pendingDiagnose = false;
   let configState = null, configLoading = false, pendingConfig = false, daemonStatus = null;
+  let exitState = null, pendingExit = false, exitEpoch = 0;
   const $ = id => document.getElementById(id);
   const make = (tag, value, cls) => {
     const el = document.createElement(tag);
@@ -98,6 +99,110 @@
   const channelManagementEnabled = () => controlsEnabled() && capabilities?.channel_management === true;
   // Monitor-config editing is the macOS write path; demo stays fully read-only.
   const configManagementEnabled = () => capabilities?.config_management === true && snapshot?.collector?.data_origin !== 'demo';
+  const exitReady = () => capabilities?.daemon === true && !!exitState && !exitState.unsupported
+    && !exitState.config_error && !!exitState.configured;
+  const exitReasons = {
+    tailscale_missing: '读不到 Tailscale 命令。仍可手写 Tailnet 地址和端口。',
+    tailscale_unavailable: '读不到 Tailscale 通告的出口节点。仍可手写 Tailnet 地址和端口。',
+    command_failed: '读不到 Tailscale 通告的出口节点。仍可手写 Tailnet 地址和端口。',
+    timeout: '读取 Tailscale 出口列表超时。仍可手写 Tailnet 地址和端口。',
+    invalid_json: 'Tailscale 状态无法解析。仍可手写 Tailnet 地址和端口。',
+    invalid_status: 'Tailscale 状态无法解析。仍可手写 Tailnet 地址和端口。',
+    invalid_text: 'Tailscale 状态无法解析。仍可手写 Tailnet 地址和端口。',
+    output_too_large: 'Tailscale 状态过大，没有采用。仍可手写 Tailnet 地址和端口。',
+    no_advertised_exits: '当前没有通告的 Tailscale 出口节点。仍可手写 Tailnet 地址和端口。',
+    no_usable_tailnet_address: '通告的出口节点没有可用的 Tailnet 地址。仍可手写 Tailnet 地址和端口。',
+  };
+  const exitErrors = {
+    invalid_server: '地址须是 Tailnet 字面 IP（100.64.0.0/10 或 fd7a:115c:a1e0::/48）。',
+    invalid_port: '端口须为 1–65535 的整数。',
+    ssh_port_not_allowed: '不能使用端口 22。',
+    placeholder_inputs: '文档占位地址不能保存。',
+    placeholder_server_requires_placeholder_port: '文档占位地址不能保存。',
+    invalid_proxy_name: '代理名需以字母或数字开头，最长 32，不能是 DIRECT、REJECT 或 Tailscale-Direct。',
+    invalid_inputs: '接管出口格式无效。',
+    invalid_body: '输入无效，请检查地址和端口。',
+    config_unreadable: '读不到 daemon.json，没有写入。',
+    config_not_regular: 'daemon.json 不是普通文件，没有写入。',
+    config_group_or_world_writable: 'daemon.json 或其目录可被其他用户写入，没有保存。',
+    config_owner_changed: 'daemon.json 的所有者不是当前用户，没有写入。',
+    read_only: '此面板不能保存接管出口。',
+  };
+  const exitNodeVisible = node => node && typeof node.server === 'string' && node.server.length > 0
+    && node.server !== 'custom'
+    && (node.hostname == null || typeof node.hostname === 'string')
+    && (node.dns_name == null || typeof node.dns_name === 'string');
+  const exitTitle = node => node.hostname || node.magic_dns || node.server;
+  const exitDetail = node => {
+    const parts = [];
+    if (node.dns_name && node.dns_name !== node.hostname) parts.push(node.dns_name);
+    if (node.server !== exitTitle(node)) parts.push(node.server);
+    parts.push(node.online === true ? '在线' : '离线');
+    if (node.tailscale_exit_active === true) parts.push('当前 Tailscale 出口');
+    return parts.join(' · ');
+  };
+  function buildExitChoice(value, title, detail, checked) {
+    const input = document.createElement('input');
+    input.type = 'radio';
+    input.name = 'takeover-exit';
+    input.value = value;
+    input.checked = checked;
+    const label = make('label', undefined, 'node-row' + (checked ? ' active' : ''));
+    label.append(input, make('span', title, 'node-name'));
+    if (detail) label.append(make('span', detail, 'node-id'));
+    return label;
+  }
+  function syncExitChoice() {
+    const selected = document.querySelector('#takeover-exit-list input[name="takeover-exit"]:checked');
+    document.querySelectorAll('#takeover-exit-list .node-row').forEach(row => {
+      const input = row.querySelector('input');
+      row.classList.toggle('active', !!(input && input.checked));
+    });
+    const custom = !selected || selected.value === 'custom';
+    $('takeover-exit-server-label').hidden = !custom;
+    $('takeover-exit-server').required = custom;
+  }
+  function collectExitBody() {
+    const selected = document.querySelector('#takeover-exit-list input[name="takeover-exit"]:checked');
+    if (!selected) return null;
+    const server = selected.value === 'custom' ? $('takeover-exit-server').value.trim() : selected.value;
+    const port = Number($('takeover-exit-port').value);
+    if (!server || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+    const body = { server, port };
+    const name = $('takeover-exit-name').value.trim();
+    if (name) body.proxy_name = name;
+    return body;
+  }
+  function renderTakeoverExit() {
+    const form = $('takeover-exit-form');
+    const show = capabilities?.daemon === true && !!exitState && !exitState.unsupported;
+    form.hidden = !show;
+    if (!show) return;
+    $('takeover-exit-fields').disabled = !exitReady() || pendingExit;
+    if (exitState.dirty) return;
+    let status = '';
+    if (exitState.config_error) status = '读不到 daemon.json，面板不会新建这份文件。';
+    else if (exitState.load_error && !(exitState.nodes || []).length) status = '读取出口列表失败。仍可手写已保存的地址和端口。';
+    else if (exitState.availability !== 'ok') status = exitReasons[exitState.reason] || '读不到 Tailscale 通告的出口节点。仍可手写 Tailnet 地址和端口。';
+    if (Number.isInteger(exitState.skipped) && exitState.skipped > 0) {
+      status = `${status ? status + ' ' : ''}另有 ${exitState.skipped} 个通告节点没有可用的 Tailnet 地址，不能当作 SOCKS 目标。`;
+    }
+    text('takeover-exit-status', status);
+    const configured = exitState.configured || {};
+    $('takeover-exit-name').value = typeof configured.proxy_name === 'string' ? configured.proxy_name : '';
+    $('takeover-exit-port').value = Number.isInteger(configured.port) ? String(configured.port) : '';
+    $('takeover-exit-server').value = typeof configured.server === 'string' ? configured.server : '';
+    const nodes = (Array.isArray(exitState.nodes) ? exitState.nodes : []).filter(exitNodeVisible);
+    const saved = typeof configured.server === 'string' ? configured.server : '';
+    const matched = nodes.some(node => node.server === saved);
+    const list = $('takeover-exit-list');
+    list.replaceChildren();
+    for (const node of nodes) {
+      list.append(buildExitChoice(node.server, exitTitle(node), exitDetail(node), node.server === saved));
+    }
+    list.append(buildExitChoice('custom', '自定义地址', '手写 Tailnet IP，端口用上面的输入，不从通告里猜测', !matched));
+    syncExitChoice();
+  }
   const channelLabel = channel => channel.display_name || channel.id;
   const connectionLabel = kind => ({ subscription: '订阅 · URL 已隐藏', tailnet: 'SOCKS5 · Tailnet 路径', proxy: 'SOCKS5 · 普通路径' }[kind] || '未知通道');
   async function postJSON(path, body, timeoutMs = 8000, guard = controlsEnabled) {
@@ -466,6 +571,7 @@
         $('daemon-stop').hidden = !(active || status.phase === 'needs_rollback');
       }
     }
+    renderTakeoverExit();
     $('config-card').hidden = !configManagementEnabled();
     $('config-unavailable').hidden = configManagementEnabled() || capabilities === null;
     if (configManagementEnabled() && !configState && !configLoading) loadConfig();
@@ -624,12 +730,47 @@
       .then(response => response.ok ? response.json() : null)
       .then(value => { capabilities = value?.schema_version === 1 ? value : null; })
       .then(() => {
-        if (capabilities?.daemon !== true) return;
+        if (capabilities?.daemon !== true) {
+          exitState = null;
+          return;
+        }
         // Daemon facts come from the root supervisor via the dashboard relay.
-        return fetch('/api/daemon/status', { signal: abort.signal, cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } })
+        const statusFetch = fetch('/api/daemon/status', { signal: abort.signal, cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } })
           .then(response => response.ok ? response.json() : null)
           .then(value => { daemonStatus = value; })
           .catch(() => { daemonStatus = null; });
+        // Skip the catalog while a choice is being edited so the poll cannot
+        // put the saved server back under the cursor.
+        if (exitState?.dirty) return statusFetch;
+        // A save bumps exitEpoch so a catalog read that started earlier cannot
+        // put the previous server back under the choice that was just written.
+        const epoch = exitEpoch;
+        const exitFetch = fetch('/api/daemon/exits', { signal: abort.signal, cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } })
+          .then(response => {
+            if (epoch !== exitEpoch || exitState?.dirty) return null;
+            if (response.status === 404) {
+              exitState = { unsupported: true };
+              return null;
+            }
+            if (!response.ok) throw new Error('failed');
+            return response.json();
+          })
+          .then(data => {
+            if (data === null || epoch !== exitEpoch || exitState?.dirty) return;
+            if (!data || data.schema_version !== 1 || !Array.isArray(data.nodes)) throw new Error('failed');
+            exitState = Object.assign({ unsupported: false, dirty: false, load_error: false }, data);
+          })
+          .catch(() => {
+            if (epoch !== exitEpoch || exitState?.dirty) return;
+            const previous = exitState && !exitState.unsupported ? exitState : null;
+            exitState = {
+              unsupported: false, availability: 'unavailable', reason: 'tailscale_unavailable',
+              nodes: previous?.nodes || [], skipped: previous?.skipped || 0,
+              configured: previous?.configured || null, config_error: previous?.config_error || null,
+              dirty: false, load_error: true,
+            };
+          });
+        return Promise.all([statusFetch, exitFetch]);
       })
       .catch(() => { capabilities = null; });
     const sourceRequest = fetch('/api/sources', { signal: abort.signal, cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } })
@@ -817,6 +958,44 @@
       text('config-note', configErrors[error.message] || '保存失败，请检查输入后重试。');
     } finally {
       pendingConfig = false; renderConfig();
+    }
+  });
+  $('takeover-exit-form').addEventListener('change', event => {
+    if (!exitState || event.target.name !== 'takeover-exit') return;
+    exitState.dirty = true;
+    syncExitChoice();
+  });
+  $('takeover-exit-form').addEventListener('input', event => {
+    if (!exitState) return;
+    if (event.target.id === 'takeover-exit-port' || event.target.id === 'takeover-exit-server' || event.target.id === 'takeover-exit-name') {
+      exitState.dirty = true;
+    }
+  });
+  $('takeover-exit-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (pendingExit || !exitReady()) return;
+    const body = collectExitBody();
+    if (!body) {
+      text('takeover-exit-note', '请填写 Tailnet 地址和 1–65535 的端口。通告节点不含 SOCKS 端口。');
+      return;
+    }
+    pendingExit = true;
+    text('takeover-exit-note', '正在保存接管出口…');
+    renderTakeoverExit();
+    try {
+      const data = await postJSON('/api/daemon/takeover/exit', body, 8000, exitReady);
+      exitEpoch += 1;
+      if (exitState && data?.inputs) {
+        exitState.configured = data.inputs;
+        exitState.config_error = null;
+        exitState.dirty = false;
+      }
+      text('takeover-exit-note', '已写入 daemon.json。正在进行的接管不会改道；下次启动使用这个 SOCKS 目标。没有启动接管，也没有改开机策略。');
+    } catch (error) {
+      text('takeover-exit-note', exitErrors[error.message] || '保存失败，请检查地址和端口。');
+    } finally {
+      pendingExit = false;
+      await refresh();
     }
   });
   $('daemon-stop').addEventListener('click', async () => {

@@ -49,6 +49,10 @@ let capabilityView = { schema_version: 1, platform: 'linux', network_mutations: 
 let daemonView = { schema_version: 1, label: 'io.github.zzzhty.nmd-daemon', takeover_active: true,
   phase: 'active', result: null, boot_id: 1, on_boot: false,
   started_at: '2026-11-18T00:00:00+00:00', failures: 0, mihomo_pid: 42 };
+let exitView = { schema_version: 1, availability: 'ok', reason: null, skipped: 0, nodes: [
+  { server: '100.64.0.8', hostname: 'exit-a', dns_name: 'exit-a.example.ts.net', magic_dns: 'exit-a', online: true, tailscale_exit_active: false, socks_port: null },
+  { server: '100.64.0.9', hostname: 'exit-b', dns_name: 'exit-b.example.ts.net', magic_dns: 'exit-b', online: false, tailscale_exit_active: true, socks_port: null }
+], configured: { proxy_name: 'VPS', server: '100.64.0.8', port: 1080 }, config_error: null };
 let sourceView = { schema_version: 1, sources: [], nodes: [], active: null, controller: 'not_queried', selection_mode: 'manual' };
 let configView = { schema_version: 1, config_path: '/tmp/nmd-fixture/monitor.json', exists: false,
   config: { schema_version: 1, interval_seconds: 30, timeout_seconds: 5, retention_hours: 168, max_samples: 100000, probes: [] } };
@@ -99,6 +103,20 @@ const server = http.createServer((req, res) => {
         if (failingNodes.includes(body.node)) { res.writeHead(409); return res.end('{"error":"delay_test_failed"}'); }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ node: body.node, delay_ms: 87 }));
+      }
+      if (req.url === '/api/daemon/takeover/exit') {
+        if (!capabilityView.daemon) { res.writeHead(405); return res.end('{"error":"read_only"}'); }
+        const keys = body && typeof body === 'object' ? Object.keys(body) : [];
+        if (!body || typeof body.server !== 'string' || !Number.isInteger(body.port)
+            || keys.some(key => !['server', 'port', 'proxy_name'].includes(key))
+            || !keys.includes('server') || !keys.includes('port')) {
+          res.writeHead(400); return res.end('{"error":"invalid_body"}');
+        }
+        exitView = { ...exitView, config_error: null, configured: {
+          proxy_name: typeof body.proxy_name === 'string' && body.proxy_name ? body.proxy_name : exitView.configured.proxy_name,
+          server: body.server, port: body.port } };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ result: 'exit_saved', on_boot: false, takeover_started: false, inputs: exitView.configured }));
       }
       if (req.url === '/api/daemon/takeover/stop') {
         if (!capabilityView.daemon) { res.writeHead(405); return res.end('{"error":"read_only"}'); }
@@ -152,6 +170,11 @@ const server = http.createServer((req, res) => {
     if (!capabilityView.daemon) { res.writeHead(404); return res.end('{"error":"not_found"}'); }
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify(daemonView));
+  }
+  if (req.url === '/api/daemon/exits') {
+    if (!capabilityView.daemon) { res.writeHead(404); return res.end('{"error":"not_found"}'); }
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify(exitView));
   }
   if (req.url === '/api/sources') {
     if (!sourceView) { res.writeHead(503); return res.end('unavailable'); }
@@ -506,15 +529,48 @@ const server = http.createServer((req, res) => {
     await refresh();
     assert.equal(await page.locator('#config-card').isVisible(), false);
     assert.equal(await page.locator('#config-unavailable').isVisible(), true);
-    // Daemon mode: the card appears, the panel can stop (never start) a takeover.
+    // Daemon mode: the card lists advertised exits and can stop a takeover.
+    // Saving writes the next SOCKS target. It does not start takeover.
     capabilityView.daemon = true;
     daemonView = { ...daemonView, takeover_active: true, phase: 'active', rollback_after_remaining_seconds: 125 };
     await refresh();
     assert.equal(await page.locator('#daemon-card').isVisible(), true);
+    assert.equal(await page.locator('#takeover-exit-form').isVisible(), true);
     assert.equal(await page.locator('#daemon-state').textContent(), '接管中');
     assert.match(await page.locator('#daemon-detail').textContent(), /开机策略：保持直连/);
     assert.match(await page.locator('#daemon-detail').textContent(), /安全回退剩余 125 秒/);
     assert.equal(await page.locator('#daemon-stop').isVisible(), true);
+    assert.match(await page.locator('#takeover-exit-form').textContent(), /不会假定 1080/);
+    assert.match(await page.locator('#takeover-exit-form').textContent(), /tailscale set --exit-node=/);
+    assert.equal(await page.locator('#takeover-exit-list input[value="100.64.0.8"]').isChecked(), true);
+    assert.match(await page.locator('#takeover-exit-list').textContent(), /exit-a/);
+    assert.match(await page.locator('#takeover-exit-list').textContent(), /exit-a\.example\.ts\.net/);
+    assert.match(await page.locator('#takeover-exit-list').textContent(), /100\.64\.0\.9/);
+    assert.match(await page.locator('#takeover-exit-list').textContent(), /离线/);
+    assert.match(await page.locator('#takeover-exit-list').textContent(), /当前 Tailscale 出口/);
+    assert.equal(await page.locator('#takeover-exit-server-label').isVisible(), false);
+    assert.equal(await page.locator('#takeover-exit-port').inputValue(), '1080');
+    assert.equal(await page.locator('#takeover-exit-name').inputValue(), 'VPS');
+    await page.locator('#takeover-exit-list input[value="100.64.0.9"]').check();
+    assert.equal(await page.locator('#takeover-exit-port').inputValue(), '1080');
+    await page.locator('#takeover-exit-port').fill('4444');
+    const exitPostsBefore = posts.length;
+    await page.locator('#takeover-exit-save').click();
+    await page.waitForFunction(() => document.querySelector('#takeover-exit-note').textContent.includes('没有启动接管'));
+    assert.deepEqual(posts.slice(exitPostsBefore).map(([url]) => url), ['/api/daemon/takeover/exit']);
+    assert.deepEqual(JSON.parse(posts.at(-1)[1]), { server: '100.64.0.9', port: 4444, proxy_name: 'VPS' });
+    assert.match(await page.locator('#takeover-exit-note').textContent(), /没有启动接管/);
+    assert.match(await page.locator('#takeover-exit-note').textContent(), /没有改开机策略/);
+    exitView = { ...exitView, availability: 'unavailable', reason: 'tailscale_missing', nodes: [], skipped: 0 };
+    await refresh();
+    assert.match(await page.locator('#takeover-exit-status').textContent(), /仍可手写/);
+    assert.equal(await page.locator('#takeover-exit-list input[value="custom"]').isChecked(), true);
+    assert.equal(await page.locator('#takeover-exit-server-label').isVisible(), true);
+    assert.equal(await page.locator('#takeover-exit-server').inputValue(), '100.64.0.9');
+    assert.equal(await page.locator('#takeover-exit-port').inputValue(), '4444');
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.setViewportSize({ width: 1440, height: 1000 });
     const daemonPostsBefore = posts.length;
     await page.locator('#daemon-stop').click();
     await page.waitForFunction(() => document.querySelector('#daemon-state').textContent.includes('直连'));
@@ -526,6 +582,7 @@ const server = http.createServer((req, res) => {
     daemonView = { ...daemonView, takeover_active: true, phase: 'active', result: null };
     await refresh();
     assert.equal(await page.locator('#daemon-card').isVisible(), false);
+    assert.equal(await page.locator('#takeover-exit-form').isVisible(), false);
     capabilityView.platform = 'linux';
     capabilityView.local_egress_control = true;
     capabilityView.channel_management = true;
@@ -569,8 +626,8 @@ const server = http.createServer((req, res) => {
     const before = requests.filter(r => r[1] === '/api/snapshot').length;
     await page.waitForTimeout(5200);
     assert.ok(requests.filter(r => r[1] === '/api/snapshot').length > before, 'visible page polls');
-    const readable = ['/', '/app.js', '/style.css', '/logo.png', '/api/snapshot', '/api/sources', '/api/capabilities', '/api/config', '/api/daemon/status', '/favicon.ico'];
-    const writable = ['/api/egress/select', '/api/egress/delay', '/api/egress/diagnose', '/api/auto', '/api/channels', '/api/channels/rename', '/api/channels/refresh', '/api/config', '/api/daemon/takeover/stop'];
+    const readable = ['/', '/app.js', '/style.css', '/logo.png', '/api/snapshot', '/api/sources', '/api/capabilities', '/api/config', '/api/daemon/status', '/api/daemon/exits', '/favicon.ico'];
+    const writable = ['/api/egress/select', '/api/egress/delay', '/api/egress/diagnose', '/api/auto', '/api/channels', '/api/channels/rename', '/api/channels/refresh', '/api/config', '/api/daemon/takeover/stop', '/api/daemon/takeover/exit'];
     assert.ok(requests.every(([method, url]) => (method === 'GET' && readable.includes(url)) || (method === 'POST' && writable.includes(url))), 'only intended same-origin requests');
     // Render only the bundled error page. Never launch the desktop binary,
     // invoke a custom URL handler, read real configuration, or start a sidecar.

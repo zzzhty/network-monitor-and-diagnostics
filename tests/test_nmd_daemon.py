@@ -52,7 +52,7 @@ CONFIG = {"schema_version": 1, "dashboard": {"port": 8765},
 
 
 def make_supervisor(state, table, config=None, *, on_boot=False, boottime=lambda: 111,
-                    validator=None, geodata_dir=None, wall=None):
+                    validator=None, geodata_dir=None, wall=None, config_path=None):
     config = json.loads(json.dumps(config or CONFIG))
     config["takeover"]["on_boot"] = on_boot
     return d.RootSupervisor(
@@ -63,7 +63,7 @@ def make_supervisor(state, table, config=None, *, on_boot=False, boottime=lambda
         boottime=boottime,
         socket_path=Path(state) / "nmd.sock",
         validator=validator or (lambda mihomo, config_path, work_dir: (True, "")),
-        geodata_dir=geodata_dir)
+        geodata_dir=geodata_dir, config_path=config_path)
 
 
 class ConfigTests(unittest.TestCase):
@@ -1645,6 +1645,79 @@ class TailnetBindAndTimerTests(unittest.TestCase):
         self.addCleanup(holder.cleanup)
         self.state = Path(holder.name)
 
+    def _route(self):
+        return (
+            "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n"
+            "default 192.0.2.1 UGScg en0\n"
+            "100.64/10 link#14 UCS utun9\n")
+
+    def test_start_reads_saved_inputs_without_enabling_the_exit_node_or_on_boot(self):
+        table = Table(dns_dirty_window=(1, 10 ** 9))
+        table.route_text = self._route()
+        saved = json.loads(json.dumps(CONFIG))
+        saved["takeover"]["on_boot"] = True
+        saved["takeover"]["inputs"] = {
+            "proxy_name": "Edge1", "server": "100.64.0.50", "port": 4444}
+        path = self.state / "daemon.json"
+        d.write_daemon_config(path, saved)
+        sup = make_supervisor(self.state, table, config_path=path)
+        result = sup.start_takeover()
+        self.assertEqual(result["result"], "takeover_active")
+        text = (self.state / "takeover" / "config.yaml").read_text(encoding="utf-8")
+        self.assertIn("100.64.0.50", text)
+        self.assertIn("4444", text)
+        self.assertIn("name: Edge1", text)
+        self.assertNotIn("fd7a:115c:a1e0::abcd", text)
+        self.assertIn("interface-name: utun9", text)
+        self.assertNotIn("utun4", text)
+        self.assertIn([TS, "set", "--exit-node="], table.mutations)
+        blob = json.dumps(table.mutations)
+        self.assertNotIn("--exit-node=100.64.0.50", blob)
+        self.assertNotIn("--exit-node=Edge1", blob)
+        self.assertFalse(sup.status()["on_boot"])
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIs(stored["takeover"]["on_boot"], True)
+        self.assertEqual(stored["takeover"]["inputs"]["server"], "100.64.0.50")
+
+    def test_a_bad_saved_file_does_not_clear_the_exit_node(self):
+        table = Table()
+        path = self.state / "daemon.json"
+        d.write_daemon_config(path, CONFIG)
+        path.write_text("{", encoding="utf-8")
+        sup = make_supervisor(self.state, table, config_path=path)
+        result = sup.start_takeover()
+        self.assertEqual(result["error"], "inputs_unreadable")
+        self.assertNotIn(str(path), json.dumps(result))
+        self.assertEqual(table.mutations, [])
+        self.assertFalse((self.state / "rollback-pin.json").exists())
+        self.assertFalse(sup.status()["on_boot"])
+        self.assertEqual(sup.config["takeover"]["inputs"]["server"], "fd7a:115c:a1e0::abcd")
+
+    def test_a_placeholder_file_does_not_replace_the_loaded_target(self):
+        table = Table()
+        saved = json.loads(json.dumps(CONFIG))
+        saved["takeover"]["inputs"] = {
+            "proxy_name": "VPS", "server": "203.0.113.20", "port": 1080}
+        path = self.state / "daemon.json"
+        d.write_daemon_config(path, saved)
+        sup = make_supervisor(self.state, table, config_path=path)
+        self.assertEqual(sup.start_takeover(), {"error": "placeholder_inputs"})
+        self.assertEqual(table.mutations, [])
+        self.assertEqual(sup.config["takeover"]["inputs"]["server"], "fd7a:115c:a1e0::abcd")
+
+    def test_without_a_config_path_start_keeps_the_loaded_inputs(self):
+        table = Table(dns_dirty_window=(1, 10 ** 9))
+        table.route_text = self._route()
+        saved = json.loads(json.dumps(CONFIG))
+        saved["takeover"]["inputs"] = {
+            "proxy_name": "Edge1", "server": "100.64.0.50", "port": 4444}
+        d.write_daemon_config(self.state / "daemon.json", saved)
+        sup = make_supervisor(self.state, table)
+        self.assertEqual(sup.start_takeover()["result"], "takeover_active")
+        text = (self.state / "takeover" / "config.yaml").read_text(encoding="utf-8")
+        self.assertIn("fd7a:115c:a1e0::abcd", text)
+        self.assertNotIn("100.64.0.50", text)
+
     def test_start_binds_the_discovered_interface_and_still_clears_the_exit_node(self):
         table = Table(dns_dirty_window=(1, 10 ** 9))
         table.route_text = (
@@ -1890,6 +1963,61 @@ class SourceSafetyTests(unittest.TestCase):
             result = subprocess.run([sys.executable, script, *argv],
                                     check=False, capture_output=True, text=True)
             self.assertEqual(result.returncode, expected, argv)
+
+
+class TakeoverExitConfigTests(unittest.TestCase):
+    def setUp(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.path = Path(holder.name) / "daemon.json"
+        config = json.loads(json.dumps(CONFIG))
+        config["takeover"]["on_boot"] = False
+        config["takeover"]["inputs"] = {
+            "proxy_name": "KeepMe", "server": "100.64.0.8", "port": 1081}
+        d.write_daemon_config(self.path, config)
+
+    def test_save_replaces_only_the_socks_target(self):
+        loaded = d.update_takeover_inputs(self.path, {"server": "100.64.0.50", "port": 4444})
+        self.assertIs(loaded["takeover"]["on_boot"], False)
+        self.assertEqual(loaded["takeover"]["inputs"], {
+            "proxy_name": "KeepMe", "server": "100.64.0.50", "port": 4444})
+        self.assertEqual(loaded["takeover"]["check_interval_seconds"], 20)
+        self.assertIsNone(loaded["takeover"]["profile"])
+        again = d.load_daemon_config(self.path)
+        self.assertEqual(again["takeover"]["inputs"]["proxy_name"], "KeepMe")
+        self.assertEqual(set(again["takeover"]["inputs"]), {"proxy_name", "server", "port"})
+
+    def test_an_explicit_proxy_name_is_saved_and_on_boot_stays(self):
+        config = d.load_daemon_config(self.path)
+        config["takeover"]["on_boot"] = True
+        d.write_daemon_config(self.path, config)
+        loaded = d.update_takeover_inputs(self.path, {
+            "server": "fd7a:115c:a1e0::9", "port": 1080, "proxy_name": "Edge1"})
+        self.assertEqual(loaded["takeover"]["inputs"]["proxy_name"], "Edge1")
+        self.assertEqual(loaded["takeover"]["inputs"]["server"], "fd7a:115c:a1e0::9")
+        self.assertIs(loaded["takeover"]["on_boot"], True)
+        config = d.load_daemon_config(self.path)
+        config["takeover"]["on_boot"] = False
+        d.write_daemon_config(self.path, config)
+        loaded = d.update_takeover_inputs(self.path, {"server": "100.64.0.9", "port": 1080})
+        self.assertIs(loaded["takeover"]["on_boot"], False)
+        self.assertEqual(loaded["takeover"]["inputs"]["proxy_name"], "Edge1")
+
+    def test_rejections_leave_the_handwritten_file_alone(self):
+        before = self.path.read_bytes()
+        for body in (
+                {"server": "8.8.8.8", "port": 1080},
+                {"server": "100.64.0.8", "port": 22},
+                {"server": "203.0.113.20", "port": 1080},
+                {"server": "100.64.0.8", "port": 1080, "on_boot": True},
+                {"server": "vps.example", "port": 1080},
+                {"port": 1080},
+                {"server": "100.64.0.8", "port": "1080"},
+        ):
+            with self.subTest(body=body):
+                with self.assertRaises(d.DaemonError):
+                    d.update_takeover_inputs(self.path, body)
+                self.assertEqual(self.path.read_bytes(), before)
 
 
 if __name__ == "__main__":

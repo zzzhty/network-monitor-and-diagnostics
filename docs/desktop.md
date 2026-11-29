@@ -39,8 +39,10 @@ cargo run --release
 
 Windows 壳代码由 CI 编译验证（`desktop-shell` job 三平台矩阵），桌面壳的本机安装流程支持
 Linux 与 macOS。Windows 本机采集是另一条路径，见 [windows.md](windows.md)，不安装桌面壳。macOS 上 dashboard 自身按 `/api/capabilities` 显示只读诊断，并额外
-开放「设置与帮助」页的监控配置编辑（`/api/config`，只写用户自己的 monitor.json），
-壳无需平台分支。
+开放「设置与帮助」页的监控配置编辑（`/api/config`，只写用户自己的 monitor.json）。
+常驻守护运行时，同一页面的接管出口经 `/api/daemon/exits` 读取通告的 Tailscale 出口节点，
+经 `/api/daemon/takeover/exit` 只把 SOCKS 目标写入 daemon.json，不改 `on_boot`，也不开始接管。
+壳无需平台分支，也不实现这段逻辑。
 
 ## 安装与自启（用户级）
 

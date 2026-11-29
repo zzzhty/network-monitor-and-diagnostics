@@ -312,6 +312,177 @@ class DaemonEndpointTests(unittest.TestCase):
         self.assertEqual(status, 404)
         status, _ = self.request('/api/daemon/takeover/stop', method='POST', body={})
         self.assertEqual(status, 405)
+        status, _ = self.request('/api/daemon/exits')
+        self.assertEqual(status, 404)
+        status, body = self.request('/api/daemon/takeover/exit', method='POST',
+                                    body={"server": "100.64.0.8", "port": 1080})
+        self.assertEqual(status, 405)
+        self.assertEqual(json.loads(body)["error"], "read_only")
+
+
+class TakeoverExitEndpointTests(unittest.TestCase):
+    def setUp(self):
+        import macos_prepare
+        import nmd_daemon
+        self.prepare = macos_prepare
+        self.daemon = nmd_daemon
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.path = self.base / "daemon.json"
+        config = {
+            "schema_version": 1, "dashboard": {"port": 8765},
+            "takeover": {
+                "inputs": {"proxy_name": "KeepMe", "server": "100.64.0.8", "port": 1081},
+                "profile": None, "on_boot": False, "check_interval_seconds": 20,
+                "critical_failures": 3, "mihomo_path": None, "state_dir": None,
+            },
+        }
+        nmd_daemon.write_daemon_config(self.path, config)
+        self.calls = []
+
+        def reader():
+            self.calls.append("read")
+            listing = macos_prepare.advertised_exit_nodes({
+                "MagicDNSSuffix": "example.ts.net.",
+                "Peer": {
+                    "online": {
+                        "ID": "nStableHidden", "HostName": "exit-a",
+                        "DNSName": "exit-a.example.ts.net.",
+                        "TailscaleIPs": ["100.64.0.8"],
+                        "ExitNodeOption": True, "Online": True,
+                    },
+                },
+            })
+            listing["nodes"][0]["socks_port"] = 1080
+            listing["nodes"][0]["id"] = "nStableHidden"
+            return listing
+
+        self.server = observability.DashboardServer(
+            0, self.base / "state", daemon_client=FakeBridge(),
+            daemon_config_path=self.path, exit_reader=reader, exit_ttl=30)
+        worker = threading.Thread(target=self.server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.server_close)
+        self.port = self.server.server_address[1]
+
+    def request(self, path, method='GET', body=None, headers=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            head = dict(headers or {})
+            if body is not None:
+                head.setdefault('Content-Type', 'application/json')
+            conn.request(method, path, body=json.dumps(body) if body is not None else None,
+                         headers=head)
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def test_catalog_keeps_the_handwritten_target_and_drops_ids(self):
+        status, body = self.request('/api/daemon/exits')
+        self.assertEqual(status, 200, body)
+        payload = json.loads(body)
+        self.assertEqual(payload["availability"], "ok")
+        self.assertEqual(payload["configured"], {
+            "proxy_name": "KeepMe", "server": "100.64.0.8", "port": 1081})
+        self.assertIsNone(payload["nodes"][0]["socks_port"])
+        self.assertEqual(payload["nodes"][0]["hostname"], "exit-a")
+        self.assertNotIn("nStableHidden", body.decode())
+        self.assertNotIn("on_boot", payload)
+        status, body = self.request('/api/daemon/exits')
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.calls, ["read"])
+
+    def test_unavailable_tailscale_still_returns_the_saved_target(self):
+        def boom():
+            raise RuntimeError("secret /Users/hidden")
+        self.server.exit_reader = boom
+        self.server._exit_cache = None
+        status, body = self.request('/api/daemon/exits')
+        self.assertEqual(status, 200, body)
+        payload = json.loads(body)
+        self.assertEqual(payload["availability"], "unavailable")
+        self.assertEqual(payload["reason"], "tailscale_unavailable")
+        self.assertEqual(payload["nodes"], [])
+        self.assertEqual(payload["configured"]["server"], "100.64.0.8")
+        self.assertNotIn(b"secret", body)
+        self.assertNotIn(b"/Users/hidden", body)
+
+    def test_save_updates_the_file_and_does_not_start_or_enable_on_boot(self):
+        self.calls.clear()
+        status, body = self.request('/api/daemon/takeover/exit', method='POST', body={
+            "server": "100.64.0.9", "port": 4444})
+        self.assertEqual(status, 200, body)
+        payload = json.loads(body)
+        self.assertEqual(payload["result"], "exit_saved")
+        self.assertIs(payload["takeover_started"], False)
+        self.assertIs(payload["on_boot"], False)
+        self.assertEqual(payload["inputs"], {
+            "proxy_name": "KeepMe", "server": "100.64.0.9", "port": 4444})
+        stored = self.daemon.load_daemon_config(self.path)
+        self.assertIs(stored["takeover"]["on_boot"], False)
+        self.assertEqual(stored["takeover"]["inputs"]["server"], "100.64.0.9")
+        self.assertEqual(stored["takeover"]["check_interval_seconds"], 20)
+        self.assertEqual(self.calls, [])
+
+    def test_manual_target_survives_an_empty_catalog(self):
+        self.server.exit_reader = lambda: {
+            "availability": "empty", "reason": "no_advertised_exits",
+            "nodes": [], "skipped": 0}
+        self.server._exit_cache = None
+        status, body = self.request('/api/daemon/exits')
+        payload = json.loads(body)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(payload["nodes"], [])
+        self.assertEqual(payload["configured"]["server"], "100.64.0.8")
+        status, body = self.request('/api/daemon/takeover/exit', method='POST', body={
+            "server": "fd7a:115c:a1e0::9", "port": 9050})
+        self.assertEqual(status, 200, body)
+        stored = self.daemon.load_daemon_config(self.path)
+        self.assertEqual(stored["takeover"]["inputs"]["server"], "fd7a:115c:a1e0::9")
+        self.assertEqual(stored["takeover"]["inputs"]["port"], 9050)
+        self.assertEqual(stored["takeover"]["inputs"]["proxy_name"], "KeepMe")
+        self.assertIs(stored["takeover"]["on_boot"], False)
+
+    def test_rejected_bodies_do_not_write_or_enable_on_boot(self):
+        before = self.path.read_bytes()
+        status, body = self.request('/api/daemon/takeover/exit', method='POST', body={
+            "server": "100.64.0.9", "port": 1080, "on_boot": True})
+        self.assertEqual(status, 400, body)
+        self.assertEqual(json.loads(body)["error"], "invalid_body")
+        status, body = self.request('/api/daemon/takeover/exit', method='POST', body={
+            "server": "8.8.8.8", "port": 1080})
+        self.assertEqual(status, 409, body)
+        self.assertEqual(json.loads(body)["error"], "invalid_server")
+        status, body = self.request('/api/daemon/takeover/exit', method='POST', body={
+            "server": "203.0.113.20", "port": 1080})
+        self.assertEqual(status, 409, body)
+        self.assertEqual(json.loads(body)["error"], "placeholder_inputs")
+        status, body = self.request('/api/daemon/takeover/exit', method='POST', body={
+            "server": "100.64.0.8", "port": "1080"})
+        self.assertEqual(status, 409, body)
+        self.assertEqual(json.loads(body)["error"], "invalid_port")
+        status, body = self.request('/api/daemon/takeover/exit', method='POST', body={
+            "server": "100.64.0.9", "port": 1080},
+            headers={'Origin': 'https://evil.invalid'})
+        self.assertEqual(status, 403, body)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_missing_file_is_not_created(self):
+        missing = self.base / "absent" / "daemon.json"
+        self.server.daemon_config_path = missing
+        status, body = self.request('/api/daemon/exits')
+        payload = json.loads(body)
+        self.assertEqual(status, 200, body)
+        self.assertIsNone(payload["configured"])
+        self.assertEqual(payload["config_error"], "config_unreadable")
+        status, body = self.request('/api/daemon/takeover/exit', method='POST', body={
+            "server": "100.64.0.9", "port": 1080})
+        self.assertEqual(status, 409, body)
+        self.assertEqual(json.loads(body)["error"], "config_unreadable")
+        self.assertFalse(missing.exists())
 
 
 class IndependentCLITests(unittest.TestCase):
