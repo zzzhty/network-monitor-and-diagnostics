@@ -9,7 +9,7 @@ NMD 按机器角色分工，不在每台电脑上重复做一遍网关。
 | NMD 在这里做什么 | 部署、分流、监控、自动修复 | 监控（monitor）和诊断（diagnostics） | 监控（monitor）和诊断（diagnostics） |
 | 后台 | systemd：系统 mihomo，以及独立的 monitor 单元 | 可选常驻守护（root supervisor + 用户 daemon，`nmd macos daemon install`，默认关）；桌面壳 LaunchAgent 仍可选 | 当前用户的计划任务 `\NMD\Monitor`，登录期间运行 |
 
-macOS 和 Windows 上，NMD 的默认定位是监控（monitor）和诊断（diagnostics）。与 Clash Verge Rev 共同使用时，流量由 Clash Verge Rev 管理。桌面端长期用哪一款客户端仍在调研（具体软件调研中，待定）。macOS 另有两条实验路径：`sudo nmd macos takeover` 以 sudo 前台方式自行运行 mihomo 接管整机出口（绝对截止、幂等回退、无常驻），以及 `nmd macos daemon install` 安装 Paseo 式常驻守护（root 管理器监督接管、无绝对截止、健康驱动回退与 panic 恢复、面板归属 daemon）——两者见 [macos-mihomo-tailscale.md](macos-mihomo-tailscale.md)，均默认关闭、显式启用；Windows 无此路径。除此之外 NMD 不部署 mihomo，不改 DNS、路由、TUN 或系统代理。安装和命令见 [macOS 使用说明](macos.md)、[Windows 使用说明](windows.md)。Linux 的部署、切换和验收见 [runbook.md](../runbook.md)。
+macOS 和 Windows 上，NMD 的默认定位是监控（monitor）和诊断（diagnostics）。与 Clash Verge Rev 共同使用时，流量由 Clash Verge Rev 管理。桌面端长期用哪一款客户端仍在调研（具体软件调研中，待定）。macOS 另有两条实验路径：`sudo nmd macos takeover` 以 sudo 前台方式自行运行 mihomo 接管整机出口（绝对截止、幂等回退、无常驻），以及 `nmd macos daemon install` 安装 Paseo 式常驻守护（root 管理器监督接管、无绝对截止、健康驱动回退与 panic 恢复、面板归属 daemon）。试运行可用 `takeover-start --rollback-after 5m`，只给定这一次，不改 `on_boot`。两者见 [macos-mihomo-tailscale.md](macos-mihomo-tailscale.md)，均默认关闭、显式启用；Windows 无此路径。除此之外 NMD 不部署 mihomo，不改 DNS、路由、TUN 或系统代理。安装和命令见 [macOS 使用说明](macos.md)、[Windows 使用说明](windows.md)。Linux 的部署、切换和验收见 [runbook.md](../runbook.md)。
 
 ## 为什么这样分
 

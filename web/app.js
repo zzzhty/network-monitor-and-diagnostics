@@ -459,7 +459,10 @@
         const phaseText = active ? '接管中' : status.phase === 'rolled_back' ? '已回退 · 直连'
           : status.phase === 'needs_rollback' ? '回退未完成' : '直连';
         text('daemon-state', phaseText);
-        text('daemon-detail', `开机策略：${status.on_boot ? '自动接管' : '保持直连'}${status.result ? ` · 上次结果：${status.result}` : ''}${status.failures ? ` · 连续故障周期 ${status.failures}` : ''}`);
+        const remaining = active && Number.isInteger(status.rollback_after_remaining_seconds)
+          ? ` · 安全回退剩余 ${status.rollback_after_remaining_seconds} 秒`
+          : '';
+        text('daemon-detail', `开机策略：${status.on_boot ? '自动接管' : '保持直连'}${status.result ? ` · 上次结果：${status.result}` : ''}${status.failures ? ` · 连续故障周期 ${status.failures}` : ''}${remaining}`);
         $('daemon-stop').hidden = !(active || status.phase === 'needs_rollback');
       }
     }

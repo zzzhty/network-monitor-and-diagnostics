@@ -580,5 +580,91 @@ class CLITests(unittest.TestCase):
         self.assertEqual(summary["command_count"], 0)
 
 
+def _inet_table(*ifaces, default="en0"):
+    lines = ["Routing tables", "", "Internet:",
+             "Destination Gateway Flags Netif Expire"]
+    if default:
+        lines.append(f"default 192.0.2.1 UGScg {default}")
+    for iface in ifaces:
+        lines.append(f"100.64/10 link#14 UCS {iface}")
+    return "\n".join(lines) + "\n"
+
+
+class TailnetInterfaceTests(unittest.TestCase):
+    def _runner(self, text, code=0, error=None):
+        def runner(argv, timeout):
+            self.assertEqual(tuple(argv), ("/usr/sbin/netstat", "-rn", "-f", "inet"))
+            return code, text, error
+        return runner
+
+    def test_discovery_follows_the_live_route_not_a_fixed_name(self):
+        for name in ("utun9", "utun4", "tailscale0"):
+            found = mod.discover_tailnet_interface(self._runner(_inet_table(name)))
+            self.assertEqual(found, name)
+        self.assertEqual(
+            mod.discover_tailnet_interface(self._runner(_inet_table())), None)
+        self.assertIsNone(mod.discover_tailnet_interface(
+            self._runner(_inet_table("utun4", "utun5"))))
+        self.assertIsNone(mod.discover_tailnet_interface(
+            self._runner(_inet_table(), code=1, error="command_failed")))
+
+    def test_a_more_specific_tailnet_route_on_one_interface_is_enough(self):
+        text = (
+            "Routing tables\n\nInternet:\n"
+            "Destination Gateway Flags Netif Expire\n"
+            "default 192.0.2.1 UGScg en0\n"
+            "100.107.214.100/32 link#14 UCS utun9\n")
+        self.assertEqual(mod.discover_tailnet_interface(self._runner(text)), "utun9")
+
+    def test_runner_failures_fail_closed_without_swallowing_assertions(self):
+        def broken(argv, timeout):
+            raise OSError("netstat")
+        self.assertIsNone(mod.discover_tailnet_interface(broken))
+
+        def unexpected(argv, timeout):
+            raise AssertionError("not netstat")
+        with self.assertRaises(AssertionError):
+            mod.discover_tailnet_interface(unexpected)
+
+    def test_runtime_bind_is_allowed_and_a_stored_utun_is_not(self):
+        for name in ("utun9", "utun4", "tailscale0"):
+            text = mod.render_config(PROFILE, REAL_INPUTS, tailscale_interface=name)
+            self.assertIn(f"interface-name: {name}", text)
+            self.assertIn("name: Tailscale-Direct", text)
+            self.assertIn(f"100.100.100.100#{name}", text)
+            self.assertIn("IP-CIDR,100.64.0.0/10,Tailscale-Direct,no-resolve", text)
+            self.assertIn("IP-CIDR6,fd7a:115c:a1e0::/48,Tailscale-Direct,no-resolve", text)
+            self.assertNotIn("dialer-interface", text)
+            self.assertNotIn("interface-name: en0", text)
+            document = mod.build_mihomo_document(
+                PROFILE, mod.validate_inputs(REAL_INPUTS), tailscale_interface=name)
+            self.assertEqual(mod.validate_document(
+                document, PROFILE["egress"]["group"], tailscale_interface=name), [])
+            self.assertEqual(document["proxy-groups"][0]["proxies"], ["edge"])
+            self.assertEqual(document["tun"]["exclude-interface"], [name])
+        unbound = mod.render_config(PROFILE, mod.PLACEHOLDER_INPUTS)
+        self.assertNotIn("interface-name", unbound)
+        self.assertNotIn("Tailscale-Direct", unbound)
+        self.assertNotIn("exclude-interface", unbound)
+        for name in ("utun9", "utun4", "utun5", "utun6", "utun7"):
+            self.assertNotIn(name, unbound)
+        with self.assertRaises(ValueError):
+            mod.render_config(PROFILE, REAL_INPUTS, tailscale_interface="lo0")
+        with self.assertRaises(ValueError):
+            mod.render_config(PROFILE, REAL_INPUTS, tailscale_interface="utun9 extra")
+        with self.assertRaises(ValueError):
+            mod.validate_inputs({"proxy_name": "Tailscale-Direct",
+                                 "server": "100.64.0.8", "port": 1080})
+
+    def test_generator_and_examples_do_not_hardcode_a_utun_name(self):
+        pattern = re.compile(r"utun\d+")
+        for name in ("scripts/macos_prepare.py", "scripts/macos_takeover.py",
+                     "scripts/nmd_daemon.py"):
+            self.assertIsNone(pattern.search((ROOT / name).read_text(encoding="utf-8")), name)
+        for name in ("examples/macos-mihomo-coexist.experiment.json",
+                     "examples/macos-mihomo-takeover.example.yaml"):
+            self.assertIsNone(pattern.search((ROOT / name).read_text(encoding="utf-8")), name)
+
+
 if __name__ == "__main__":
     unittest.main()

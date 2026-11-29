@@ -508,10 +508,12 @@ const server = http.createServer((req, res) => {
     assert.equal(await page.locator('#config-unavailable').isVisible(), true);
     // Daemon mode: the card appears, the panel can stop (never start) a takeover.
     capabilityView.daemon = true;
+    daemonView = { ...daemonView, takeover_active: true, phase: 'active', rollback_after_remaining_seconds: 125 };
     await refresh();
     assert.equal(await page.locator('#daemon-card').isVisible(), true);
     assert.equal(await page.locator('#daemon-state').textContent(), '接管中');
     assert.match(await page.locator('#daemon-detail').textContent(), /开机策略：保持直连/);
+    assert.match(await page.locator('#daemon-detail').textContent(), /安全回退剩余 125 秒/);
     assert.equal(await page.locator('#daemon-stop').isVisible(), true);
     const daemonPostsBefore = posts.length;
     await page.locator('#daemon-stop').click();
