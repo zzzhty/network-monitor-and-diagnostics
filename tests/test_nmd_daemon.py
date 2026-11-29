@@ -1834,6 +1834,43 @@ class TailnetBindAndTimerTests(unittest.TestCase):
             self.assertEqual(d.cli_daemon(["takeover-start", "--rollback-after", "5m"]), 7)
         self.assertEqual(seen, ["takeover-start"])
 
+    def test_non_root_reexec_keeps_the_validated_rollback_duration(self):
+        captured = {}
+
+        def reexec(_script, script_argv):
+            captured["argv"] = list(script_argv)
+            raise SystemExit(0)
+
+        with patch.object(d, "_mutation_gate", return_value=None), \
+                patch.object(d.os, "geteuid", return_value=501), \
+                patch.object(d.macos_takeover, "reexec_root", side_effect=reexec):
+            with self.assertRaises(SystemExit):
+                d.cli_daemon(["takeover-start", "--rollback-after", "5m"])
+        self.assertEqual(
+            captured["argv"],
+            ["daemon", "takeover-start", "--rollback-after", "5m"])
+        captured.clear()
+        with patch.object(d, "_mutation_gate", return_value=None), \
+                patch.object(d.os, "geteuid", return_value=501), \
+                patch.object(d.macos_takeover, "reexec_root", side_effect=reexec):
+            with self.assertRaises(SystemExit):
+                d.cli_daemon(["takeover-start"])
+        self.assertEqual(captured["argv"], ["daemon", "takeover-start"])
+
+        def start(self, rollback_after_seconds=None):
+            captured["seconds"] = rollback_after_seconds
+            return {"result": "takeover_active"}
+
+        with patch.object(d, "_mutation_gate", return_value=None), \
+                patch.object(d.os, "geteuid", return_value=0), \
+                patch.object(d.macos_takeover, "reexec_root",
+                             side_effect=AssertionError("reexec")), \
+                patch.object(d.DaemonIPCClient, "start_takeover", start), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = d.cli_daemon(["takeover-start", "--rollback-after", "5m"])
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["seconds"], 300)
+
 
 class SourceSafetyTests(unittest.TestCase):
     def test_source_keeps_the_mutation_surface_closed(self):

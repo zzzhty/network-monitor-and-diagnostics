@@ -1790,6 +1790,7 @@ def cli_daemon(argv):
     if argv[0] == "init":
         return cli_daemon_init(argv[1:])
     rollback_after = None
+    escalate_argv = None
     if argv[0] == "takeover-start":
         # Parse before preflight, sudo, or reexec. A bad duration must not
         # touch the network or the daemon config.
@@ -1801,6 +1802,9 @@ def cli_daemon(argv):
                 return 2
             _print_json({"error": str(exc)}, error=True)
             return 1
+        # sudo replaces this process. The parsed seconds do not survive
+        # execv, so the elevated argv has to carry the same validated flag.
+        escalate_argv = list(argv)
         argv = ["takeover-start"]
     if len(argv) != 1:
         sys.stderr.write(HELP)
@@ -1821,7 +1825,8 @@ def cli_daemon(argv):
             return blocked
         if os.geteuid() != 0:
             try:
-                macos_takeover.reexec_root(Path(__file__).resolve(), ["daemon", *argv])
+                macos_takeover.reexec_root(
+                    Path(__file__).resolve(), ["daemon", *escalate_argv])
             except macos_takeover.TakeoverError as exc:
                 print(json.dumps({"error": str(exc)}), file=sys.stderr)
                 return 2
