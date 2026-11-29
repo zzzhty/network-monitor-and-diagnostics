@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NODE_ID = re.compile(r"nmd-[a-z][a-z0-9-]{0,31}-[a-f0-9]{20}")
 POST_ROUTES = {"/api/egress/select", "/api/egress/delay", "/api/egress/diagnose", "/api/auto",
                "/api/channels", "/api/channels/rename", "/api/channels/refresh", "/api/config",
-               "/api/daemon/takeover/stop"}
+               "/api/daemon/takeover/stop", "/api/daemon/takeover/exit"}
 MAX_BODY_BYTES = 4096
 # A full 16-probe config stays well under this; load_config caps the file at 64 KiB.
 MAX_CONFIG_BODY_BYTES = 16384
@@ -46,7 +46,8 @@ class DashboardServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, port, state_dir, sources_dir=None, config_path=None,
-                 daemon_client=None):
+                 daemon_client=None, daemon_config_path=None, exit_reader=None,
+                 exit_ttl=5.0):
         self.state_dir = Path(state_dir)
         self.sources_dir = (Path(sources_dir) if sources_dir is not None
                             and nmd_platform.name() == "linux" else None)
@@ -56,8 +57,16 @@ class DashboardServer(ThreadingHTTPServer):
                             and nmd_platform.name() in ("macos", "windows") else None)
         # Daemon mode (Phase C): the dashboard lives inside the user daemon and
         # relays exactly one privileged action over the bridge — stopping the
-        # takeover. Starting one stays on the sudo CLI.
+        # takeover. Starting one stays on the sudo CLI. The exit catalog is a
+        # read of `tailscale status` plus a write of takeover.inputs only.
         self.daemon_client = daemon_client
+        self.daemon_config_path = (Path(daemon_config_path)
+                                   if daemon_config_path is not None else None)
+        self.exit_reader = exit_reader
+        self.exit_ttl = exit_ttl
+        self._exit_cache = None
+        self._exit_at = -1e12
+        self._exit_lock = threading.Lock()
         self.on_config_saved = None
         # Never offer a wildcard or user-supplied bind address in this MVP.
         super().__init__(("127.0.0.1", port), DashboardHandler)
@@ -74,6 +83,56 @@ class DashboardServer(ThreadingHTTPServer):
                          takeover_active=bool(daemon_view.get("takeover_active")),
                          daemon_boot_policy=daemon_view.get("on_boot"))
         return value
+
+    def exit_config_enabled(self):
+        """Takeover SOCKS edits exist only inside the user daemon."""
+        return self.daemon_client is not None and self.daemon_config_path is not None
+
+    def _exit_listing(self):
+        import macos_prepare
+        now = time.monotonic()
+        with self._exit_lock:
+            if self._exit_cache is not None and now - self._exit_at < self.exit_ttl:
+                cached = self._exit_cache
+            else:
+                cached = None
+        if cached is not None:
+            return macos_prepare.public_exit_listing(cached)
+        reader = self.exit_reader or macos_prepare.read_advertised_exit_nodes
+        try:
+            listing = reader()
+        except Exception:
+            listing = {"availability": "unavailable", "reason": "tailscale_unavailable",
+                       "nodes": [], "skipped": 0}
+        listing = macos_prepare.public_exit_listing(listing)
+        with self._exit_lock:
+            self._exit_cache = listing
+            self._exit_at = time.monotonic()
+        return listing
+
+    def _configured_exit(self):
+        import nmd_daemon
+        try:
+            config = nmd_daemon.load_daemon_config(
+                self.daemon_config_path, expected_uid=os.geteuid())
+        except nmd_daemon.DaemonError as exc:
+            return None, str(exc)
+        inputs = config["takeover"]["inputs"]
+        return {"proxy_name": inputs["proxy_name"], "server": inputs["server"],
+                "port": inputs["port"]}, None
+
+    def exit_catalog(self):
+        """Advertised Tailscale exits plus the saved SOCKS target.
+
+        Hostnames come from the live status document. The saved choice is
+        only server, port, and proxy_name. socks_port on every node is null.
+        """
+        listing = self._exit_listing()
+        configured, error = self._configured_exit()
+        return {"schema_version": 1, "availability": listing["availability"],
+                "reason": listing["reason"], "nodes": listing["nodes"],
+                "skipped": listing["skipped"], "configured": configured,
+                "config_error": error}
 
     def read_config_status(self):
         """Current config plus existence; a missing file still edits defaults."""
@@ -188,6 +247,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.json_response(503, {"schema_version": 1, "error": "daemon_unavailable"})
             else:
                 self.json_response(200, view)
+        elif path == "/api/daemon/exits":
+            if not self.server.exit_config_enabled():
+                self.json_response(404, {"error": "not_found"})
+                return
+            self.json_response(200, self.server.exit_catalog())
         elif path in {"/", "/app.js", "/style.css", "/logo.png"}:
             name, mime = {
                 "/": ("index.html", "text/html; charset=utf-8"),
@@ -309,6 +373,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         self.json_response(200, {"result": "stop_requested", "daemon": reply})
 
+    def _takeover_exit_post(self, body):
+        """Save the next takeover's SOCKS target. Does not start one.
+
+        The body is server, port, and an optional proxy_name. on_boot is not
+        a field. A Tailscale exit-node id is not accepted and is not passed
+        to `tailscale set`.
+        """
+        if (not isinstance(body, dict) or set(body) - {"server", "port", "proxy_name"}
+                or not {"server", "port"} <= set(body)):
+            self.json_response(400, {"error": "invalid_body"})
+            return
+        import nmd_daemon
+        try:
+            loaded = nmd_daemon.update_takeover_inputs(self.server.daemon_config_path, body)
+        except nmd_daemon.DaemonError as exc:
+            self.json_response(409, {"schema_version": 1, "error": str(exc)})
+            return
+        except OSError:
+            self.json_response(503, {"schema_version": 1, "error": "config_unavailable"})
+            return
+        inputs = loaded["takeover"]["inputs"]
+        self.json_response(200, {
+            "result": "exit_saved",
+            "on_boot": loaded["takeover"]["on_boot"],
+            "takeover_started": False,
+            "inputs": {"proxy_name": inputs["proxy_name"], "server": inputs["server"],
+                       "port": inputs["port"]},
+        })
+
     def do_POST(self):
         if self._guard() is None:
             return
@@ -326,6 +419,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if self.server.daemon_client is None:
                 self.json_response(405, {"error": "read_only"})
                 return
+        elif path == "/api/daemon/takeover/exit":
+            if not self.server.exit_config_enabled():
+                self.json_response(405, {"error": "read_only"})
+                return
         else:
             if nmd_platform.name() != "linux":
                 self.json_response(405, {"error": "read_only"})
@@ -339,6 +436,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._config_post(body)
             elif path == "/api/daemon/takeover/stop":
                 self._daemon_stop_post(body)
+            elif path == "/api/daemon/takeover/exit":
+                self._takeover_exit_post(body)
             else:
                 self._egress_post(path, body)
 
@@ -379,11 +478,14 @@ def demo_state():
 
 
 def serve_dashboard(port, state_dir, sources_dir=None, config_path=None,
-                    daemon_client=None, collector_note="collector runs separately"):
+                    daemon_client=None, collector_note="collector runs separately",
+                    daemon_config_path=None, exit_reader=None):
     if not 0 <= port <= 65535:
         raise ValueError('invalid_port')
     with DashboardServer(port, state_dir, sources_dir, config_path=config_path,
-                         daemon_client=daemon_client) as server:
+                         daemon_client=daemon_client,
+                         daemon_config_path=daemon_config_path,
+                         exit_reader=exit_reader) as server:
         capabilities = server.capabilities()
         mode = ("daemon" if capabilities.get("daemon")
                 else "local egress control" if capabilities["local_egress_control"]

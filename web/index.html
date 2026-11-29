@@ -33,7 +33,20 @@
       <p id="daemon-state" class="metric">未知</p>
       <p id="daemon-detail" class="muted">—</p>
       <button id="daemon-stop" type="button" hidden>停止接管</button>
-      <p class="muted">面板只能停止接管（幂等回退到直连并按快照恢复）；启动接管需 sudo nmd macos daemon takeover-start，开机策略在 daemon.json 配置。守护由 root 管理器监督，健康故障会自动回退。管理器不可达时不要把这张卡片当成已经回到直连。</p>
+      <p class="muted">面板可以停止接管（幂等回退到直连并按快照恢复），也可以保存下次接管的 SOCKS 目标。启动接管仍需 sudo nmd macos daemon takeover-start。开机策略只在 daemon.json 里配置，面板不改 on_boot，也不开始接管。守护由 root 管理器监督，健康故障会自动回退。管理器不可达时不要把这张卡片当成已经回到直连。</p>
+      <form id="takeover-exit-form" class="channel-form" hidden autocomplete="off">
+        <h3>接管出口</h3>
+        <p class="muted">列出当前通告的 Tailscale 出口节点，选中后把该节点的 Tailscale IP 写入 takeover.inputs 的 server。端口在下面填写：通告里没有 SOCKS 端口，不会假定 1080。手写 Tailnet 地址仍然可用。主机名来自当前 Tailscale 状态，不写入配置。保存不改正在进行的接管。下次启动仍会执行 tailscale set --exit-node= 清除 Tailscale 出口，非中国大陆流量经 mihomo 的 SOCKS 走到这个地址，不会启用 Tailscale 的 exit-node。</p>
+        <p id="takeover-exit-status" class="muted" role="status"></p>
+        <fieldset id="takeover-exit-fields">
+          <div id="takeover-exit-list" class="list" role="radiogroup" aria-label="通告的 Tailscale 出口节点"></div>
+          <label>代理名<input id="takeover-exit-name" maxlength="32" autocomplete="off" spellcheck="false"></label>
+          <label id="takeover-exit-server-label">自定义 Tailnet 地址<input id="takeover-exit-server" autocomplete="off" spellcheck="false"></label>
+          <label>SOCKS 端口<input id="takeover-exit-port" type="number" min="1" max="65535" inputmode="numeric" required></label>
+          <button id="takeover-exit-save" type="submit">保存接管出口</button>
+        </fieldset>
+        <p id="takeover-exit-note" class="muted" role="status"></p>
+      </form>
     </article>
     <section id="overview" class="page" aria-label="概览">
       <div class="stats"><article class="card"><p class="eyebrow">COLLECTOR</p><h2>采集器</h2><p id="collector-state" class="metric">未知</p><p id="collector-detail" class="muted">等待监控数据</p></article><article class="card"><p class="eyebrow">LATEST SNAPSHOT</p><h2>最近采样</h2><p id="sample-time" class="metric time">—</p><p id="sample-age" class="muted">未知</p></article><article class="card"><p class="eyebrow">OPEN INCIDENTS</p><h2>快照内未结束事件</h2><p id="incident-count" class="metric">—</p><p class="muted">仅统计返回记录，非完整历史总数</p></article></div>
@@ -115,7 +128,7 @@
         </form>
       </article>
       <p id="config-unavailable" class="muted" hidden>此环境的监控配置由 nmd CLI 与安装流程管理，面板不提供编辑。</p>
-      <article class="card prose"><p class="eyebrow">OBSERVE AND CONTROL, EXPLICITLY</p><h2>一个独立的观察与出口控制窗口</h2><p>此界面读取本地监控快照；Linux 可提供本机出口节点的切换、单节点测速与自动故障切换开关，macOS 面板可在「设置与帮助」编辑监控配置（保存只写私有配置文件），模拟演示仅提供只读诊断。关闭窗口不会停止监控，刷新页面也不会启动采集器。</p><h3>访问路径是什么意思？</h3><p>系统默认路径使用当前系统路由，可能已经过 TUN、出口节点或系统代理，不能直接理解为“直连”。显式代理路径通过指定代理端点发起探测。</p><h3>出口节点页能做什么？</h3><p>Linux 出口控制启用时，切换会立即修改本机 mihomo 选择器并读回确认；测速仅对单个节点手动发起，探测地址固定，不提供批量或后台测速；「一键排查」按固定公共目标分层探测一次并给出固定结论码，仅作快速分诊。自动故障切换是手动开启的可选模式，在按优先级排序的候选列表（2–8 个）之间切换。Linux 可添加和重命名通道，保存配置不会下载订阅、部署或切换。订阅可在通道列表中点击「更新订阅」显式刷新；删除/改连接与网络部署由 nmd CLI 显式执行。</p><h3>如何理解状态？</h3><p>成功只表示对应探测在采样时成功；失败仅反映该次探测结果。未知、数据过期、采集器停止或监控空窗均不能当作网络正常。此界面不会自动推断根因。</p><h3>如何操作？</h3><p>采集器的启动、停止和网络配置由独立的 nmd CLI 管理。macOS 的「监控配置」只保存采样周期与探测项定义，不启动采集或修改网络；Linux 的监控配置由 nmd CLI 与 systemd 安装管理。此界面不提供系统网络设置、任意命令执行或网络部署；订阅刷新仅按通道显式发起，通道配置只保存到所属用户的私有注册表。</p><h3>刷新与时间</h3><p>页面可见时每 5 秒读取一次快照，请求超时为 4 秒（出口操作为 8 秒，订阅刷新与一键排查最长 30 秒），不并发轮询。页面隐藏时暂停轮询。数据超过 max(30 秒, 预期采集周期 × 2) 将标为过期。时间使用浏览器本地时区，持续时间根据记录时间计算。</p><p id="timezone" class="muted"></p></article>
+      <article class="card prose"><p class="eyebrow">OBSERVE AND CONTROL, EXPLICITLY</p><h2>一个独立的观察与出口控制窗口</h2><p>此界面读取本地监控快照；Linux 可提供本机出口节点的切换、单节点测速与自动故障切换开关，macOS 面板可在「设置与帮助」编辑监控配置（保存只写私有配置文件），模拟演示仅提供只读诊断。关闭窗口不会停止监控，刷新页面也不会启动采集器。</p><h3>访问路径是什么意思？</h3><p>系统默认路径使用当前系统路由，可能已经过 TUN、出口节点或系统代理，不能直接理解为“直连”。显式代理路径通过指定代理端点发起探测。</p><h3>出口节点页能做什么？</h3><p>Linux 出口控制启用时，切换会立即修改本机 mihomo 选择器并读回确认；测速仅对单个节点手动发起，探测地址固定，不提供批量或后台测速；「一键排查」按固定公共目标分层探测一次并给出固定结论码，仅作快速分诊。自动故障切换是手动开启的可选模式，在按优先级排序的候选列表（2–8 个）之间切换。Linux 可添加和重命名通道，保存配置不会下载订阅、部署或切换。订阅可在通道列表中点击「更新订阅」显式刷新；删除/改连接与网络部署由 nmd CLI 显式执行。</p><h3>如何理解状态？</h3><p>成功只表示对应探测在采样时成功；失败仅反映该次探测结果。未知、数据过期、采集器停止或监控空窗均不能当作网络正常。此界面不会自动推断根因。</p><h3>如何操作？</h3><p>采集器的启动、停止和网络配置由独立的 nmd CLI 管理。macOS 的「监控配置」只保存采样周期与探测项定义，不启动采集或修改网络；常驻守护卡片上的接管出口只把 SOCKS 服务器和端口写入 daemon.json，不启动接管，不改 on_boot，也不把所选节点设为 Tailscale exit-node。Linux 的监控配置由 nmd CLI 与 systemd 安装管理。此界面不提供系统网络设置、任意命令执行或网络部署；订阅刷新仅按通道显式发起，通道配置只保存到所属用户的私有注册表。</p><h3>刷新与时间</h3><p>页面可见时每 5 秒读取一次快照，请求超时为 4 秒（出口操作为 8 秒，订阅刷新与一键排查最长 30 秒），不并发轮询。页面隐藏时暂停轮询。数据超过 max(30 秒, 预期采集周期 × 2) 将标为过期。时间使用浏览器本地时区，持续时间根据记录时间计算。</p><p id="timezone" class="muted"></p></article>
     </section>
     <footer><span>NMD / 本地面板</span><span>证据优先 · 独立监控 · 无云端依赖</span></footer>
   </main>

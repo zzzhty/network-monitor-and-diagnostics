@@ -202,6 +202,58 @@ def write_daemon_config(path, value):
     return path
 
 
+def _exit_inputs(raw, current):
+    """Normalize a panel or caller update. Unknown keys are refused.
+
+    ``proxy_name`` may be omitted; the saved name is kept so a server/port
+    edit does not rename the mihomo proxy. There is no default port: the
+    caller must send one. Tailscale advertisements do not supply a port.
+    """
+    if not isinstance(raw, dict):
+        raise DaemonError("invalid_body")
+    if set(raw) - {"server", "port", "proxy_name"} or not {"server", "port"} <= set(raw):
+        raise DaemonError("invalid_body")
+    merged = {"server": raw["server"], "port": raw["port"]}
+    if "proxy_name" in raw:
+        merged["proxy_name"] = raw["proxy_name"]
+    elif isinstance(current, dict) and "proxy_name" in current:
+        merged["proxy_name"] = current["proxy_name"]
+    try:
+        inputs = macos_prepare.validate_inputs(merged)
+    except ValueError as exc:
+        raise DaemonError(str(exc)) from None
+    if inputs["server"] == macos_coexist.PLACEHOLDER_SOCKS_HOST:
+        raise DaemonError("placeholder_inputs")
+    return inputs
+
+
+def update_takeover_inputs(path, raw):
+    """Replace takeover.inputs only. on_boot and every other field stay.
+
+    Does not start a takeover, clear an exit node, or load launchd.
+    Existing files that only have server/port/proxy_name stay valid.
+    """
+    path = Path(path)
+    config = load_daemon_config(path, expected_uid=os.geteuid())
+    before = config["takeover"]
+    inputs = _exit_inputs(raw, before["inputs"])
+    _prepare_config_replace(path)
+    updated = {
+        "schema_version": config["schema_version"],
+        "dashboard": dict(config["dashboard"]),
+        "takeover": dict(before, inputs=inputs),
+    }
+    if updated["takeover"]["on_boot"] is not before["on_boot"]:
+        raise DaemonError("invalid_on_boot")
+    write_daemon_config(path, updated)
+    loaded = load_daemon_config(path, expected_uid=os.geteuid())
+    if loaded["takeover"]["on_boot"] is not before["on_boot"]:
+        raise DaemonError("invalid_on_boot")
+    if loaded["takeover"]["inputs"] != inputs:
+        raise DaemonError("invalid_inputs")
+    return loaded
+
+
 def _require_trusted_path(path):
     """Reject a symlink or a replaceable ancestor. The leaf may be the file."""
     try:
@@ -495,8 +547,11 @@ class RootSupervisor:
     def __init__(self, config, state_dir, *, runner=None, mutator=None,
                  spawner=None, tcp=None, exists=None, sleep=None, now=None,
                  wall=None, boottime=None, socket_path=SOCKET_PATH, validator=None,
-                 geodata_dir=None):
+                 geodata_dir=None, config_path=None):
         self.config = validate_daemon_config(config)
+        # When set, each start re-reads takeover.inputs from this file.
+        # on_boot stays the value this process loaded.
+        self.config_path = None if config_path is None else Path(config_path)
         takeover = self.config["takeover"]
         state_dir = Path(state_dir)
         if not state_dir.is_absolute():
@@ -702,6 +757,27 @@ class RootSupervisor:
         finally:
             self._lock.release()
 
+    def _refresh_inputs_locked(self):
+        """Load takeover.inputs from daemon.json. None means keep memory.
+
+        A missing path is the test and dict-constructed supervisor. A present
+        path is the file the panel updates. Failure returns before any
+        snapshot or ``tailscale set``. on_boot is not replaced.
+        """
+        if self.config_path is None:
+            return None
+        try:
+            loaded = load_daemon_config(self.config_path)
+        except DaemonError as exc:
+            return {"error": "inputs_unreadable", "reason": str(exc)}
+        inputs = loaded["takeover"]["inputs"]
+        if inputs["server"] == macos_coexist.PLACEHOLDER_SOCKS_HOST:
+            return {"error": "placeholder_inputs"}
+        current = self.config["takeover"]
+        if current["inputs"] != inputs:
+            self.config = dict(self.config, takeover=dict(current, inputs=inputs))
+        return None
+
     def _rollback_after_due_locked(self):
         deadline = self.rollback_deadline_unix
         if type(deadline) is not int or isinstance(deadline, bool):
@@ -756,6 +832,11 @@ class RootSupervisor:
                     rollback_after_seconds, 60, 8 * 3600, "invalid_rollback_after")
             except DaemonError as exc:
                 return {"error": str(exc)}
+        # The panel writes daemon.json without restarting this process.
+        # Pick up that SOCKS target here. Do not adopt on_boot from the file.
+        refreshed = self._refresh_inputs_locked()
+        if refreshed:
+            return refreshed
         takeover = self.config["takeover"]
         inputs = takeover["inputs"]
         if inputs["server"] == macos_coexist.PLACEHOLDER_SOCKS_HOST:
@@ -2058,7 +2139,7 @@ def collector_state_dir(preferred):
     return sibling
 
 
-def run_user_daemon(config, *, monitor_config_path=None):
+def run_user_daemon(config, *, monitor_config_path=None, daemon_config_path=None):
     """Serve the dashboard in the main thread; supervise the collector beside it."""
     import nmd_monitor
     import observability
@@ -2077,6 +2158,7 @@ def run_user_daemon(config, *, monitor_config_path=None):
         return observability.serve_dashboard(
             config["dashboard"]["port"], state_dir,
             config_path=monitor_config, daemon_client=bridge,
+            daemon_config_path=daemon_config_path,
             collector_note="collector supervised by daemon")
     finally:
         stopped.set()
@@ -2119,7 +2201,8 @@ def main(argv=None):
         stopped = threading.Event()
         _install_signal_stop(stopped)
         RootSupervisor(config, state_dir,
-                       geodata_dir=macos_takeover.geodata_dir_for_uid(owner_uid)).run(stopped)
+                       geodata_dir=macos_takeover.geodata_dir_for_uid(owner_uid),
+                       config_path=config_path).run(stopped)
         return 0
     if argv[0] == "run-user":
         config_path = None
@@ -2129,9 +2212,9 @@ def main(argv=None):
         elif rest:
             sys.stderr.write(HELP)
             return 2
-        config = load_daemon_config(
-            config_path if config_path is not None else default_daemon_config_path())
-        run_user_daemon(config)
+        path = Path(config_path if config_path is not None else default_daemon_config_path())
+        config = load_daemon_config(path)
+        run_user_daemon(config, daemon_config_path=path)
         return 0
     sys.stderr.write(HELP)
     return 2

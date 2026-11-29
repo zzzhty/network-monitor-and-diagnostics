@@ -57,18 +57,31 @@ class DashboardTests(unittest.TestCase):
         self.assertIn("postJSON('/api/config'", js)
         self.assertIn('config_management', js)
 
-    def test_daemon_card_is_wired_stop_only(self):
+    def test_daemon_card_stops_and_saves_the_next_exit(self):
         html = (ROOT / 'web/index.html').read_text()
         js = (ROOT / 'web/app.js').read_text()
         self.assertIn('id="daemon-card"', html)
         self.assertIn('id="daemon-stop"', html)
+        self.assertIn('id="takeover-exit-form"', html)
+        self.assertIn('id="takeover-exit-port"', html)
         self.assertLess(html.index('id="connection"'), html.index('id="daemon-card"'))
         self.assertLess(html.index('id="daemon-card"'), html.index('id="overview"'))
         self.assertNotIn('id="daemon-card"', html.split('id="overview"', 1)[1])
+        port = html.split('id="takeover-exit-port"', 1)[1].split('>', 1)[0]
+        self.assertNotIn('value=', port)
+        self.assertIn('不会假定 1080', html)
+        self.assertIn('tailscale set --exit-node=', html)
+        self.assertNotIn('100.107.214.100', html)
+        self.assertNotIn('vm-vmiss', html)
         self.assertIn('守护不可达', js)
         self.assertIn("fetch('/api/daemon/status'", js)
+        self.assertIn("fetch('/api/daemon/exits'", js)
+        self.assertIn("postJSON('/api/daemon/takeover/exit'", js)
         self.assertIn("postJSON('/api/daemon/takeover/stop'", js)
-        # The panel may stop a takeover but never start one.
+        self.assertNotIn('100.107.214.100', js)
+        self.assertNotIn('vm-vmiss', js)
+        # The panel may stop a takeover and save the next SOCKS target.
+        # It never starts one.
         self.assertNotIn("daemon/takeover/start", js)
 
     def test_product_identity(self):

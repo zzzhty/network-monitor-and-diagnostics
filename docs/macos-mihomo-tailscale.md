@@ -305,7 +305,7 @@ TCP 连接，以及 `mihomo_socks_dial`：新的 mihomo 日志里出现指向该
 新机器上的顺序见 [macos.md](macos.md) 的「新机器：实验性常驻守护」。入口是 `nmd onboard`：交互终端里逐项填写并确认后才继续；不下载或安装官方 Tailscale；mihomo 缺失时只在当前用户可写的目录放入单独固定版本的官方 Darwin 二进制；已有二进制需要通过 native DNS 版本检查，不兼容就不写配置。不用占位地址。`nmd macos daemon init --inputs FILE` 仍只写 `daemon.json`，不下载，`on_boot` 固定为 JSON false；不要 sudo，不覆盖已有文件。开机策略用 `nmd macos daemon on-boot on|off|status` 读写 `takeover.on_boot`。这条命令只改这个 JSON 布尔值，不加载 LaunchDaemon，也不开始接管。`onboard` 也不会把 `on_boot` 从 false 改成 true。之后的 `daemon start` 或 `nmd apply` 只有在管理器把这次启动当成新的一次开机时才可能马上接管。
 安装/卸载/生命周期：`nmd macos daemon install|uninstall|start|stop|restart|status|
 takeover-start|takeover-stop`（收据独立 `daemonReceipt`，sudo 只用于 root plist 与
-launchctl；这些动作不改 `on_boot`。面板只能停接管，启动需 `takeover-start` 的 uid-0 对端）。`restart`
+launchctl；这些动作不改 `on_boot`。面板可以停接管，也可以把下次接管的 SOCKS 目标写入 `daemon.json` 的 `takeover.inputs`（仍是 `server`、`port`、`proxy_name`）。列表来自 `tailscale status --json` 里 `ExitNodeOption` 为真的对端，展示主机名、MagicDNS 和 Tailscale IP。没有通告、命令不可用，或对端没有 Tailnet 地址时，仍可手写原来的地址和端口。通告不含 SOCKS 端口，面板不假定 1080。保存不改 `on_boot`，不开始接管，也不把该节点设为 Tailscale exit-node。启动仍需 `takeover-start` 的 uid-0 对端；启动时照旧执行 `tailscale set --exit-node=` 清掉 Tailscale 出口，SOCKS 仍绑在当时承载 100.64.0.0/10 的接口上）。`restart`
 等于先 `stop` 再 `start`；`stop` 失败则不 `start`。`stop` 和 `takeover-stop` 只有在回退结果是 `rollback_restored`，或当时没有进行中的接管（`not_active`，或切网前的 `stopped`）时才以退出码 0 结束。回退不完整、解析器仍有 198.18，或等待超时是失败，并且不会 bootout 仍在回退的管理器。阶段已是 `needs_rollback` 时，再次 stop 会再试一次回退；仍未完成则继续失败，不 bootout。成功的 `stop` 才会
 `bootout` 系统任务，`start` 在 `kickstart` 发现任务未加载时用已安装的 plist
 重新 `bootstrap` 再 `kickstart`。卸载同时 `bootout` 当前用户的 LaunchAgent。

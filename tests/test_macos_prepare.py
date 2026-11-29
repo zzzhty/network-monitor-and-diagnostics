@@ -666,5 +666,121 @@ class TailnetInterfaceTests(unittest.TestCase):
             self.assertIsNone(pattern.search((ROOT / name).read_text(encoding="utf-8")), name)
 
 
+class AdvertisedExitTests(unittest.TestCase):
+    def status(self):
+        return {
+            "MagicDNSSuffix": "example.ts.net.",
+            "Self": {
+                "HostName": "this-mac", "Online": True, "ExitNodeOption": True,
+                "TailscaleIPs": ["100.64.0.1"], "ID": "nSelfHidden",
+            },
+            "Peer": {
+                "offline": {
+                    "ID": "nOfflineHidden", "HostName": "exit-b",
+                    "DNSName": "exit-b.example.ts.net.",
+                    "TailscaleIPs": ["fd7a:115c:a1e0::9", "100.64.0.9"],
+                    "ExitNodeOption": True, "Online": False, "ExitNode": True,
+                },
+                "online": {
+                    "ID": "nOnlineHidden", "HostName": "exit-a",
+                    "DNSName": "exit-a.example.ts.net.",
+                    "TailscaleIPs": ["fd7a:115c:a1e0::8", "100.64.0.8"],
+                    "ExitNodeOption": True, "Online": True, "ExitNode": False,
+                },
+                "same-ip": {
+                    "HostName": "exit-a-dup", "DNSName": "exit-a-dup.example.ts.net.",
+                    "TailscaleIPs": ["100.64.0.8"], "ExitNodeOption": True, "Online": True,
+                },
+                "not-exit": {
+                    "HostName": "plain", "TailscaleIPs": ["100.64.0.10"],
+                    "ExitNodeOption": False, "Online": True,
+                },
+                "no-ip": {
+                    "HostName": "nameless", "TailscaleIPs": ["8.8.8.8"],
+                    "ExitNodeOption": True, "Online": True, "ID": "nNoIp",
+                },
+                "odd": "not-a-peer",
+            },
+        }
+
+    def test_lists_advertised_peers_without_a_port_or_a_stable_id(self):
+        result = mod.advertised_exit_nodes(self.status())
+        self.assertEqual(result["availability"], "ok")
+        self.assertIsNone(result["reason"])
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual([row["server"] for row in result["nodes"]], ["100.64.0.8", "100.64.0.9"])
+        online, offline = result["nodes"]
+        self.assertEqual(online["hostname"], "exit-a")
+        self.assertEqual(online["dns_name"], "exit-a.example.ts.net")
+        self.assertEqual(online["magic_dns"], "exit-a")
+        self.assertTrue(online["online"])
+        self.assertFalse(online["tailscale_exit_active"])
+        self.assertIsNone(online["socks_port"])
+        self.assertEqual(offline["hostname"], "exit-b")
+        self.assertFalse(offline["online"])
+        self.assertTrue(offline["tailscale_exit_active"])
+        self.assertIsNone(offline["socks_port"])
+        blob = json.dumps(result)
+        for hidden in ("nOnlineHidden", "nOfflineHidden", "nSelfHidden", "nNoIp",
+                       "this-mac", "8.8.8.8", "plain", "1080"):
+            self.assertNotIn(hidden, blob)
+
+    def test_public_listing_drops_an_invented_port_and_unknown_keys(self):
+        raw = mod.advertised_exit_nodes(self.status())
+        raw["nodes"][0]["socks_port"] = 1080
+        raw["nodes"][0]["id"] = "nStableHidden"
+        listed = mod.public_exit_listing(raw)
+        self.assertIsNone(listed["nodes"][0]["socks_port"])
+        self.assertEqual(set(listed["nodes"][0]), {
+            "server", "hostname", "dns_name", "magic_dns", "online",
+            "tailscale_exit_active", "socks_port"})
+        self.assertNotIn("nStableHidden", json.dumps(listed))
+
+    def test_empty_unavailable_and_unusable_catalogs(self):
+        empty = mod.advertised_exit_nodes({"Peer": {}})
+        self.assertEqual(empty, {"availability": "empty", "reason": "no_advertised_exits",
+                                 "nodes": [], "skipped": 0})
+        unusable = mod.advertised_exit_nodes({"Peer": {"k": {
+            "ExitNodeOption": True, "TailscaleIPs": ["192.0.2.1"], "HostName": "nope"}}})
+        self.assertEqual(unusable["availability"], "empty")
+        self.assertEqual(unusable["reason"], "no_usable_tailnet_address")
+        self.assertEqual(unusable["skipped"], 1)
+        for value in (None, [], {"Peer": []}, "status"):
+            result = mod.advertised_exit_nodes(value)
+            self.assertEqual(result["availability"], "unavailable")
+            self.assertEqual(result["nodes"], [])
+        cleared = mod.public_exit_listing({"availability": "ok", "nodes": []})
+        self.assertEqual(cleared["availability"], "empty")
+        self.assertEqual(cleared["reason"], "no_usable_tailnet_address")
+        self.assertEqual(
+            mod.public_exit_listing({"availability": "ok", "reason": "secret", "nodes": []})["reason"],
+            "invalid_status")
+
+    def test_reader_runs_only_status_and_hides_command_failures(self):
+        def refuse(argv, timeout):
+            raise AssertionError(argv)
+        missing = mod.read_advertised_exit_nodes(runner=refuse, exists=lambda path: False)
+        self.assertEqual(missing["reason"], "tailscale_missing")
+        calls = []
+
+        def runner(argv, timeout):
+            calls.append((list(argv), timeout))
+            return 1, "", "secret /Users/someone"
+        failed = mod.read_advertised_exit_nodes(
+            runner=runner, exists=lambda path: path == "/usr/local/bin/tailscale")
+        self.assertEqual(calls, [(["/usr/local/bin/tailscale", "status", "--json"],
+                                  mod._TAILSCALE_TIMEOUT)])
+        self.assertEqual(failed["reason"], "command_failed")
+        self.assertNotIn("secret", json.dumps(failed))
+        parsed = mod.read_advertised_exit_nodes(
+            runner=lambda argv, timeout: (0, json.dumps(self.status()), None),
+            exists=lambda path: path == "/usr/local/bin/tailscale")
+        self.assertEqual([row["server"] for row in parsed["nodes"]], ["100.64.0.8", "100.64.0.9"])
+        invalid = mod.read_advertised_exit_nodes(
+            runner=lambda argv, timeout: (0, "{", None),
+            exists=lambda path: True)
+        self.assertEqual(invalid["reason"], "invalid_json")
+
+
 if __name__ == "__main__":
     unittest.main()

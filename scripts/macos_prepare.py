@@ -742,6 +742,188 @@ def exit_node_cli_value(prefs, status):
     return None
 
 
+# Advertised exit nodes are candidates for the takeover SOCKS server.
+# Selecting one does not enable Tailscale's exit-node feature. The catalog
+# never invents a SOCKS port: status JSON does not carry one.
+_EXIT_REASONS = {
+    "tailscale_missing", "tailscale_unavailable", "command_failed", "timeout",
+    "invalid_text", "invalid_json", "invalid_status", "output_too_large",
+    "pre_parse_truncation", "command_not_run", "permission_denied",
+    "tool_missing", "launch_error", "truncated", "no_advertised_exits",
+    "no_usable_tailnet_address",
+}
+_EXIT_NODE_CAP = 256
+
+
+def _exit_catalog(availability, reason, nodes=None, skipped=0):
+    return {"availability": availability, "reason": reason,
+            "nodes": list(nodes or []), "skipped": skipped}
+
+
+def _display_name(value):
+    """A hostname or MagicDNS name safe to show. No addresses, no keys."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("."):
+        text = text[:-1]
+    if not text or len(text) > 253 or ".." in text:
+        return None
+    labels = text.split(".")
+    if any(not _EXIT_HOSTNAME.fullmatch(label) for label in labels):
+        return None
+    return text
+
+
+def _tailnet_exit_ip(peer):
+    """Prefer a tailnet IPv4. Public or unspecified addresses are not usable."""
+    found = []
+    for raw in peer.get("TailscaleIPs") or []:
+        ip = _ip_or_none(raw)
+        if ip is None or ip.is_unspecified or ip.is_loopback or ip.is_multicast:
+            continue
+        if ip in _TAILNET4 or ip in _TAILNET6:
+            found.append(ip)
+    for ip in found:
+        if ip.version == 4:
+            return ip
+    return found[0] if found else None
+
+
+def _clean_exit_node(node):
+    if not isinstance(node, dict):
+        return None
+    server = node.get("server")
+    ip = _ip_or_none(server)
+    if ip is None or not (ip in _TAILNET4 or ip in _TAILNET6):
+        return None
+    hostname = _display_name(node.get("hostname"))
+    dns_name = _display_name(node.get("dns_name"))
+    magic = node.get("magic_dns")
+    if magic is not None and not (isinstance(magic, str) and _EXIT_HOSTNAME.fullmatch(magic)):
+        magic = None
+    return {
+        "server": str(ip),
+        "hostname": hostname,
+        "dns_name": dns_name,
+        "magic_dns": magic,
+        "online": node.get("online") is True,
+        "tailscale_exit_active": node.get("tailscale_exit_active") is True,
+        # Status does not advertise a proxy port. Never fill one in.
+        "socks_port": None,
+    }
+
+
+def advertised_exit_nodes(status):
+    """Peers that advertise a Tailscale exit, as takeover SOCKS candidates.
+
+    ``ExitNodeOption`` means the peer offers Tailscale's exit-node feature.
+    The returned ``server`` is that peer's tailnet IP, the address a later
+    takeover can dial as SOCKS. ``Self`` is not a candidate. A peer with no
+    usable tailnet IP is counted in ``skipped`` and omitted. ``socks_port``
+    is always null.
+    """
+    if not isinstance(status, dict):
+        return _exit_catalog("unavailable", "invalid_status")
+    peers = status.get("Peer")
+    if not isinstance(peers, dict):
+        return _exit_catalog("unavailable", "invalid_status")
+    suffix = status.get("MagicDNSSuffix")
+    nodes = []
+    skipped = 0
+    for peer in peers.values():
+        if not isinstance(peer, dict) or peer.get("ExitNodeOption") is not True:
+            continue
+        ip = _tailnet_exit_ip(peer)
+        if ip is None:
+            skipped += 1
+            continue
+        nodes.append({
+            "server": str(ip),
+            "hostname": _display_name(peer.get("HostName")),
+            "dns_name": _display_name(peer.get("DNSName")),
+            "magic_dns": _magic_dns_base(peer.get("DNSName"), suffix),
+            "online": peer.get("Online") is True,
+            "tailscale_exit_active": peer.get("ExitNode") is True,
+            "socks_port": None,
+        })
+    nodes.sort(key=lambda row: (
+        not row["online"],
+        (row["hostname"] or row["magic_dns"] or row["dns_name"] or row["server"]).lower(),
+        row["server"]))
+    deduped = []
+    seen = set()
+    for row in nodes:
+        if row["server"] in seen:
+            continue
+        seen.add(row["server"])
+        deduped.append(row)
+    if len(deduped) > _EXIT_NODE_CAP:
+        skipped += len(deduped) - _EXIT_NODE_CAP
+        deduped = deduped[:_EXIT_NODE_CAP]
+    if not deduped and skipped == 0:
+        return _exit_catalog("empty", "no_advertised_exits")
+    if not deduped:
+        return _exit_catalog("empty", "no_usable_tailnet_address", skipped=skipped)
+    return _exit_catalog("ok", None, deduped, skipped)
+
+
+def public_exit_listing(listing):
+    """Whitelist a catalog before it reaches the panel. Ports stay null."""
+    blank = _exit_catalog("unavailable", "invalid_status")
+    if not isinstance(listing, dict):
+        return blank
+    availability = listing.get("availability")
+    reason = listing.get("reason")
+    if availability not in ("ok", "empty", "unavailable"):
+        return blank
+    if reason is not None and reason not in _EXIT_REASONS:
+        return blank
+    skipped = listing.get("skipped", 0)
+    if type(skipped) is not int or isinstance(skipped, bool) or not 0 <= skipped <= 10000:
+        return blank
+    raw_nodes = listing.get("nodes")
+    if not isinstance(raw_nodes, list):
+        return blank
+    nodes = []
+    seen = set()
+    for node in raw_nodes[:_EXIT_NODE_CAP]:
+        cleaned = _clean_exit_node(node)
+        if cleaned is None or cleaned["server"] in seen:
+            continue
+        seen.add(cleaned["server"])
+        nodes.append(cleaned)
+    if availability == "ok" and not nodes:
+        return _exit_catalog("empty", "no_usable_tailnet_address", skipped=skipped)
+    return _exit_catalog(availability, reason, nodes, skipped)
+
+
+def read_advertised_exit_nodes(*, runner=None, exists=None):
+    """Read ``tailscale status --json`` and list advertised exits.
+
+    Missing binary or a failed command is an empty unavailable catalog.
+    No ``tailscale set`` and no network change. Non-macOS hosts simply
+    find no candidate binary and return ``tailscale_missing``.
+    """
+    exists = exists or os.path.exists
+    path = _first_tailscale(exists)
+    if path is None:
+        return _exit_catalog("unavailable", "tailscale_missing")
+    runner = runner or execute
+    try:
+        code, text, error = runner([path, "status", "--json"], _TAILSCALE_TIMEOUT)
+    except (OSError, ValueError, TypeError):
+        return _exit_catalog("unavailable", "tailscale_unavailable")
+    if error or code != 0 or not isinstance(text, str) or not text:
+        reason = error if isinstance(error, str) and error in _EXIT_REASONS else "command_failed"
+        return _exit_catalog("unavailable", reason)
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return _exit_catalog("unavailable", "invalid_json")
+    return advertised_exit_nodes(document)
+
+
 def _parse_scutil_dns(code, text, error):
     if error or code != 0:
         return {"status": "unavailable", "reason": error or "command_failed",
