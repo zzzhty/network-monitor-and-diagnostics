@@ -1220,8 +1220,10 @@ NMD macOS：默认只做监控和诊断，不接管流量
                                        才可能马上接管。
                                        on-boot、init、onboard 成功 JSON 里的 loaded_daemon: false
                                        表示这条命令没有去加载守护，不表示守护处于未加载
-  macos daemon install|uninstall|start|stop|restart|status|takeover-start|takeover-stop
+  macos daemon install|uninstall|start|stop|restart|status|takeover-start [--rollback-after DURATION]|takeover-stop
                                        root supervisor 与用户 daemon。这些动作不改 on_boot。
+                                       takeover-start --rollback-after 5m 只给这一次接管定时，
+                                       到期走同一回退，原因是 rollback_after。不写入 on_boot。
                                        restart 等于先 stop 再 start。stop 失败不 start。
                                        未加载的 root job 会在 start 里 bootstrap 已安装的 plist。
                                        用户 LaunchAgent 不在这次 restart 里。预检失败则不 stop。
@@ -1241,7 +1243,7 @@ nmd macos 子命令。这是实验路径，不是默认监控。总览见 nmd he
   preflight [--tier readonly|daemon|takeover] [--json|--summary]
   daemon init --inputs FILE [--mihomo PATH]
   daemon on-boot [on|off|status]
-  daemon install|uninstall|start|stop|restart|status|takeover-start|takeover-stop
+  daemon install|uninstall|start|stop|restart|status|takeover-start [--rollback-after DURATION]|takeover-stop
   accept --inputs FILE --state-dir DIR
   takeover --inputs FILE
   rollback [--state-dir DIR]

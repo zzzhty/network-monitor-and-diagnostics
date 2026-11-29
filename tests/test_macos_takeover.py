@@ -61,7 +61,8 @@ class Table:
         self.scutil_reply = None
         self.proxy_text = "<dictionary> {\n}\n"
         self.route_text = ("Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n"
-                           "default 192.0.2.1 UGScg en0\n")
+                           "default 192.0.2.1 UGScg en0\n"
+                           "100.64/10 link#14 UCS utun5\n")
 
     # -- read-only side ------------------------------------------------------
     def runner(self, argv, timeout):
@@ -320,6 +321,64 @@ class TakeoverFlowTests(unittest.TestCase):
         self.assertIn("critical_cycles:1", record["steps"])
         self.assertIn("critical_cycles:2", record["steps"])
         self.assertNotIn("critical_cycles:3", record["steps"])
+
+    def test_overseas_probe_failure_is_critical_even_when_bare_tcp_passes(self):
+        table = Table(dns_dirty_window=(1, 10 ** 9), tcp_ok=True)
+        record = self.record(table, overseas=lambda: False)
+        self.assertEqual(record["result"], "critical_failures")
+        self.assertEqual(record["steps"].count("critical:mihomo_socks_dial"), 3)
+        self.assertEqual(record["steps"].count("critical:vps_socks_tcp"), 0)
+        self.assertIn([TS, "set", "--exit-node="], record["mutations"])
+
+    def test_a_socks_dial_timeout_in_the_new_log_is_critical_once(self):
+        table = Table(dns_dirty_window=(1, 61))
+        lines = iter([
+            "dial tcp [fd7a:115c:a1e0::abcd]:1081: i/o timeout\n",
+            "--> [fd7a:115c:a1e0::abcd]:1081 match NMD-EXIT\n",
+        ])
+        record = self.record(table, log_read=lambda: next(lines, ""))
+        self.assertEqual(record["result"], "deadline_reached")
+        self.assertEqual(record["steps"].count("critical:mihomo_socks_dial"), 1)
+        self.assertEqual(record["steps"].count("critical:vps_socks_tcp"), 0)
+        self.assertFalse(mod.socks_dial_failed(
+            "--> 100.107.214.100:1080 match NMD-EXIT\n", "100.107.214.100", 1080))
+        self.assertTrue(mod.socks_dial_failed(
+            "dial tcp 100.107.214.100:1080: i/o timeout\n", "100.107.214.100", 1080))
+
+    def test_missing_or_ambiguous_tailnet_route_stops_before_any_mutation(self):
+        for text in (
+            "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n"
+            "default 192.0.2.1 UGScg en0\n",
+            "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n"
+            "default 192.0.2.1 UGScg en0\n"
+            "100.64/10 link#14 UCS utun4\n"
+            "100.64/10 link#15 UCS utun5\n",
+        ):
+            table = Table()
+            table.route_text = text
+            record = self.record(table)
+            self.assertEqual(record["result"], "tailnet_interface_unavailable")
+            self.assertEqual(record["mutations"], [])
+            self.assertFalse(any(item[0] == TS for item in table.mutations))
+
+    def test_runtime_config_uses_the_discovered_interface(self):
+        table = Table(dns_dirty_window=(1, 10 ** 9))
+        table.route_text = (
+            "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n"
+            "default 192.0.2.1 UGScg en0\n"
+            "100.64/10 link#14 UCS utun9\n")
+        generated = run_takeover(table)
+        try:
+            record, state = next(generated)
+            text = (state / "takeover" / "config.yaml").read_text(encoding="utf-8")
+        finally:
+            generated.close()
+        self.assertEqual(record["tailnet_interface"], "utun9")
+        self.assertIn("interface-name: utun9", text)
+        self.assertNotIn("interface-name: en0", text)
+        self.assertNotIn("utun5", text)
+        self.assertNotIn("utun4", text)
+        self.assertIn([TS, "set", "--exit-node="], record["mutations"])
 
     def test_ready_timeout_rolls_back(self):
         table = Table(dns_dirty_window=None)
@@ -1000,17 +1059,18 @@ class WorkdirTests(unittest.TestCase):
             self.assertNotIn("geosite.dat", missing)
 
     def test_omitted_tcp_uses_the_readonly_connector(self):
-        seen = {}
+        seen = []
 
         def connector(host, port, timeout):
-            seen["target"] = (host, port)
+            seen.append((host, port, timeout))
             return {"status": "ok"}
 
         table = Table(dns_dirty_window=(1, 61))
         with patch.object(macos_readonly, "tcp_connect", connector):
             record = TakeoverFlowTests().record(table, tcp=None)
         self.assertEqual(record["result"], "deadline_reached")
-        self.assertEqual(seen["target"], (INPUTS["server"], INPUTS["port"]))
+        self.assertIn((INPUTS["server"], INPUTS["port"], 5), seen)
+        self.assertIn((mod.OVERSEAS_PROBE_HOST, mod.OVERSEAS_PROBE_PORT, 5), seen)
 
     def test_state_dir_symlink_is_refused_before_writes(self):
         with tempfile.TemporaryDirectory() as tmp:

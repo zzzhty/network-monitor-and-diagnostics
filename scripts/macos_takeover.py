@@ -41,6 +41,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -2081,18 +2082,144 @@ def _spawn_sentinel(state_dir, pin, deadline_unix, watchdog_pid):
 # --- takeover ----------------------------------------------------------------
 
 
-def _watch_checks(inputs, runner=None, tcp=None, exists=None):
-    """Read-only health checks; a critical one failing thrice rolls back."""
+_DIAL_FAIL = re.compile(
+    r"dial\s+(?:tcp|udp)\s+(\[[^\]]+\]|\d{1,3}(?:\.\d{1,3}){3}):(\d+)\s*:\s*([^\n]*)",
+    re.IGNORECASE)
+_DIAL_FAIL_TOKENS = ("timeout", "timed out", "refused", "unreachable", "reset", "no route")
+OVERSEAS_PROBE_HOST = "1.1.1.1"
+OVERSEAS_PROBE_PORT = 443
+_LOG_READ_LIMIT = 1024 * 1024
+
+
+class MihomoLogCursor:
+    """Bytes appended to mihomo's log after this cursor was created.
+
+    The offset is the file size at construction, so a previous run's dial
+    errors are not replayed. A missing file reads as empty. A symlink or a
+    non-regular file is unreadable (None) and is not followed.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.offset = 0
+        self._mark()
+
+    def _mark(self):
+        try:
+            info = self.path.lstat()
+        except OSError:
+            return
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return
+        self.offset = info.st_size
+
+    def read_new(self):
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return ""
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return None
+        if info.st_size < self.offset:
+            self.offset = 0
+        if info.st_size == self.offset:
+            return ""
+        flags = os.O_RDONLY | os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(self.path, flags)
+        except OSError:
+            return None
+        try:
+            os.lseek(fd, self.offset, os.SEEK_SET)
+            blob = os.read(fd, _LOG_READ_LIMIT)
+        finally:
+            os.close(fd)
+        self.offset += len(blob)
+        return blob.decode("utf-8", "replace")
+
+
+def socks_dial_failed(text, server, port):
+    """True when new log text shows a failed dial to the configured SOCKS address.
+
+    A success line such as ``--> addr:port match`` does not match. The address
+    is compared as an IP, so an IPv6 log line in brackets still matches.
+    """
+    if not isinstance(text, str) or not text:
+        return False
+    try:
+        expected = ipaddress.ip_address(server)
+        expected_port = int(port)
+    except (TypeError, ValueError):
+        return False
+    for match in _DIAL_FAIL.finditer(text):
+        raw, seen_port, detail = match.group(1), match.group(2), match.group(3).lower()
+        if raw.startswith("[") and raw.endswith("]"):
+            raw = raw[1:-1]
+        try:
+            seen = ipaddress.ip_address(raw)
+            parsed_port = int(seen_port)
+        except ValueError:
+            continue
+        if seen != expected or parsed_port != expected_port:
+            continue
+        if any(token in detail for token in _DIAL_FAIL_TOKENS):
+            return True
+    return False
+
+
+def live_overseas_probe(tcp=None):
+    """TCP to a non-CN address. During an active TUN this is dialed via SOCKS.
+
+    1.1.1.1 is outside the tailnet route exclusion, so the kernel hands it to
+    mihomo instead of bypassing the TUN the way a bare connect to the SOCKS
+    IP does. Tests inject their own probe and never call this.
+    """
+    probe = tcp or macos_readonly.tcp_connect
+    try:
+        outcome = probe(OVERSEAS_PROBE_HOST, OVERSEAS_PROBE_PORT, 5)
+    except Exception:
+        return False
+    return isinstance(outcome, dict) and outcome.get("status") == "ok"
+
+
+def _watch_checks(inputs, runner=None, tcp=None, exists=None, log_read=None, overseas=None):
+    """Read-only health checks; a critical one failing thrice rolls back.
+
+    ``vps_socks_tcp`` is a bare connect to the tailnet SOCKS address. That
+    connect is not bound to an interface, so it can succeed while mihomo
+    still dials the same address out the LAN default interface.
+    ``mihomo_socks_dial`` reads only the log bytes appended since the cursor
+    was marked and, when supplied, probes an overseas address through mihomo.
+    """
     checks = []
     if runner is not None:
         checks.append(("tailscale_status", True,
                        lambda: _tailscale_ok(runner, exists)))
-    if tcp is not None and inputs:
+    host = port = None
+    if inputs:
         host, port = inputs["server"], inputs["port"]
-        def vps_tcp():
+    if tcp is not None and host is not None:
+        def vps_tcp(host=host, port=port):
             outcome = tcp(host, port, 5)
-            return outcome.get("status") == "ok"
+            return isinstance(outcome, dict) and outcome.get("status") == "ok"
         checks.append(("vps_socks_tcp", True, vps_tcp))
+    if host is not None and (log_read is not None or overseas is not None):
+        def dial(host=host, port=port):
+            try:
+                if log_read is not None:
+                    text = log_read()
+                    if text is None or socks_dial_failed(text, host, port):
+                        return False
+                if overseas is not None and not overseas():
+                    return False
+            except Exception:
+                return False
+            return True
+        checks.append(("mihomo_socks_dial", True, dial))
     return checks
 
 
@@ -2122,7 +2249,8 @@ def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
              mihomo_path=None, state_dir=None, runner=None, mutator=None,
              spawner=None, tcp=None, exists=None, sleep=None, now=None,
              wall=None, geodata_dir=None, external_rollback=False,
-             geo_auto_update=True, arm_watchdog=None):
+             geo_auto_update=True, arm_watchdog=None, overseas=None,
+             log_read=None):
     """Drive one bounded run: preflight, cutover, watchdog, rollback, record.
 
     Every exit path after the cutover begins goes through the finally block:
@@ -2144,8 +2272,14 @@ def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
         if injected_now:
             return now()
         return time.time()
+    live_tcp = tcp is None
     if tcp is None:
         tcp = macos_readonly.tcp_connect
+    if overseas is None:
+        # An injected TCP double is the SOCKS probe. The overseas probe is a
+        # separate callable so a test that fails the SOCKS port once per cycle
+        # is not also charged for 1.1.1.1.
+        overseas = live_overseas_probe if live_tcp else (lambda: True)
     mihomo = first_mihomo(exists=exists, override=mihomo_path)
     injected_mutator = mutator is not None
     if mutator is None:
@@ -2187,8 +2321,16 @@ def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
     def step(name):
         record["steps"].append(name)
 
-    # 1. Config generation + self-contained mihomo -t, before any network change.
-    text = macos_prepare.render_config(profile, inputs, geo_auto_update=geo_auto_update)
+    # 1. Discover the live tailnet interface, then generate config. Both are
+    # before any network change. A missing or ambiguous 100.64.0.0/10 route
+    # stops here: no pin, no exit-node clear, no mihomo.
+    iface = macos_prepare.discover_tailnet_interface(runner)
+    if not iface:
+        record["result"] = "tailnet_interface_unavailable"
+        return record
+    record["tailnet_interface"] = iface
+    text = macos_prepare.render_config(
+        profile, inputs, geo_auto_update=geo_auto_update, tailscale_interface=iface)
     config_dir = ensure_workdir(state_dir / "takeover")
     config_path = config_dir / "config.yaml"
     macos_prepare._atomic_private_write(config_dir, "config.yaml", text.encode())
@@ -2269,8 +2411,10 @@ def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
         with contextlib.suppress(ValueError):
             previous[sig] = signal.signal(sig, request_stop)
 
-    process = MihomoProcess(launch_argv(mihomo, config_dir, config_path),
-                            str(config_dir / "mihomo.log"))
+    log_path = config_dir / "mihomo.log"
+    # Mark the log before the child opens it, so only this run's dials count.
+    log_cursor = MihomoLogCursor(log_path)
+    process = MihomoProcess(launch_argv(mihomo, config_dir, config_path), str(log_path))
 
     def finish():
         for sig, handler in previous.items():
@@ -2390,7 +2534,9 @@ def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
         # TCP connect success is not an application success; it only says the
         # configured SOCKS port accepted a handshake. The deadline is wall time
         # once this loop starts, so a sleep does not add time to the session.
-        checks = _watch_checks(inputs, runner=runner, tcp=tcp, exists=exists)
+        reader = log_read if log_read is not None else log_cursor.read_new
+        checks = _watch_checks(inputs, runner=runner, tcp=tcp, exists=exists,
+                               log_read=reader, overseas=overseas)
         failures = 0
         deadline_mark[0] = wall_sample() + minutes * 60
         while True:

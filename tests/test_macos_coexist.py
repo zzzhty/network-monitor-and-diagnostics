@@ -151,6 +151,19 @@ class ProfileTests(unittest.TestCase):
         self.assertIsNone(m._UTUN_LITERAL.search(text))
         self.assertNotIn("/Users/", text)
 
+    def test_stored_profile_rejects_an_interface_pin_without_a_utun_digit(self):
+        profile = m.build_experiment_profile()
+        profile["dns_mode"]["exclude-interface"] = ["en0"]
+        errors = m.validate_experiment_profile(profile)
+        self.assertTrue(any("must not pin an interface" in item for item in errors))
+        self.assertFalse(any("utun" in item for item in errors))
+        pinned = m.build_experiment_profile()
+        pinned["egress"]["interface-name"] = "utun4"
+        errors = m.validate_experiment_profile(pinned)
+        self.assertTrue(errors)
+        self.assertTrue(any("utun4" in item or "pin" in item or "tun device" in item
+                            for item in errors))
+
     def test_checked_in_example_matches_the_builder(self):
         path = ROOT / "examples/macos-mihomo-coexist.experiment.json"
         self.assertEqual(path.read_text(encoding="utf-8"), m.dump_profile(m.build_experiment_profile()))
@@ -405,6 +418,8 @@ class EvidenceBoundaryTests(unittest.TestCase):
         self.assertFalse(m.DAEMON_POLICY["auto_retry_after_rollback"])
         self.assertTrue(m.DAEMON_POLICY["retries_incomplete_rollback"])
         self.assertTrue(m.DAEMON_POLICY["vps_tcp_is_critical_health_check"])
+        self.assertTrue(m.DAEMON_POLICY["mihomo_socks_dial_is_critical_health_check"])
+        self.assertTrue(m.DAEMON_POLICY["opt_in_rollback_after_does_not_set_on_boot"])
         self.assertTrue(m.DAEMON_POLICY["independent_rollback_stops_recorded_mihomo"])
         self.assertTrue(m.DAEMON_POLICY["startup_validation_confined_to_workdir"])
         self.assertFalse(m.DAEMON_POLICY["panel_may_start_takeover"])
