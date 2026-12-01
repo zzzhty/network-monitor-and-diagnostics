@@ -77,6 +77,10 @@ class RegistryTests(SourceFixture):
     def test_add_update_remove_and_private_atomic_storage(self):
         e.put_source(self.store, "tail-a", TAIL)
         first = self.node("tail-a")
+        saved = self.store.path.read_bytes()
+        self.assertTrue(saved.endswith(b"\n") and b"\n  " in saved)
+        self.assertNotIn(b"\n", e.encode({"a": 1}))
+        self.assertEqual(json.loads(saved), json.loads(e.encode(self.store.load())))
         self.assertEqual(stat.S_IMODE(self.directory.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(self.store.path.stat().st_mode), 0o600)
         with self.assertRaisesRegex(e.SourceError, "already_exists"):

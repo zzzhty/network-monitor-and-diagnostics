@@ -33,7 +33,7 @@ REPOSITORY = "https://github.com/zzzhty/network-monitor-and-diagnostics.git"
 ASSETS = ("mihomo.deb", "geoip.metadb", "GeoSite.dat")
 SERVICE_COMMANDS = {"status", "check", "verify", "logs", "start", "stop",
                     "diagnostics", "restart", "enable", "disable", "setup", "cutover",
-                    "rollback", "test-stop"}
+                    "rollback", "test-stop", "mihomo-update", "geo-update"}
 MUTATING_COMMANDS = SERVICE_COMMANDS - {"status", "check", "verify", "logs", "diagnostics"}
 
 
@@ -1626,7 +1626,9 @@ def main(argv=None):
               "                         mihomo 缺失时只跑 fetch-assets.sh 下载 deb，不 dpkg、不 setup、不 apply。\n"
               "                         /usr/bin/mihomo 仍不可执行则不写端点文件。不要 sudo\n\n"
               "NMD 生命周期：\n  install      安装当前 scope 的 monitor 单元（不自动启动）\n"
-              "  update --check  拉取 main 并查看可用更新\n  update       校验、快进更新代码（不 apply）\n"
+              "  update --check  拉取 main 并查看可用更新\n  update       校验、快进更新代码（不 apply、不更换 mihomo）\n"
+              "  mihomo-update  下载 mihomo、核对 SHA-256，通过后停服务、更换、再启动\n"
+              "  geo-update   只更新 geoip.metadb 与 GeoSite.dat；同样先核对再停服务\n"
               "  apply / refresh  重新应用当前版本，不拉取远端\n"
               "  monitor install/start/stop/restart/enable/disable/logs/service-status/uninstall\n"
               "               管理已记录 scope 的采集器（独立于 mihomo）\n"

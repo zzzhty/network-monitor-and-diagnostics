@@ -32,7 +32,8 @@ NODE_TYPES = {"socks5", "http", "ss", "ssr", "vmess", "vless", "trojan", "hyster
 NODE_FIELDS = set("name type server port username password udp tls sni servername cipher uuid alterId network alpn client-fingerprint fingerprint skip-cert-verify flow packet-encoding obfs obfs-password protocol protocol-param obfs-param plugin plugin-opts ws-opts grpc-opts h2-opts http-opts reality-opts smux tfo fast-open udp-over-tcp udp-over-tcp-version up down auth auth-str recv-window recv-window-conn disable-mtu-discovery reduce-rtt request-timeout heartbeat-interval disable-sni fast-open version congestion-controller udp-relay-mode zero-rtt-handshake".split())
 FORBIDDEN = {"interface-name", "routing-mark", "dialer-proxy", "certificate", "private-key", "ca", "ca-str"}
 # Manual single-node latency checks only. The test URL is a fixed constant and
-# never client-supplied; no batch testing, no background probing.
+# never client-supplied. `bench` is a separate explicit sequential run; neither
+# command probes in the background.
 DELAY_TEST_URL = "https://www.gstatic.com/generate_204"
 DELAY_TEST_TIMEOUT_MS = 5000
 DELAY_HTTP_TIMEOUT = 6
@@ -59,7 +60,13 @@ class ControllerProbeError(SourceError):
 
 
 def encode(value):
+    """Compact canonical JSON. Node ids hash these bytes, so spacing stays fixed."""
     return json.dumps(value, ensure_ascii=True, sort_keys=True, allow_nan=False).encode()
+
+
+def encode_registry(value):
+    """Indented registry document for inspection and hand edits. Not a digest."""
+    return (json.dumps(value, ensure_ascii=True, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
 
 
 def identifier(value):
@@ -220,9 +227,10 @@ class Store:
             yield value
             if "auto" in value:
                 validate_auto(value)
-            if len(encode(value)) > MAX_BYTES:
+            document = encode_registry(value)
+            if len(document) > MAX_BYTES:
                 raise SourceError("registry_too_large")
-            atomic_write(self.path, encode(value))
+            atomic_write(self.path, document)
         finally:
             os.close(fd)
 
@@ -555,20 +563,24 @@ class Controller:
         if not isinstance(self.secret, str) or len(self.secret) < 32 or re.search(r"[\r\n]", self.secret):
             raise SourceError("controller_secret_required")
 
-    def request(self, method, body=None):
+    def exchange(self, method, path, body=None):
+        """One loopback controller call. The path is a module constant, never input."""
         conn = http.client.HTTPConnection(self.host, self.port, timeout=2)
         try:
-            conn.request(method, "/proxies/" + GROUP, body=encode(body) if body else None,
+            conn.request(method, path, body=encode(body) if body else None,
                          headers={"Authorization": "Bearer " + self.secret, "Content-Type": "application/json"})
             response = conn.getresponse()
             data = response.read(MAX_BYTES + 1)
             if response.status != (200 if method == "GET" else 204) or len(data) > MAX_BYTES:
                 raise SourceError("controller_request_failed")
-            return json.loads(data) if method == "GET" else None
+            return json.loads(data) if method == "GET" and data else None
         except (OSError, ValueError, http.client.HTTPException):
             raise SourceError("controller_unavailable") from None
         finally:
             conn.close()
+
+    def request(self, method, body=None):
+        return self.exchange(method, "/proxies/" + GROUP, body)
 
     def current(self):
         value = self.request("GET")
@@ -1118,6 +1130,7 @@ def main(argv=None, directory=None, allow_directory_override=True):
     group.add_argument("--confirm", action="store_true", help="change running loopback selector and read back")
     sub = commands.add_parser("delay")
     sub.add_argument("node", help="manual single-node latency check via loopback controller")
+    commands.add_parser("bench", help="sequential latency and throughput of each cached node through the running selector")
     sub = commands.add_parser("auto")
     actions = sub.add_subparsers(dest="auto_action", required=True, parser_class=Parser)
     enable = actions.add_parser("enable", help="opt in to automatic failover between pinned nodes ordered by preference")
@@ -1154,6 +1167,9 @@ def main(argv=None, directory=None, allow_directory_override=True):
         result = {"result": "saved_pending_apply" if args.defer else "selected_and_observed"}
     elif args.command == "delay":
         result = delay_test(args.sources_dir, args.node)
+    elif args.command == "bench":
+        import egress_bench
+        result = egress_bench.run(args.sources_dir)
     elif args.command == "auto":
         if args.auto_action == "status":
             view = public_status(args.sources_dir, online=False)

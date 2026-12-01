@@ -36,6 +36,8 @@ macOS 与 `--dry-run` 始终只读，不读取私有来源，也不允许 Channe
 | 管理身份 | 安装所有者，不加 sudo | root，显式系统安装 |
 | 实际网络配置 | 显式 apply 部署到 /etc/mihomo，与 monitor scope 分开 | 同左 |
 
+`sources.json` 以两空格缩进保存，便于检查和手工修改。节点 ID 仍按紧凑、键排序的规范字节计算，换行和缩进不改变摘要。
+
 未安装的源码使用绝对 `XDG_CONFIG_HOME/nmd/egress`，否则为 `~/.config/nmd/egress`。
 安装后遵循已记录的 scope/configDir，后来更改 XDG 不会移动来源。代码更新和 monitor
 卸载保留这些文件；不把它们放进 checkout，不能通过复制目录隐式切换 scope。
@@ -148,7 +150,11 @@ status 再决定下一步，不自动重试或回退。新节点尚未部署时�
 核心全局代理表中，`/proxies/{name}/delay` 对它们不可用）：
 探测地址固定为 `https://www.gstatic.com/generate_204`，超时 5000 ms，均不可由客户端指定。
 节点必须存在于缓存清单；测速结果只有毫秒数或固定失败码 `delay_test_failed`，不透传核心
-错误文本。没有批量测速、没有后台定时测速；核心 provider 的 health-check 保持关闭。
+错误文本。`delay` 仍是单节点、不改变 selector。没有后台定时测速；核心 provider 的 health-check 保持关闭。
+
+## 顺序速率
+
+`nmd source bench` 对缓存里的每个节点各做一轮，一轮结束才开始下一轮。每一轮先丢掉一次请求，再顺序请求 16 次 `https://www.gstatic.com/generate_204`，最后下载固定的 2 MiB（`https://speed.cloudflare.com/__down?bytes=2097152`）。地址和次数都写在 `scripts/egress_bench.py` 里，命令不接受 URL。流量走正在运行的 mihomo 回环 HTTP 代理，因此测的是当前接管规则选中的那条 SOCKS，不调用 `tailscale set`，也不启用 Tailscale exit node。测完把 selector 设回开始时的节点。节点还没部署时，这一轮失败，其余节点继续。只有已经写进来源缓存并完成 apply 的节点才会被测到。
 
 ## 一键分层排查（GUI）
 

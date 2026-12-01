@@ -35,8 +35,11 @@
 | `nmd source list` / `nodes` / `export`、`nmd channel auto status` | R，脱敏离线视图 | 不测速/切换 | 管理者；未安装源码可使用显式私有 sources-dir |
 | `nmd source status [--offline]` | R | 默认 GET 回环 selector；offline 不查控制器，active 不能当实时值 | 管理者 |
 | `nmd source delay <完整节点ID>` | R/N，仅测速 | 经本地控制器触发核心真实联网；固定 URL/超时，不改变 selector | 管理者；失败码不能单独证明节点故障 |
+| `nmd source bench` | C/N，顺序测速并暂时切换 selector | 每个已缓存节点先被 PUT 为当前出口，再经回环 HTTP 代理做固定的小请求和一次 2 MiB 下载；结束时 PUT 回原来的节点。不接受 URL，不调用 `tailscale set`，不启用 Tailscale exit node | 管理者；未 apply 的节点测不到；中断时出口可能停在最后一个节点 |
 | `nmd update --check` | C，写管理锁、Git 对象与远端引用 | git fetch；不切换当前代码、不 apply | 管理者；不是零写入预览 |
-| `nmd update` | C，同上并快进代码、成功后记录 pendingApply | 不自动 apply 或重启 monitor。快进失败则版本不变，pendingApply 恢复为更新前的值 | 管理者；无自动代码回滚 |
+| `nmd update` | C，同上并快进代码、成功后记录 pendingApply | 不自动 apply、不更换 mihomo、不重启 monitor。快进失败则版本不变，pendingApply 恢复为更新前的值 | 管理者；无自动代码回滚 |
+| `nmd mihomo-update` | N，下载官方 gz 并核对发布页 SHA-256 | 摘要不符不停止服务。通过后，若 mihomo 在运行则先停、换 `/usr/bin/mihomo`、再启动；原先停止则保持停止 | root；失败尝试恢复原二进制 |
+| `nmd geo-update` | N，只下载 geoip.metadb 与 geosite.dat 并核对 `.sha256sum` | 不更换 mihomo 二进制。摘要不符不停止服务。通过后同样先停、换 `/etc/mihomo` 里的两份地理数据、再启动 | root；与 mihomo-update 分开 |
 | `nmd source add/update/remove`、`nmd channel rename` | C，来源与缓存 | 不即时探测、部署或切换 | 管理者；删除/连接变化可能丢缓存，见第 3 节 |
 | `nmd source refresh <id> --fixture <YAML>` / `--confirm` | C，成功写缓存 | fixture 离线；confirm 用 HTTPS，2 MiB / 20s 预算且不跟随重定向；Linux GUI「更新订阅」按钮走同一 confirm 后端 | 管理者；失败保留旧缓存与选择 |
 | `nmd source select <节点ID> --defer` | C，保存期望，暂停已启用策略 | 不即时 PUT | 管理者；再选可覆盖保存值 |

@@ -149,7 +149,8 @@ NMD_LAN_HOST=192.0.2.1 diagnostics''')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('mocked-ping', result.stdout)
 
-    def vps(self, failure='', existing=False, active=True, enabled=None, restore_failure=False):
+    def vps(self, failure='', existing=False, active=True, enabled=None, restore_failure=False,
+            bad_hash=False):
         # vps-setup.sh is the Linux VPS installer. It exits on any uname other
         # than x86_64 or aarch64, which includes Darwin arm64, before the mocks
         # run. That refusal is the product boundary; these cases stay Linux-only.
@@ -173,6 +174,7 @@ WATCHDOG_SCRIPT={self.base / 'bin/nmd-vps-watchdog'}
 WATCHDOG_SERVICE={self.base / 'systemd/nmd-vps-watchdog.service'}
 WATCHDOG_TIMER={self.base / 'systemd/nmd-vps-watchdog.timer'}
 WATCHDOG_STATE={self.base / 'watchdog-state'}
+SETUP_BIN={self.base / 'bin/vps-setup'}
 record() {{ echo "$*" >> {self.events}; }}
 mktemp() {{ command mktemp -d {self.base}/stage.XXXXXX; }}
 cp() {{
@@ -181,10 +183,19 @@ cp() {{
 }}
 curl() {{
  record "curl $*"
+ if [[ $* == *releases/latest* || $* == *releases/tags/* ]]; then
+   tmp=$(command mktemp)
+   printf '#!/bin/sh\\nexit {46 if failure == 'validate' else 0}\\n' | gzip -n > "$tmp"
+   sum=$(sha256sum "$tmp" | awk '{{print $1}}')
+   rm -f "$tmp"
+   if [[ {int(bad_hash)} == 1 ]]; then sum=0000000000000000000000000000000000000000000000000000000000000000; fi
+   printf '%s\\n' "{{\\"tag_name\\":\\"v9.9.9\\",\\"assets\\":[{{\\"name\\":\\"mihomo-linux-amd64-v9.9.9.gz\\",\\"digest\\":\\"sha256:${{sum}}\\"}},{{\\"name\\":\\"mihomo-linux-amd64-v3-v9.9.9.gz\\",\\"digest\\":\\"sha256:${{sum}}\\"}},{{\\"name\\":\\"mihomo-linux-arm64-v9.9.9.gz\\",\\"digest\\":\\"sha256:${{sum}}\\"}}]}}"
+   return 0
+ fi
  if [[ $* == *mihomo.gz* ]]; then
    while (( $# )); do
      if [[ $1 == -o ]]; then
-       printf '#!/bin/sh\\nexit {46 if failure == 'validate' else 0}\\n' | gzip > "$2"
+       printf '#!/bin/sh\\nexit {46 if failure == 'validate' else 0}\\n' | gzip -n > "$2"
        return
      fi
      shift
@@ -296,7 +307,164 @@ main
         self.assertNotIn('enable --now', events)
         self.assertIn('--max-time 120', events)
         self.assertIn('--max-time 5', events)
-        self.assertIn('完成 ✓', result.stdout)
+        self.assertIn('releases/download/v9.9.9/mihomo-linux-', events)
+        self.assertLess(events.find('systemctl stop mihomo'), events.find('systemctl restart mihomo'))
+        self.assertIn('完成 ✓ (v9.9.9, GitHub latest)', result.stdout)
+        setup = self.base / 'bin/vps-setup'
+        self.assertTrue(setup.is_file())
+        self.assertIn('releases/latest', setup.read_text(encoding='utf-8'))
+        self.assertEqual(setup.stat().st_mode & 0o111, 0o111)
+
+    def test_vps_hash_mismatch_stops_before_the_service(self):
+        result, paths = self.vps(existing=True, bad_hash=True)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('systemctl', self.event_log())
+        self.assertTrue(all(p.read_text().startswith('old-') for p in paths))
+
+    def test_vps_geo_update_leaves_the_binary(self):
+        binary = self.base / 'bin/mihomo'
+        binary.parent.mkdir(parents=True)
+        binary.write_text('old-mihomo')
+        config = self.base / 'config'
+        config.mkdir()
+        script = f'''
+source {ROOT / 'vps-setup.sh'}
+BINARY={binary}
+CONFIG_DIR={config}
+record() {{ echo "$*" >> {self.events}; }}
+curl() {{
+  record "curl $*"
+  dest=
+  while (( $# )); do
+    if [[ $1 == -o ]]; then dest=$2; shift 2; continue; fi
+    shift
+  done
+  name=$(basename "$dest" .sha256sum)
+  if [[ $dest == *.sha256sum ]]; then
+    printf '#!/bin/sh\\necho geo-%s\\n' "$name" > "$dest.body"
+    sum=$(sha256sum "$dest.body" | awk '{{print $1}}')
+    printf '%s  %s\\n' "$sum" "$name" > "$dest"
+    rm -f "$dest.body"
+    return 0
+  fi
+  printf '#!/bin/sh\\necho geo-%s\\n' "$(basename "$dest")" > "$dest"
+}}
+systemctl() {{
+  record "systemctl $*"
+  [[ $1 == is-active ]] && return 0
+  return 0
+}}
+main geo
+'''
+        result = self.shell(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(binary.read_text(), 'old-mihomo')
+        self.assertTrue((config / 'geoip.metadb').is_file())
+        self.assertTrue((config / 'GeoSite.dat').is_file())
+        events = self.event_log()
+        self.assertNotIn('mihomo/releases', events)
+        self.assertLess(events.find('systemctl stop mihomo'), events.find('systemctl restart mihomo'))
+        self.assertIn('PASS geoip.metadb GeoSite.dat', result.stdout)
+
+    def test_local_updates_check_hash_before_stopping(self):
+        binary = self.base / 'bin/mihomo'
+        binary.parent.mkdir()
+        binary.write_text('old-mihomo')
+        config = self.base / 'etc-mihomo'
+        config.mkdir()
+        (config / 'geoip.metadb').write_text('old-geo')
+        (config / 'GeoSite.dat').write_text('old-site')
+        script = f'''
+NMD_LOCAL_ENV={self.base / 'absent-nmd-local.env'}
+NMD_SOURCES_DIR={self.base / 'absent-sources'}
+source {ROOT / 'local-setup.sh'}
+MIHOMO={binary}
+CONFIG_DIR={config}
+record() {{ echo "$*" >> {self.events}; }}
+wait_running() {{ return 0; }}
+active=1
+systemctl() {{
+  record "systemctl $*"
+  if [[ $1 == is-active ]]; then (( active )); return $?; fi
+  if [[ $1 == stop ]]; then active=0; fi
+  if [[ $1 == restart ]]; then active=1; fi
+  return 0
+}}
+curl() {{
+  record "curl $*"
+  if [[ $* == *mihomo/releases/latest* || $* == *mihomo/releases/tags/* ]]; then
+    tmp=$(mktemp)
+    printf '#!/bin/sh\\nexit 0\\n' | gzip -n > "$tmp"
+    sum=$(sha256sum "$tmp" | awk '{{print $1}}')
+    rm -f "$tmp"
+    printf '%s\\n' "{{\\"tag_name\\":\\"v9.9.9\\",\\"assets\\":[{{\\"name\\":\\"mihomo-linux-amd64-v9.9.9.gz\\",\\"digest\\":\\"sha256:${{sum}}\\"}},{{\\"name\\":\\"mihomo-linux-arm64-v9.9.9.gz\\",\\"digest\\":\\"sha256:${{sum}}\\"}}]}}"
+    return 0
+  fi
+  dest=
+  while (( $# )); do
+    if [[ $1 == -o ]]; then dest=$2; shift 2; continue; fi
+    shift
+  done
+  if [[ $dest == *.gz ]]; then
+    printf '#!/bin/sh\\nexit 0\\n' | gzip -n > "$dest"
+    return 0
+  fi
+  if [[ $dest == *.sha256sum ]]; then
+    name=$(basename "$dest" .sha256sum)
+    printf 'geo-%s\\n' "$name" > "$dest.body"
+    sum=$(sha256sum "$dest.body" | awk '{{print $1}}')
+    printf '%s  %s\\n' "$sum" "$name" > "$dest"
+    rm -f "$dest.body"
+    return 0
+  fi
+  printf 'geo-%s\\n' "$(basename "$dest")" > "$dest"
+}}
+self.events.write_text('')
+update_mihomo_binary
+'''
+        # The last lines are bash, not Python. Build the script without the python statement.
+        script = script.replace("self.events.write_text('')\n", f': > {self.events}\n')
+        bad = script.replace(
+            'sha256:${sum}',
+            'sha256:0000000000000000000000000000000000000000000000000000000000000000')
+        result = self.shell(bad)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn('systemctl', self.event_log())
+        self.assertEqual(binary.read_text(), 'old-mihomo')
+        self.assertEqual((config / 'geoip.metadb').read_text(), 'old-geo')
+        result = self.shell(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(binary.read_text(), 'old-mihomo')
+        self.assertEqual((config / 'geoip.metadb').read_text(), 'old-geo')
+        events = self.event_log()
+        self.assertLess(events.find('systemctl stop mihomo'), events.find('systemctl restart mihomo'))
+        self.assertIn('PASS mihomo v9.9.9', result.stdout)
+        self.events.write_text('')
+        geo = script.replace('update_mihomo_binary', 'update_geo_data')
+        result = self.shell(geo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((config / 'geoip.metadb').read_text(), 'geo-geoip.metadb\n')
+        self.assertEqual((config / 'GeoSite.dat').read_text(), 'geo-geosite.dat\n')
+        events = self.event_log()
+        self.assertNotIn('mihomo/releases', events)
+        self.assertLess(events.find('systemctl stop mihomo'), events.find('systemctl restart mihomo'))
+        self.assertIn('PASS geoip.metadb GeoSite.dat', result.stdout)
+        (config / 'geoip.metadb').write_text('old-geo')
+        (config / 'GeoSite.dat').write_text('old-site')
+        binary.write_text('old-mihomo')
+        failed = script.replace('wait_running() { return 0; }', 'wait_running() { return 43; }')
+        result = self.shell(failed)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('FAIL mihomo 更新后未就绪', result.stderr)
+        self.assertEqual(binary.read_text(), 'old-mihomo')
+        self.assertEqual((config / 'geoip.metadb').read_text(), 'old-geo')
+        failed_geo = failed.replace('update_mihomo_binary', 'update_geo_data')
+        result = self.shell(failed_geo)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('FAIL 地理数据更新后未就绪', result.stderr)
+        self.assertEqual((config / 'geoip.metadb').read_text(), 'old-geo')
+        self.assertEqual((config / 'GeoSite.dat').read_text(), 'old-site')
+        self.assertEqual(binary.read_text(), 'old-mihomo')
 
 
 class LocalOverrideTests(unittest.TestCase):

@@ -190,9 +190,26 @@ Git 是版本记录；安装 checkout 的 `.git/config` 中 `nmd` 段记录 home
 后再次显式 `nmd apply`。重复 `nmd update` 不会重试网络部署，已经最新时也不重启服务。
 
 更新拒绝覆盖管理克隆的未提交修改；开发工作保存在源码仓库并推送，再从管理命令更新。
-误改管理安装时先检查和保存修改，不要盲目 reset。更新只跟随本项目 main；mihomo 核心
-版本由 `fetch-assets.sh` 固定，不会因 Git 快进自动换版。显式网络部署首次缺少核心时
-才安装下载的 deb；核心升级需单独验证后执行。
+误改管理安装时先检查和保存修改，不要盲目 reset。更新只跟随本项目 main。`nmd update`
+不下载、不更换 mihomo。
+
+### mihomo 核心更新
+
+Linux 本机和 VPS 默认安装 MetaCubeX/mihomo 的 GitHub Releases `latest`（该接口不含预发布）。
+仓库不写死版本号。一次安装要固定标签时设置 `NMD_MIHOMO_VERSION=vX.Y.Z`，这个值只作用于当次命令，不写回仓库。
+无法解析出 `vX.Y.Z` 时安装停止，不猜测下一个地址。地理数据仍单独取 `meta-rules-dat` 的 `latest`。
+macOS 实验路径的 Darwin 二进制仍固定版本并核对 SHA-256，不走这条 latest 策略。
+
+本机已有 `/usr/bin/mihomo` 时，`nmd apply` 不替换它。升级核心和地理数据是两条命令，都先下载并核对 SHA-256，核对失败不碰服务。通过后才停掉正在运行的 mihomo、更换文件、再启动：
+
+```bash
+nmd mihomo-update
+nmd geo-update
+```
+
+`mihomo-update` 只更换 `/usr/bin/mihomo`（官方 `mihomo-linux-<arch>-<tag>.gz`，与 deb 同一条构建，不带 v3 后缀）。`geo-update` 只更换 `/etc/mihomo/geoip.metadb` 和 `GeoSite.dat`，摘要来自 `meta-rules-dat` 旁边的 `.sha256sum`。服务原先是停着的，换完保持停止。首次缺少核心时，显式网络部署才会安装 checkout 里已经下载的 deb。
+
+VPS 由那台机器自己执行 `vps-setup.sh`。成功后命令在 `/usr/local/bin/vps-setup`。`sudo vps-setup` 按同一顺序更新核心，并重写 `1080` 配置和看门狗；核心资产在 amd64 且 CPU 有 avx2 时用 `-v3` 构建。`sudo vps-setup geo` 只更新地理数据，不更换二进制、不改配置。家里的 `nmd` 不登录 VPS。校验失败时不停止服务；已经停过并换过文件之后失败，则退回替换前的文件和服务状态。
 
 以下系统文件只属于显式网络部署，不由 monitor install / uninstall 管理：
 

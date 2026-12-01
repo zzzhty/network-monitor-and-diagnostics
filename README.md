@@ -179,7 +179,7 @@ Linux 上 `nmd status` 的“待应用”表示当前代码尚未完成显式网
 必须信任整个 checkout；scope 不改变网络操作的系统权限。系统安装与更新检查整个
 checkout 及其祖先为 root 所有、不可由其他用户写入且无符号链接。
 
-没有来源注册表的旧 VPS 出口仍需先部署 `vps-setup.sh`。仓库内服务地址与公网出口均为文档占位符；
+没有来源注册表的旧 VPS 出口仍需先在那台 VPS 上部署 `vps-setup.sh`。成功后该命令位于 `/usr/local/bin/vps-setup`。`nmd mihomo-update` 与 `sudo vps-setup` 默认安装 GitHub latest，先核对发布页 SHA-256，再停服务、换二进制、启动。`nmd geo-update` 与 `sudo vps-setup geo` 只更新地理数据。仓库不写死核心版本；一次安装可用 `NMD_MIHOMO_VERSION=vX.Y.Z`。策略见 [runbook.md](runbook.md#mihomo-核心更新)。仓库内服务地址与公网出口均为文档占位符；
 先按 [本机端点配置](runbook.md#旧-vps-端点的本机配置) 在 checkout 外填写
 `NMD_VPS_TS_IP` / `NMD_VPS_PUB`，再部署。默认不会探测或部署到旧的个人目标。
 若原先选择了 Tailscale exit node，使用

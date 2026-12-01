@@ -23,8 +23,12 @@ class AssetTests(unittest.TestCase):
 import os,sys
 from pathlib import Path
 args=sys.argv[1:]
+url=args[-1]
+with open(os.environ['MH_TEST_URLS'],'a') as log: log.write(url+'\\n')
+if 'releases/latest' in url:
+    sys.stdout.write('{"tag_name":"v9.9.9"}\\n')
+    raise SystemExit(0)
 dest=Path(args[args.index('-o')+1])
-with open(os.environ['MH_TEST_URLS'],'a') as log: log.write(args[-1]+'\\n')
 dest.write_text('downloaded')
 if os.environ['MH_TEST_FAIL']=='1' and dest.name=='GeoSite.dat': sys.exit(22)
 ''')
@@ -37,7 +41,11 @@ if os.environ['MH_TEST_FAIL']=='1' and dest.name=='GeoSite.dat': sys.exit(22)
                 result = subprocess.run(["bash", str(root / "fetch-assets.sh")], env=env,
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 22 if fail else 0, result.stderr)
-                self.assertIn(f"mihomo-linux-{package}-", (root / "urls").read_text())
+                urls = (root / "urls").read_text()
+                self.assertIn("repos/MetaCubeX/mihomo/releases/latest", urls)
+                self.assertIn(f"mihomo-linux-{package}-v9.9.9.deb", urls)
+                self.assertNotIn("VER=v", (SOURCE / "fetch-assets.sh").read_text(encoding="utf-8"))
+                self.assertNotIn("VER=v", (SOURCE / "vps-setup.sh").read_text(encoding="utf-8"))
                 for name in names:
                     self.assertEqual((root / name).read_text(),
                                      "previous usable asset" if fail else "downloaded")
