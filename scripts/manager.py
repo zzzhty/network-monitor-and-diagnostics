@@ -31,6 +31,7 @@ import nmd_platform
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "https://github.com/zzzhty/network-monitor-and-diagnostics.git"
 ASSETS = ("mihomo.deb", "geoip.metadb", "GeoSite.dat")
+PKEXEC = Path("/usr/bin/pkexec")
 SERVICE_COMMANDS = {"status", "check", "verify", "logs", "start", "stop",
                     "diagnostics", "restart", "enable", "disable", "setup", "cutover",
                     "rollback", "test-stop", "mihomo-update", "geo-update"}
@@ -38,6 +39,14 @@ MUTATING_COMMANDS = SERVICE_COMMANDS - {"status", "check", "verify", "logs", "di
 
 
 class ManagerError(Exception):
+    pass
+
+
+class ManagerBusy(ManagerError):
+    pass
+
+
+class GraphicalAuthorizationError(ManagerError):
     pass
 
 
@@ -130,7 +139,7 @@ def _lock_handle(handle):
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ManagerError("另一个安装/更新/管理操作正在运行，请稍后重试。") from exc
+            raise ManagerBusy("另一个安装/更新/管理操作正在运行，请稍后重试。") from exc
         return
     import msvcrt
     handle.seek(0, os.SEEK_END)
@@ -143,7 +152,7 @@ def _lock_handle(handle):
     except OSError as exc:
         if getattr(exc, "winerror", None) in (32, 33) or exc.errno in (
                 errno.EACCES, errno.EDEADLK, errno.EAGAIN):
-            raise ManagerError("另一个安装/更新/管理操作正在运行，请稍后重试。") from exc
+            raise ManagerBusy("另一个安装/更新/管理操作正在运行，请稍后重试。") from exc
         raise
 
 
@@ -308,7 +317,22 @@ def network_command(root, command):
     run("bash", root / "local-setup.sh", command, "--sources-dir", source_directory(root))
 
 
-def apply(root):
+def apply_with_polkit(root):
+    # Invoke the same managed deployment script as the CLI. Use the system's
+    # interactive policy for the executable, with no terminal prompt fallback.
+    argv = [str(PKEXEC), "--disable-internal-agent", str(root / "local-setup.sh"),
+            "apply", "--sources-dir", str(source_directory(root))]
+    try:
+        subprocess.run(argv, check=True, stdin=subprocess.DEVNULL)
+    except FileNotFoundError as exc:
+        raise GraphicalAuthorizationError("deployment_authorization_unavailable") from exc
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode in (126, 127):
+            raise GraphicalAuthorizationError("deployment_authorization_incomplete") from exc
+        raise
+
+
+def apply(root, *, graphical=False):
     """Make this checkout the running revision. One transaction on every platform.
 
     Pending is written before activation. A failed activation stays pending
@@ -319,14 +343,14 @@ def apply(root):
     # Pending is written before privileged work. A failed download, sudo,
     # validation, or service operation remains visible and retryable.
     setting(root, "pendingApply", "true")
-    lines = activate(root)
+    lines = activate(root, graphical=graphical)
     setting(root, "appliedRevision", git(root, "rev-parse", "HEAD"))
     setting(root, "pendingApply", "false")
     for line in lines:
         print(line, flush=True)
 
 
-def activate(root):
+def activate(root, *, graphical=False):
     """Bring the installed runtime in line with this revision.
 
     Returns lines to print after the revision is recorded. Raising leaves
@@ -335,9 +359,40 @@ def activate(root):
     if nmd_platform.name() == "macos":
         return _activate_macos_daemon(root)
     ensure_assets(root)
-    network_command(root, "apply")
+    if graphical:
+        apply_with_polkit(root)
+    else:
+        network_command(root, "apply")
     network_command(root, "verify")
     return ()
+
+
+def apply_from_dashboard(root, node):
+    """Share the manager transaction and select only after verified deployment."""
+    import egress_sources
+    applied = False
+    try:
+        if nmd_platform.name() != "linux" or not _euid() or scope_of(root) != "user":
+            return {"status": "failed", "applied": False, "error": "deployment_unavailable"}
+        managed(root)
+        with lock(root / ".git" / "nmd.lock"):
+            if node is not None:
+                store = egress_sources.Store(source_directory(root))
+                if node not in egress_sources.inventory(store.load()):
+                    return {"status": "failed", "applied": False, "error": "node_not_found"}
+            apply(root, graphical=True)
+            applied = True
+            if node is not None:
+                egress_sources.select(store, node)
+    except GraphicalAuthorizationError as exc:
+        error = str(exc)
+    except ManagerBusy:
+        error = "deployment_busy"
+    except (ManagerError, egress_sources.SourceError, OSError, ValueError, subprocess.CalledProcessError):
+        error = "deployment_selection_failed" if applied else "deployment_failed"
+    else:
+        return {"status": "succeeded", "applied": True}
+    return {"status": "failed", "applied": applied, "error": error}
 
 
 def _activate_macos_daemon(root):
@@ -466,7 +521,7 @@ def update(root, check_only):
                     print("当前安装仍待应用；运行 nmd apply。已安装常驻守护时，会先做只读预检，"
                       "通过后才执行 daemon restart。", flush=True)
                 else:
-                    print("当前安装仍待系统部署；运行 nmd apply 显式应用。", flush=True)
+                    print("当前安装仍待系统部署；运行 nmd apply 部署配置。它不升级已有的 /usr/bin/mihomo。", flush=True)
             return
         if previous != target:
             # Validate a candidate without replacing the working installation.
@@ -489,7 +544,10 @@ def update(root, check_only):
             except subprocess.CalledProcessError:
                 _restore_pending(root, previous_pending)
                 raise
-        print("代码更新完成；没有应用网络配置或重启服务。需要时运行 nmd apply。", flush=True)
+        print("代码更新完成。没有部署网络配置，没有更换 mihomo，也没有重启服务。", flush=True)
+        if nmd_platform.name() != "macos":
+            print("要部署当前配置，运行 nmd apply。要升级本机核心和地理数据，运行 nmd mihomo-update。"
+                  "要只升级地理数据，运行 nmd geo-update。", flush=True)
         if nmd_platform.name() == "macos" and setting(root, "desktopInstalled") == "true":
             print("桌面壳仍是已安装的那一份；这次更新没有重装 ~/Applications 里的应用，"
                   "菜单名和目录大小写也不会变。需要时运行 nmd desktop install"
@@ -1188,7 +1246,7 @@ NMD macOS：默认只做监控和诊断，不接管流量
 
 安装、更新、应用
   bootstrap --manager-only             建立管理安装。macOS 必须带 --manager-only
-  update [--check]                     快进代码。不部署网络，不重载守护
+  update [--check]                     快进代码。不部署网络，不重载守护，不更换 mihomo
   apply / refresh                      记录当前版本。已安装守护时先补齐缺少的地理数据，
                                        再做只读预检，通过后才 daemon restart。
                                        restart 等于先 stop 再 start。下载或预检失败不 stop。
@@ -1231,7 +1289,7 @@ NMD macOS：默认只做监控和诊断，不接管流量
   macos accept                         2 分钟验收：独立 root 回退进程就绪后才改网络
   macos takeover|rollback              实验性 sudo 前台接管。见 docs/macos-mihomo-tailscale.md
 
-Linux 的网络部署与 systemd 生命周期在 macOS 不支持。
+Linux 的网络部署与 systemd 生命周期在 macOS 不支持。mihomo-update 与 geo-update 也只在 Linux。Darwin 核心仍是仓库里的固定版本。
 子命令一览：nmd macos
 """
 
@@ -1591,6 +1649,9 @@ def main(argv=None):
                         raise ManagerError("系统 monitor 尚未安装；管理员先运行 nmd monitor install。")
                     if _euid() != account.pw_uid:
                         raise ManagerError("系统监控数据仅限 nmd-monitor UID；GUI/读取请由管理员以该身份运行，或使用个人模式。不会放宽权限。")
+                if (command == "gui" and scope == "user" and _euid()
+                        and ROOT.stat().st_uid == _euid() and os.access(PKEXEC, os.X_OK)):
+                    kwargs["deploy"] = lambda node: apply_from_dashboard(ROOT, node)
             elif (platform == "windows"
                     and (ROOT / ".git").is_dir() and setting(ROOT, "home") == str(ROOT)):
                 kwargs = {"state_dir": Path(setting(ROOT, "stateDir")),
@@ -1626,10 +1687,22 @@ def main(argv=None):
               "                         mihomo 缺失时只跑 fetch-assets.sh 下载 deb，不 dpkg、不 setup、不 apply。\n"
               "                         /usr/bin/mihomo 仍不可执行则不写端点文件。不要 sudo\n\n"
               "NMD 生命周期：\n  install      安装当前 scope 的 monitor 单元（不自动启动）\n"
-              "  update --check  拉取 main 并查看可用更新\n  update       校验、快进更新代码（不 apply、不更换 mihomo）\n"
-              "  mihomo-update  下载 mihomo、核对 SHA-256，通过后停服务、更换、再启动\n"
-              "  geo-update   只更新 geoip.metadb 与 GeoSite.dat；同样先核对再停服务\n"
-              "  apply / refresh  重新应用当前版本，不拉取远端\n"
+              "\n更新（mihomo-update 结束时会再跑 geo-update）：\n"
+              "  update [--check]  只快进这份管理安装里的代码。--check 只查看，不切换版本。\n"
+              "                    不部署配置，不更换 /usr/bin/mihomo，不重启服务。\n"
+              "                    “待应用”只表示网络配置还没按当前代码部署。\n"
+              "  apply / refresh   部署当前来源、配置和 DNS，并重启正在运行的 mihomo。不拉取远端。\n"
+              "                    已有 /usr/bin/mihomo 时不替换它。checkout 里缺资产时会先下载，\n"
+              "                    再把其中的地理数据装进 /etc/mihomo。出口或配置有改动时用这一条。\n"
+              "  mihomo-update     只升级本机核心。先核对发布页 SHA-256，通过后才停服务、\n"
+              "                    更换 /usr/bin/mihomo、再启动，然后自动执行 geo-update。\n"
+              "                    不改配置，不改 sources.json。默认 GitHub latest。\n"
+              "                    一次要固定标签时设置 NMD_MIHOMO_VERSION=vX.Y.Z。\n"
+              "  geo-update        只升级地理数据。先核对 .sha256sum，通过后才停服务、更换\n"
+              "                    geoip.metadb 与 GeoSite.dat、再启动。不更换 mihomo。\n"
+              "                    要单独更新地理数据时用这一条，不必 apply。\n"
+              "  VPS               家里的 nmd 不登录 VPS。vps-setup 在那台机器装上同名命令：\n"
+              "                    nmd mihomo-update 与 nmd geo-update。sudo vps-setup 仍是完整安装。\n"
               "  monitor install/start/stop/restart/enable/disable/logs/service-status/uninstall\n"
               "               管理已记录 scope 的采集器（独立于 mihomo）\n"
               "  uninstall    卸载采集器和命令链接；保留配置、历史与代码\n"

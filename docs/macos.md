@@ -5,7 +5,6 @@ macOS 是桌面机。NMD 在这里的定位是监控（monitor）和诊断（dia
 在一台新的 Mac 上把实验性常驻守护装起来的命令顺序，见下文「新机器：实验性常驻守护」。那不是与 Clash Verge Rev 一起用时的默认路径。
 平台分工见 [跨平台分工](platforms.md)。
 
-开发位置：`~/Projects/network-monitor-and-diagnostics`，分支 `feat/macos-support`。
 需要机器上已有的 Python 3.9+ 与 Bash；诊断、SQLite 和 HTTP 使用 Python 标准库。
 不要求安装 PyYAML、Node 或其他运行时；来源管理的既有可选依赖只用于 Linux 功能。
 当前界面是浏览器面板；可选的用户级 Tauri 桌面壳（需 Rust 工具链）提供
@@ -33,16 +32,16 @@ macOS 拒绝通道保存/重命名、策略、测速和选择等五类出口 POS
 macOS 的 `/api/sources` 固定为
 未配置状态，不读取私有来源注册表或查询控制器。
 
-macOS 面板唯一的写能力是「设置与帮助」页的监控配置编辑（`/api/config`，`gui` 默认指向
+普通 `nmd gui` 在「设置与帮助」提供监控配置编辑（`/api/config`，`gui` 默认指向
 `~/.config/nmd/monitor.json`，管理安装指向安装时记录的配置路径）：读取与保存采样周期、
 超时、保留时长、样本上限和最多 16 个探测项，复用 `nmd monitor config-check` 的同一套
-严格校验后原子写入（新建目录 0700、文件 0600）。保存不启动、重启或探测任何东西，
-改动在下次显式 `nmd monitor run --config` 时生效；Linux 的监控配置仍由 nmd CLI 与
-systemd 安装管理，面板不提供编辑。
+严格校验后原子写入（新建目录 0700、文件 0600）。前台采集在下次运行时加载新配置。
+常驻守护的用户进程则监视配置文件，变更后重载采集线程。守护面板还可以停止正在进行的接管，
+并保存下一次接管的 SOCKS 目标。权限和回退边界见 [常驻守护](macos-mihomo-tailscale.md#常驻守护phase-c)。
 
 ## Clash Verge Rev 配置校验（规划）
 
-与 Clash Verge Rev 共同使用时，NMD 只做监控（monitor）和诊断（diagnostics），流量由 Clash Verge Rev 管理。后续以只读方式校验它的配置，确认当前方案能跑通，并把结果和时间戳记在 NMD 自己的状态里。不调用 external-controller，不修改它的配置。设计和验收标准见 [跨平台分工](platforms.md)。本 PR 不实现校验器。
+配置校验仍在规划中。设计、external-controller 边界和验收标准见 [跨平台分工](platforms.md#clash-verge-rev-配置校验规划)。
 
 ## 能力与边界
 
@@ -53,23 +52,23 @@ systemd 安装管理，面板不提供编辑。
 | IPv4 路由 | 只读执行 `/usr/sbin/netstat -rn -f inet`；只保存指纹与默认路由条数 |
 | 命令失败、超时、无有效输出 | unknown / 对应字段不可观测，保留脱敏错误原因 |
 | systemd 服务 | 不支持；`services` 为空，`service_observation_error` 为 `unsupported_platform` |
-| DNS/TCP/TLS/HTTP 探测 | 复用显式配置的既有探测逻辑；默认 `probes: []`；本次未访问真实外部目标 |
-| 浏览器面板 | 诊断只读、仅回环、相同账户读取私有状态；静态首页允许顶层导航，数据 API 拒绝跨站请求、写方法与陌生 Host；macOS 额外仅开放 `/api/config` 编辑自己的 monitor 配置（不启动采集） |
+| DNS/TCP/TLS/HTTP 探测 | 显式配置后运行；默认 `probes: []` |
+| 浏览器面板 | 仅回环，同一账户读私有状态。数据 API 限制 Host 和跨站请求，`/api/config` 可保存监控配置；常驻守护另提供接管停止和下次出口设置 |
 | 用户级桌面壳 | 可选；`nmd desktop install` 本机构建 `~/Applications/NMD.app`（无需证书），登录自启为可选 LaunchAgent，仅启动 GUI 壳本身。`nmd update` 不重装这个应用 |
 | 后台采集/网络服务安装、来源控制、网络管理 | 常驻守护可选（`nmd macos daemon install`，默认关，含采集监督与面板服务）。`nmd apply` / `refresh` 在已安装守护时，若这次重载需要地理数据，先补齐缺少的文件，再做只读预检，通过后才执行 `nmd macos daemon restart`（先 stop 再 start）。下载或预检失败不 stop、不 sudo。进行中的接管会被这次 stop 回退；`on_boot` 为 true 时，新的一次开机可能开始接管。来源控制、Linux 网络部署与 systemd 仍在执行动作前拒绝 |
-| 实验性自管接管（单次） | `sudo nmd macos takeover`：sudo 前台运行 mihomo 接管出口，绝对截止（默认 10 分钟、上限 8 小时，按墙钟），STOP/到期/连续 3 个故障周期幂等回退；唤醒后复查或回退。仅显式运行，无常驻组件。accept 的 sentinel 有一次实机恢复记录；睡眠唤醒尚未验收。见 [macos-mihomo-tailscale.md](macos-mihomo-tailscale.md) |
+| 实验性自管接管（单次） | `sudo nmd macos takeover` 在前台运行 mihomo 接管出口，绝对截止（默认 10 分钟、上限 8 小时，按墙钟），STOP、到期或连续 3 个故障周期后回退。`accept` 的 sentinel 有实机恢复记录，睡眠唤醒仍待验收。见 [共存实验](macos-mihomo-tailscale.md) |
 | 实验性自管接管（常驻 daemon） | `nmd macos daemon install`：root 管理器（launchd KeepAlive）常驻监督接管——无绝对截止，健康故障（默认连续 3 周期）或 mihomo 退出即自动回退，唤醒后复查托管状态且不因此启动接管，手动停止走 CLI 或面板。试运行可以显式加 `nmd macos daemon takeover-start --rollback-after 5m`：到点走同一回退，原因是 `rollback_after`，不写入 `on_boot`，也不作用于以后的开机。开机策略用 `nmd macos daemon on-boot` 读写 `daemon.json` 的 `on_boot`（JSON 布尔，默认关）；这条命令不加载守护，也不开始接管。`install`、`start`、`apply` 不改这个字段。面板归属 daemon，桌面壳自动复用。面板在常驻守护卡片里列出当前通告的 Tailscale 出口节点，选中后只更新 `takeover.inputs` 的 Tailnet 地址和端口，不改 `on_boot`，不开始接管，也不启用 Tailscale exit-node。未实机验证。策略见 `DAEMON_POLICY`。 |
 
 两个本机元数据命令分别有 2 秒超时；超过 64 KiB 的命令输出明确视为不可观测。
 不持久化接口 IP、MAC 地址、网关明细或命令原文。接口/路由存在、快照新鲜、单次探测成功
 都不能证明整体联网、VPN 路径或实际代理出口可用。
 
-适配不会修改系统代理、路由、DNS、VPN、Tailscale、防火墙或网络工具配置，不抓包，
-不启动后台常驻，不自动测速、修复或切换网络。唯一例外是显式 `nmd desktop autostart on`
-写入的用户级登录 LaunchAgent：它只在登录时启动 GUI 壳本身，不是后台采集或网络服务。
+默认观测适配器只读取本机元数据，后台采集与网络接管通过可选的常驻守护管理。
+`nmd desktop autostart on` 写入的是桌面壳自己的登录 LaunchAgent，登录时只启动桌面壳。
 macOS 支持 `bootstrap --manager-only`、`update`、`apply` / `refresh` 与 `desktop` 生命周期。
 与 Linux 共享的动词留在顶层，包括 apply / refresh。macOS 的 apply 仍可能 bootstrap 未加载的 root job，并回退正在进行的接管。
-`nmd status` 在 macOS 上是只读目录：修订是否已记录、root 套接字是否应答、是否正在接管。它不是采集快照，不读 Tailscale、DNS 或路由。
+`nmd status` 在 macOS 上显示修订记录、root 套接字应答、接管阶段和套接字返回的运行中开机策略。
+读取采集快照用 `nmd monitor status`，读取磁盘开机策略用 `nmd macos daemon on-boot status`。
 `apply` 记录当前版本；已安装常驻守护时，若这次重载会用到接管规则，先运行与 `nmd macos geodata ensure` 相同的补齐，再做只读预检，通过后才重载 root 管理器（`daemon restart` 等于先 stop 再 start）。
 它不下载 Linux 的 mihomo 安装包，也不调用 `takeover-start`。下载失败或预检失败时不会 stop，也不会 sudo，待应用状态保留。
 若当时有进行中的接管，stop 会先按快照回退，路由、DNS 或 Tailscale exit node 会变。
@@ -124,7 +123,8 @@ macOS 支持 `bootstrap --manager-only`、`update`、`apply` / `refresh` 与 `de
 
 生成配置不写 `geodata-mode`。mihomo 1.19 因此用 MMDB 做 `GEOIP`，用 `geosite.dat` 做 `GEOSITE`。`geoip.dat` 是打开 `geodata-mode` 才读的另一种格式，这条路径不下载它。目录里已有、并且带 MaxMind 标记的 `Country.mmdb` 或 `geoip.db` 算作 MMDB，不会再下一份 `geoip.metadb`。空文件、网页或截断内容不算已有数据；下载失败时原文件保持不变。`GeoSite.dat` 和 `geosite.dat` 按大小写不敏感认作同一个文件。
 
-来源与 Linux `fetch-assets.sh` 相同，都是 MetaCubeX `meta-rules-dat` 的 `latest`：`geosite.dat` 和 `geoip.metadb`。macOS 还会核对同一发布旁的 `.sha256sum`。体积不能代替这份校验。Linux 脚本的行为不变，它仍不核对校验和，也仍把站点库存成 `GeoSite.dat`。
+`geosite.dat` 和 `geoip.metadb` 来自 MetaCubeX `meta-rules-dat` 的 `latest`，使用随发布附带的
+`.sha256sum` 校验。Linux 首次下载与日常更新分别使用不同入口，见 [mihomo 核心更新](../runbook.md#mihomo-核心更新)。
 
 ```bash
 nmd macos geodata ensure
@@ -262,9 +262,8 @@ Linux 的 `apply` / `refresh` 仍是原来的资源下载和网络部署，不�
 
 ## 可选：显式本机单次观测
 
-以下是另行选择的真实本机元数据观测入口，**不是安全演示**；本次实现与验证没有执行它。
-读取接口及路由元数据是生成真实本机观测的必要输入。先审阅配置，保持 `probes: []`，
-再显式运行单次前台采样；不需要 sudo，不启动任何后台服务：
+下面的单次前台采样以当前用户读取真实接口及路由元数据，并写入临时状态目录。先审阅配置，
+保持 `probes: []`，避免添加主动探测目标。执行时无需 sudo。
 
 ```bash
 cd ~/Projects/network-monitor-and-diagnostics
@@ -278,7 +277,7 @@ nmd_state=$(mktemp -d "${TMPDIR:-/tmp}/nmd-local.XXXXXX")
 去掉 `--once` 才会持续前台采样，Ctrl+C 结束；关闭 GUI 不会停止这个独立采集器。
 `--state-dir` 必须由当前账户独占且目录为 0700、文件为 0600；读取者必须同 UID。
 未指定路径时仍遵循绝对 `XDG_STATE_HOME/nmd-monitor` 或 `~/.local/state/nmd-monitor`。
-不要使用现有真实网络配置/密钥作为测试输入，也不要为本次验证启用外部目标。
+开发验证请使用合成目标和配置，避免把真实网络配置或密钥作为测试输入。
 
 ## 平台实现与验证范围
 
@@ -301,8 +300,8 @@ bash -n nmd
 ```
 
 可选 Chromium 浏览器 fixture 仍使用原有 Playwright 工具链；没有现成依赖时跳过，不自动安装。
-测试不能代替真实本机采样、真实外部探测、连续 24 小时、休眠唤醒或 Linux 实机部署验收。
-本次不承诺 IPv6 路由观测、macOS 服务生命周期、实际 VPN/代理归因或原生桌面集成。
+离线测试覆盖替身与回环交互。实机只读采集记录及待验收项目见 [共存实验](macos-mihomo-tailscale.md)。
+默认路由计数限 IPv4。代理和 VPN 字段只提供可观测证据，应用实际路径与桌面壳运行还需实机核对。
 
 Channel 扩展仍不开放 macOS 来源配置：`nmd channel` 与 `nmd source` 均提前拒绝，
 GUI 的 `channel_management` 为 false，新建/重命名接口在读取私有来源前拒绝。

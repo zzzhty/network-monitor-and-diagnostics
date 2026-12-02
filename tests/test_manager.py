@@ -177,5 +177,39 @@ def _bash(text, env=None):
         completed.stderr.decode("utf-8", errors="backslashreplace"))
 
 
+class HelpTests(unittest.TestCase):
+    def test_help_separates_code_config_core_and_geo_updates(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import manager
+        import nmd_platform
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        output = StringIO()
+        with patch.object(nmd_platform, "name", return_value="linux"), \
+                patch.object(manager, "run"), \
+                redirect_stdout(output):
+            manager.main(["help"])
+        text = output.getvalue()
+        self.assertIn("mihomo-update 结束时会再跑 geo-update", text)
+        self.assertIn("然后自动执行 geo-update", text)
+        self.assertIn("只快进这份管理安装里的代码", text)
+        self.assertIn("已有 /usr/bin/mihomo 时不替换它", text)
+        self.assertIn("不必 apply", text)
+        self.assertIn("家里的 nmd 不登录 VPS", text)
+        self.assertIn("NMD_MIHOMO_VERSION=vX.Y.Z", text)
+        env = _bash_env()
+        env["NMD_LOCAL_ENV"] = str(ROOT / "no-such-nmd-local.env")
+        env["NMD_SOURCES_DIR"] = str(ROOT / "no-such-sources")
+        result = subprocess.run(["bash", str(ROOT / "local-setup.sh"), "help"],
+                                capture_output=True, env=env, timeout=10)
+        setup = result.stdout.decode("utf-8", errors="backslashreplace")
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="backslashreplace"))
+        self.assertIn("不更换已有的 /usr/bin/mihomo", setup)
+        self.assertIn("自动执行 geo-update", setup)
+        self.assertIn("nmd geo-update", setup)
+        self.assertNotIn("vps-setup geo", setup)
+
+
 if __name__ == "__main__":
     unittest.main()

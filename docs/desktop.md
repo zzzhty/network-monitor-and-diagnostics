@@ -7,12 +7,12 @@ HTTP 路径，壳只是只读消费者加一个子进程的管理者。
 
 ## 壳做什么、不做什么
 
-| 壳做 | 壳不做 |
+| 壳行为 | 边界 |
 |---|---|
 | 窗口加载 `http://127.0.0.1:<port>/` | 不重实现任何来源/出口逻辑 |
 | 启动时复用已有的 dashboard；没有才 spawn `nmd gui`（固定 argv、无 shell、stdin 关闭）。复用同时探测 8765 起的 32 个回环端口，取最小的 `nmd-observability`。握手有独立短超时，一个不响应的端口不会按端口个数把启动时间累加起来 | 绝不杀非自己启动的服务 |
 | 托盘：显示/隐藏、退出；tooltip 显示当前出口显示名（10s 只读轮询 `/api/sources`） | 不绕过 Host/Origin/键集等任何后端防护 |
-| 系统通知：`auto_events` 的新事件（去重、启动静默窗，10s 只读轮询 `/api/snapshot`） | 不打包/不接入 install.sh（Phase 2 再议） |
+| 系统通知：`auto_events` 的新事件（去重、启动静默窗，10s 只读轮询 `/api/snapshot`） | 桌面壳的构建与安装由 `nmd desktop install` 显式执行 |
 | 退出（含 SIGTERM/SIGINT）时只回收自己启动的子进程 | 不新增写端点 |
 
 复用扫描在较低端口已经确认为本面板后，不再等待较高端口结束。每个探测还有总时限：对方持续送数据也不能把这一次读拖过该时限。
@@ -37,12 +37,9 @@ cd apps/desktop/src-tauri
 cargo run --release
 ```
 
-Windows 壳代码由 CI 编译验证（`desktop-shell` job 三平台矩阵），桌面壳的本机安装流程支持
-Linux 与 macOS。Windows 本机采集是另一条路径，见 [windows.md](windows.md)，不安装桌面壳。macOS 上 dashboard 自身按 `/api/capabilities` 显示只读诊断，并额外
-开放「设置与帮助」页的监控配置编辑（`/api/config`，只写用户自己的 monitor.json）。
-常驻守护运行时，同一页面的接管出口经 `/api/daemon/exits` 读取通告的 Tailscale 出口节点，
-经 `/api/daemon/takeover/exit` 只把 SOCKS 目标写入 daemon.json，不改 `on_boot`，也不开始接管。
-壳无需平台分支，也不实现这段逻辑。
+Windows 壳代码纳入 `desktop-shell` 的三平台 CI 矩阵。本机桌面壳安装支持 Linux 与 macOS，
+Windows 的 CLI 和浏览器面板见 [Windows 使用说明](windows.md)。macOS 的监控配置编辑、
+常驻守护面板和接管控制由 Python 回环服务提供。使用方式见 [macOS 使用说明](macos.md)。
 
 ## 安装与自启（用户级）
 
@@ -88,9 +85,7 @@ nmd desktop uninstall          # 预检通过后移除整个 NMD.app 与自启 p
 
 - `NMD.app` 是壳二进制加 `Info.plist` 的最小应用包；标识、版本与名称读自
   `tauri.conf.json`（单一事实来源）。不启用 Tauri bundler、不引入 tauri-cli/node
-  依赖，也不生成 DMG：安装走本机 `cargo build`，产物无隔离属性，Gatekeeper 不拦截，
-  **无需任何签名证书**。只有把 DMG 分发给他人时才需要 Apple Developer Program 的
-  Developer ID 证书与公证（notarytool）
+  依赖。本机安装由 `cargo build` 生成产物并组装应用包，流程不调用签名、公证或 DMG 打包工具
 - `autostart` 是 LaunchAgents 登录条目（`RunAtLoad`）：launchd 在下次登录时装载，
   命令本身不立即启动壳、不执行 launchctl，关闭即删文件，语义与 XDG 自启一致
 - 三个安装路径之外，应用图标 `Contents/Resources/AppIcon.icns` 同样入凭据
@@ -120,9 +115,8 @@ nmd desktop uninstall          # 预检通过后移除整个 NMD.app 与自启 p
 两者可独立使用：`nmd gui` 单独跑时壳复用它；壳退出不影响外部启动的服务。
 常驻采集器（systemd user unit）与壳完全无关，关闭壳不停止监控。
 
-macOS 常驻守护（Phase C，`nmd macos daemon install`）启用后，面板由用户
-daemon 常驻服务：壳启动时经既有复用路径直接连接 daemon 的端口，不再自行
-spawn `nmd gui`；壳退出同样不影响 daemon 与采集。未安装 daemon 时行为不变。
+macOS 常驻守护的用户 daemon 提供回环面板。它监听在 8765–8796 且被识别为 NMD 面板时，
+桌面壳按同一复用规则连接；有多个面板时取最小端口。壳退出不影响 daemon 与采集。
 
 ## 测试与 CI
 
@@ -131,7 +125,7 @@ spawn `nmd gui`；壳退出同样不影响 daemon 与采集。未安装 daemon �
 
 Rust 侧单元测试只覆盖壳自身逻辑（回环 HTTP 探测、端口/能力判定、事件去重、
 子进程回收），全部使用 loopback mock，不启动真实 GUI；CI 在 `desktop-shell`
-job 中执行 `cargo fmt --check`、`cargo clippy --locked -- -D warnings`、
+job 中执行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、
 `cargo test --locked`。
 
 浏览器 fixture 还渲染无脚本的本地错误页，纯 Rust 测试验证 URL 白名单和自定义安装路径。

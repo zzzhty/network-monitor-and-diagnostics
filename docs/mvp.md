@@ -1,16 +1,11 @@
-# Network Monitor & Diagnostics (NMD)：只读观测 MVP
+# Network Monitor & Diagnostics (NMD) 监控与诊断
 
-命令入口仅为 `nmd`；旧版入口不再提供。
-这是一层附加的诊断能力，不替换现有 mihomo / Tailscale 运维命令。持续诊断进程、
-CLI 和 GUI 相互独立：关闭 GUI 不会停止监控；mihomo 停止时仍可收集本机信息。
-当前 GUI 以本机浏览器界面为主；`apps/desktop/src-tauri` 提供实验性 Tauri 桌面壳
-（窗口、托盘、自动切换系统通知，见 [desktop.md](desktop.md)），逻辑仍唯一由
-Python 拥有。Windows 本机采集与诊断见 [windows.md](windows.md)：用户级计划任务，不管理系统网络。桌面壳的本机安装仍是 Linux 与 macOS。本版不宣称跨平台网络管理已经完成。
+`nmd monitor` 可独立采集、读取监控状态和校验配置。关闭独立 GUI 或停止 mihomo 不会停止采集。
+Linux 与 macOS 可选装 Tauri 桌面壳，提供窗口、托盘与自动切换通知。安装入口见 [桌面壳](desktop.md)。
 
-macOS 源码诊断、状态存储及只读面板已加入实验支持，见 [macOS 使用说明](macos.md)。
-Linux、macOS 与 Windows 的本机信息通过 `scripts/nmd_platform.py` 隔离，采集周期、SQLite、事件、
-空窗与 HTTP API 继续共用。Windows 用当前用户的计划任务代替 systemd，见 [windows.md](windows.md)。
-下述 systemd 与网络管理部分仅适用于 Linux。
+Linux、macOS 和 Windows 共用采集周期、SQLite、事件、空窗与回环 HTTP API，本机信息由各平台
+适配器读取。下文的 systemd 与网关操作适用于 Linux。其他平台见 [macOS 使用说明](macos.md)
+与 [Windows 使用说明](windows.md)。
 `./nmd monitor status --dry-run` 打印自动清理的临时合成快照，`./nmd gui --dry-run` 用同一份数据显示面板。两者都标成模拟数据，不运行真实采集。
 
 ## 能力边界
@@ -22,8 +17,8 @@ Linux、macOS 与 Windows 的本机信息通过 `scripts/nmd_platform.py` 隔离
   接口存在、路由表有默认路由或服务 active，都不能单独证明联网可用。
 - 可显式启用指定目标的主动探测；每种探测只证明对应检查的结果。
 - CLI 可独立读取监控快照；GUI 不需要持有生命周期管理权限。
-- 不自动切换家庭 / 办公室 / 应用代理模式，不改 DNS、路由、TUN、系统代理、
-  Tailscale exit node 或 mihomo 配置，不自动修复、重启服务。
+- 监控配置只定义采集和探测目标。Linux 显式启用出口策略后，采集器可以在指定节点之间切换，
+  作用范围是 mihomo selector。
 - install / monitor install 现在安装独立 monitor 单元；update 只更新代码，不隐式部署网络。
   apply / refresh 是显式网络部署入口。顶层 start / stop / restart / enable / disable /
   logs 仍管理系统 mihomo，monitor 前缀才管理采集器。verify 与旧 diagnostics 可能主动
@@ -31,14 +26,14 @@ Linux、macOS 与 Windows 的本机信息通过 `scripts/nmd_platform.py` 隔离
 
 ## 从源码目录使用
 
-需要 Python 3.9+；本机信息收集支持 Linux 与实验性 macOS 适配器。下列命令直接使用源码中的入口，
-不要求运行原有 install.sh，也不需要部署 mihomo 或修改系统网络。
+下列 Linux 与 macOS 命令需要 Python 3.9+，直接从源码目录运行。Windows 的入口和路径见
+[Windows 使用说明](windows.md)。
 
 ```bash
 ./nmd monitor config-check --config examples/monitor-local.json
 ./nmd monitor run --config examples/monitor-local.json --state-dir /tmp/nmd-monitor-demo --once
 ./nmd monitor status --state-dir /tmp/nmd-monitor-demo
-./nmd machine capabilities --state-dir /tmp/nmd-monitor-demo
+./nmd machine capabilities
 ./nmd machine status --state-dir /tmp/nmd-monitor-demo
 ```
 
@@ -56,17 +51,16 @@ Linux、macOS 与 Windows 的本机信息通过 `scripts/nmd_platform.py` 隔离
 
 GUI 仅绑定本机回环地址，不提供公网监听选项。不要通过反向代理、端口转发或共享
 状态目录把诊断信息公开。无需运行 GUI 即可保留监控，也无需启动监控即可读取已有快照。
-可选[出口来源](egress-sources.md)通过 `/api/sources` 显示脱敏来源、节点可读名称与控制器
-所报选择；「出口节点」页提供节点切换、单节点手动测速与自动故障切换开关（受限 POST
-端点，与 CLI 同一后端，键集固定且不接受客户端指定测速地址）。Linux 另有仅保存私有配置的通道
-添加/重命名表单和订阅「更新订阅」按钮；保存不下载订阅、不探测、不部署、不切换，刷新按钮仅对
-订阅通道发起一次显式 HTTPS 下载并重写缓存。删除/改连接与部署仍只在 CLI 中执行；其余路径的写方法继续拒绝。系统 GUI 无权读取 root 私有来源时
-显示未知。监控采集器以 `--sources-dir` 启动（用户级 unit 由安装器自动附加）时，会在
-每周期内评估自动切换并把事件写入 `auto_events`；采集器自身永远不因评估失败中断，
-周期预算按评估耗时扩展以保持新鲜度判定准确。CAPABILITIES 的 `read_only_gui` 因此为
-false，`local_egress_control` 与 `channel_management` 为 true，`network_mutations` 仍为 false
-（网络部署不变）。macOS 与 `--dry-run` 两项管理能力均关闭。候选为任意 2..8 个按优先级排序的
-明确节点，手动选择统一暂停策略，不自动替换候选；兼容迁移与稳定 ID 见出口通道文档。
+
+- Linux 「出口节点」页可管理通道、刷新订阅、单节点测速、排查、选择已部署节点与编辑策略。
+  以 `--sources-dir` 启动的采集器会评估已启用的策略，并把切换记录写入 `auto_events`。
+  系统 GUI 的服务账户没有 root 私有来源的读取权限。个人安装可通过系统图形授权部署配置。
+  操作条件与 API 见 [出口通道](egress-sources.md)。
+- macOS 和 Windows 的普通面板可编辑 `monitor.json`。运行中的前台采集器或 Windows 任务需在下次
+  启动时加载新配置。macOS 常驻守护会自动重载采集配置，并提供接管停止与下次出口设置。
+- `nmd machine capabilities` 显示平台能力。判断当前面板可用的操作应查看 `/api/capabilities`，
+  例如 `local_egress_control`、`channel_management`、`config_management` 和 `daemon`。
+  `--dry-run` 使用合成状态目录，关闭通道控制和配置编辑。
 
 ## 场景配置不是网络模式
 
@@ -91,11 +85,12 @@ application-proxy 中的 127.0.0.1:7890 也是待核实的本机端口示例，�
 path=system 表示遵循系统当前内核路由，可能仍经过 TUN；它不保证物理直连或绕过
 mihomo。path=proxy 只用于 HTTP 探测且需要显式 proxy 地址，不继承环境代理设置。
 DNS / TCP / TLS 只支持 system 路径。URL 不支持凭据、查询参数或片段；不要在配置中
-放密码或令牌。HTTP 探测需要 /usr/bin/curl，其余探测使用 Python 标准库。
+放密码或令牌。HTTP 探测使用 Linux/macOS 的 `/usr/bin/curl` 或 Windows 的
+`%SystemRoot%\System32\curl.exe`。DNS、TCP 和 TLS 探测使用 Python 标准库。
 
 DNS / TCP / TLS 每次探测只调用一次系统解析；TCP 按解析结果顺序尝试多个地址，
 共用 `timeout_seconds` 总预算，TLS 握手只使用剩余预算。系统解析调用无法由 socket
-超时中断，仍由父进程在 `timeout_seconds + 0.5` 秒终止整个探测进程组。
+超时中断，由父进程在 `timeout_seconds + 0.5` 秒终止探测子进程。Linux 和 macOS 以进程组为单位终止。
 成功时的 `dns`、`connect`、`tls`、`total` 都是从探测开始算起的累计秒数，与 HTTP
 计时含义一致；`tls - connect` 才是 TLS 阶段耗时。DNS-only 保留单独的 `dns` 字段。
 超时报告 `timeout`，证书校验失败报告 `tls_verify_error`，其他握手错误报告 `tls_error`；
@@ -136,17 +131,18 @@ max_samples 默认 100000。每次采样按时间窗口和各表的行数上限�
 不回退桌面通知游标。相同 `controller_unreachable` / `auto_error` 故障最多每 5 分钟
 记录一次；正常评估后再次故障会立即记录，不把重复周期当作新故障。
 
-本机 SQLite 数据库保存在 --state-dir 下。目录必须属于当前运行账户且仅该账户
-可访问，文件同样使用私有权限；读取快照的 CLI / GUI 必须以同一账户运行。未安装的源码默认路径
-为绝对 XDG_STATE_HOME 下的 nmd-monitor，否则为 ~/.local/state/nmd-monitor。管理安装
-使用安装时记录的路径：个人默认 `~/.local/state/nmd-monitor`，系统 `/var/lib/nmd-monitor`。
+本机 SQLite 数据库保存在 `--state-dir` 下，由采集和读取所用的同一账户访问。Linux 和 macOS
+采用私有 POSIX 权限，源码默认路径为绝对 `XDG_STATE_HOME` 下的 `nmd-monitor`，否则是
+`~/.local/state/nmd-monitor`。Linux 管理安装使用安装时记录的路径，个人默认
+`~/.local/state/nmd-monitor`，系统为 `/var/lib/nmd-monitor`。Windows 默认使用 `%LOCALAPPDATA%\nmd-monitor`，
+以用户配置文件的 ACL 为边界。macOS 常驻采集路径见 [常驻守护](macos-mihomo-tailscale.md#常驻守护phase-c)。
 系统数据库属于专用 `nmd-monitor` UID，CLI / GUI 也必须以该 UID 运行，即便 root 也不
 作为另一种读取身份。旧版 `mh-monitor` 数据库不自动迁移或删除；先备份旧状态目录，
 在采集器停止后单独审核转移方案。不要盲目跨 UID 复制数据库或放宽权限，也不能假定新
 路径已包含旧记录。
 这些是记录条数和时间窗口限制，并非 SQLite 文件的硬字节上限。
 
-状态目录采用逐级 no-follow 打开并保持目录描述符，采集锁与数据库使用同一已验证目录。
+Linux 和 macOS 状态目录采用逐级 no-follow 打开并保持目录描述符，采集锁与数据库使用同一已验证目录。
 Linux SQLite 使用 `/proc/self/fd`；macOS 使用经过设备/文件 ID 验证的 Darwin 卷标识路径。
 macOS 仅接受 root 所有、目标固定的 `/var`、`/tmp`、`/etc` 系统路径别名；其他符号链接仍拒绝。
 文件系统不支持稳定身份路径时明确失败，不退回原路径或伪造空白健康状态。
@@ -217,7 +213,7 @@ user/system 切换需按 [迁移 runbook](../runbook.md#旧安装与-scope-迁�
 ## 验证与尚未完成的验收
 
 本地离线测试应只使用临时目录、假命令结果、假探测和本机测试服务；不要运行真实
-网络故障演练来验证界面。本版不因离线测试通过就宣称实际部署成功。
+网络故障演练来验证界面。平台和作业范围见 [离线 CI](../.github/workflows/offline-tests.yml)。
 
 `python3 -m unittest discover -s tests -p test_socket_probe.py -v` 运行真实隔离探测
 子进程，但用 fixture 替换 DNS、socket 与 SSL 边界，不解析或连接外部目标；覆盖错误
@@ -233,9 +229,7 @@ user/system 切换需按 [迁移 runbook](../runbook.md#旧安装与-scope-迁�
 `node web/tests/dashboard.spec.cjs`；fixture 只使用回环 HTTP 服务和合成数据。
 本地通过不证明修改后的 GitHub Actions 已运行；未推送时远端 CI 仍待验证。
 
-先前的 [CI 运行 39197765374](https://github.com/zzzhty/network-monitor-and-diagnostics/actions/runs/39197765374)
-记录了原诊断 MVP 的 Linux 与 Chromium 检查；它不证明本次 scope 改动已完成真实系统安装
-验收，也不代表真实主机 24 小时验收通过。
+原诊断 MVP 的 Linux 与 Chromium 检查记录在 [CI 运行 39197765374](https://github.com/zzzhty/network-monitor-and-diagnostics/actions/runs/39197765374)。
 
 真实连续 24 小时运行验收仍待完成。后续需在获授权的 Linux 主机上确认：监控与 GUI
 分开启停、mihomo 关闭后持续采样、机器休眠 / 重启后的时间缺口、服务异常重启、数据

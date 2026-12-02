@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import sys
 import tempfile
 import time
 from urllib.parse import quote, urlencode, urlsplit
@@ -1068,14 +1069,19 @@ def render_runtime(directory, template, destination):
     atomic_write(destination, encode(config))  # JSON is a YAML subset.
 
 
-def verify_observed(directory, before, observed):
+def verify_observed(directory, before, observed, *, probe_exit_code=0):
     value = Store(directory).load()
     if current_node(value) != before:
         raise SourceError("selection_changed_during_verification")
+    if probe_exit_code:
+        raise SourceError("egress_probe_request_failed")
+    observed = observed.strip()
+    if not observed:
+        raise SourceError("egress_probe_missing_ip")
     try:
-        ip = ipaddress.ip_address(observed.strip())
+        ip = ipaddress.ip_address(observed)
     except ValueError:
-        raise SourceError("egress_probe_failed") from None
+        raise SourceError("egress_probe_invalid_ip") from None
     source_id, source, _ = inventory(value)[before]
     expected = source.get("expected_egress_ip")
     if expected and ip != ipaddress.ip_address(expected):
@@ -1199,6 +1205,28 @@ def main(argv=None, directory=None, allow_directory_override=True):
     print(encode(result).decode())
 
 
+# Only these fixed reasons may cross the local-setup verification boundary.
+VERIFY_ERROR_CODES = {
+    "active_node_unknown_or_pending_apply",
+    "controller_request_failed",
+    "controller_requires_literal_loopback",
+    "controller_secret_required",
+    "controller_unavailable",
+    "egress_probe_invalid_ip",
+    "egress_probe_missing_ip",
+    "egress_probe_request_failed",
+    "invalid_cached_node",
+    "invalid_expected_egress_ip",
+    "invalid_source_registry",
+    "manual_selector_required",
+    "selected_source_egress_ip_mismatch",
+    "selection_changed_during_verification",
+    "source_directory_must_be_private",
+    "unsafe_private_file",
+    "unsafe_source_directory",
+}
+
+
 def internal(argv):
     """Only local-setup uses this interface; all outputs/errors remain sanitized."""
     parser = Parser()
@@ -1207,20 +1235,33 @@ def internal(argv):
     parser.add_argument("--template", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--before")
-    parser.add_argument("--observed")
-    args = parser.parse_args(argv)
-    if args.action == "render":
-        render_runtime(args.sources_dir, args.template, args.output)
-    elif args.action == "current":
-        print(current_node(Store(args.sources_dir).load()))
-    else:
-        print(encode(verify_observed(args.sources_dir, args.before, args.observed)).decode())
+    parser.add_argument("--observed", default="")
+    parser.add_argument("--probe-exit-code", type=int, default=0)
+    phase = None
+    try:
+        args = parser.parse_args(argv)
+        if args.action == "render":
+            render_runtime(args.sources_dir, args.template, args.output)
+        elif args.action == "current":
+            phase = "before_probe"
+            print(current_node(Store(args.sources_dir).load()))
+        else:
+            phase = "after_probe"
+            result = verify_observed(args.sources_dir, args.before, args.observed,
+                                     probe_exit_code=args.probe_exit_code)
+            print(encode(result).decode())
+    except (SourceError, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+        code = str(exc) if phase and isinstance(exc, SourceError) else None
+        if code not in VERIFY_ERROR_CODES:
+            code = "source_operation_failed_check_private_config_and_controller"
+        report = {"error": code}
+        if phase:
+            report["phase"] = phase
+        if phase == "after_probe" and args.probe_exit_code:
+            report["probe_exit_code"] = args.probe_exit_code
+        print(encode(report).decode(), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    import sys
-    try:
-        internal(sys.argv[1:])
-    except (SourceError, OSError, ValueError, TypeError, KeyError):
-        print('{"error":"source_operation_failed_check_private_config_and_controller"}', file=sys.stderr)
-        sys.exit(1)
+    sys.exit(internal(sys.argv[1:]))

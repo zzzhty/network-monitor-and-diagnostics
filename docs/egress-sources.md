@@ -25,8 +25,8 @@ Tailnet 通道不是 Tailscale exit-node 管理。新增普通路径不会放宽
 Linux 回环 GUI 可添加/重命名通道、显式更新订阅、选择已部署节点、单节点手动测速或显式
 开启策略。**添加、刷新、部署、选择是四个独立动作**：保存配置不下载订阅、不测速、不部署，
 也不切换或启用策略。订阅刷新在 GUI 通道行显式发起（等同 CLI `--confirm` 的真实 HTTPS
-下载）或由 CLI 执行；连接定义更新/删除及网络部署仍由 CLI 显式执行。
-macOS 与 `--dry-run` 始终只读，不读取私有来源，也不允许 Channel 配置写入。
+下载）或由 CLI 执行。连接定义更新和删除由 CLI 执行。网络部署也可从支持图形授权的 Linux 个人面板发起。
+macOS、Windows 和 `--dry-run` 均不读取这份私有来源注册表，也不开放 Linux 的通道控制。
 
 ## 范围、依赖与私有数据
 
@@ -67,11 +67,11 @@ ID、刷新时间和控制器状态。URL 固定显示 `[redacted]`；不显示�
 
 ## 最小操作闭环
 
-下列为功能用法，涉及真实网络的 apply/select --confirm/refresh --confirm 需在有权操作
-的 Linux 主机执行；本次 Mac 开发验收只用临时目录和合成 fixture，没有执行这些真实操作。
+涉及真实网络的 `apply`、`select --confirm` 和 `refresh --confirm` 需在有权操作的 Linux
+主机执行。若尚无 Linux mihomo 核心，先完成 [首次部署准备](../runbook.md#首次部署与续接)。
 
-先把 examples/sources/ 下两个模板复制到 checkout 外的私有位置，设为 0600，在本机
-编辑器填写真实值。不要把 URL 贴进终端参数、聊天、Issue 或 PR。手工来源格式为：
+把 [来源模板](../examples/sources/) 复制到 checkout 外的私有位置，设为 0600，在本机
+编辑器填写真实值。不要把 URL 贴进终端参数、聊天、Issue 或 PR。Tailnet 来源格式如下。
 
 ```json
 {"kind":"tailnet","server":"<YOUR_TAILNET_IPV4>","port":1080,"udp":true,"expected_egress_ip":"198.51.100.10"}
@@ -126,7 +126,7 @@ nmd source export                          # 仅脱敏 JSON
 vless/trojan/hysteria/hysteria2/tuic/snell/anytls 的常用节点字段；不导入文件证书、拨号代理链、
 网卡/路由标记和未知顶层字段。具体核心协议支持仍由部署时 mihomo -t 校验。
 YAML 重复键、别名、锚点、自定义标签、空节点列表或超出 256 个节点直接拒绝。
-本版不支持 Base64 URI 订阅和自动订阅转换。
+输入格式限含 `proxies` 的 YAML 或 JSON。
 
 增删改、刷新和 `--defer` 只修改私有来源数据，不重启、重载或写系统网络配置。
 所有已配置订阅必须先显式刷新，并显式选择一个缓存节点后，才允许 apply。
@@ -143,6 +143,22 @@ config.yaml.previous 都可能含凭据，必须私有；旧 provider 文件为�
 不重启任何服务。PUT 后确认失败会报告结果不确定，先读取
 status 再决定下一步，不自动重试或回退。新节点尚未部署时拒绝运行中选择。
 
+### 从面板应用配置
+
+在 Linux 个人管理安装的本地图形会话中，以安装所有者运行 `nmd gui` 或打开桌面壳。需要
+`/usr/bin/pkexec` 和该会话的 polkit 认证代理。在「出口节点」页点击「应用配置」，或在目标节点行
+点击「应用并切换」，然后在系统窗口授权。配置保存、订阅刷新与普通节点切换仍是独立操作。
+首次使用来源注册表时，先按上面的操作示例用 `nmd source select <节点ID> --defer` 保存初始选择。
+
+面板与 `nmd apply` 使用同一把管理锁、部署脚本、验证和版本记录。图形授权运行管理 checkout
+中的 `local-setup.sh apply`。请使用受信任的管理 checkout。部署会重启 DNS 服务，并重启原先
+在运行的 mihomo，可能短暂影响连接。「应用并切换」在部署验证成功后才选择目标节点并读回。
+如果此时切换失败，已通过验证的配置仍会保留，核对实际出口后再决定是否重新选择。
+
+面板可在刷新或短暂断连后查询同一面板进程内的部署结果。若面板进程已退出，用 `nmd status`
+和 `nmd source status` 核对部署与出口。图形授权不可用时，从终端执行 `nmd apply`。系统范围、
+源码直接启动和模拟演示的面板不提供这个入口。
+
 ## 单节点测速
 
 `nmd source delay <节点ID>` 与 GUI 的测速按钮通过回环控制器调用核心对 provider 成员的
@@ -154,14 +170,24 @@ status 再决定下一步，不自动重试或回退。新节点尚未部署时�
 
 ## 顺序速率
 
-`nmd source bench` 对缓存里的每个节点各做一轮，一轮结束才开始下一轮。每一轮先丢掉一次请求，再顺序请求 16 次 `https://www.gstatic.com/generate_204`，最后下载固定的 2 MiB（`https://speed.cloudflare.com/__down?bytes=2097152`）。地址和次数都写在 `scripts/egress_bench.py` 里，命令不接受 URL。流量走正在运行的 mihomo 回环 HTTP 代理，因此测的是当前接管规则选中的那条 SOCKS，不调用 `tailscale set`，也不启用 Tailscale exit node。测完把 selector 设回开始时的节点。节点还没部署时，这一轮失败，其余节点继续。只有已经写进来源缓存并完成 apply 的节点才会被测到。
+`nmd source bench` 会逐个切换已缓存且已部署的节点，并保存每次选择。测速期间，共用这个
+selector 的流量也可能改走被测出口。切换走手动选择路径，已启用的自动策略会暂停；测速结束
+后由操作者决定是否 `nmd channel auto resume`。未部署的节点记录失败，随后继续下一项。
+
+每轮通过运行中 mihomo 的回环 HTTP 代理执行一次预热、16 次 `generate_204` 请求和一次请求
+2 MiB 的下载。输出包含成功小请求的耗时中位数、下载实际字节数和速率。固定目标与请求数见
+[egress_bench.py](../scripts/egress_bench.py)。测速用 mihomo selector，Tailscale exit node 不参与切换。
+
+结束时尝试重新选择测速前注册表保存的 `desired` 节点，前提是该节点仍在开始时的缓存清单中。
+若没有这样的保存值、恢复失败或进程被强制终止，出口可能停在最后一次选择。结束后用
+`nmd source status` 核对 `desired` 和 `active`，按需显式恢复节点。
 
 ## 一键分层排查（GUI）
 
 Linux 出口控制 GUI 的「一键排查」按钮触发 `POST /api/egress/diagnose`（严格空体），
-把 [诊断手册 3.3](diagnostics-runbook.md#33-候选失败控制器故障与自动策略停顿) 的手工
-故障矩阵自动化为一次并行固定电池：四个固定公共目标的系统路径 HEAD 探测（curl，
-`--proxy ''` 不走环境代理，各自 `--max-time 8s`，总预算约 15 秒）、每个自动策略候选的
+用一组固定的并行探测覆盖 [诊断手册 3.3](diagnostics-runbook.md#33-候选失败控制器故障与自动策略停顿)
+中的常见故障。它包含四个公共目标的系统路径 HEAD 探测（curl 使用 `--proxy ''`，每个
+`--max-time 8s`）、每个已配置策略候选的
 单节点 healthcheck（与测速按钮同一控制器路径），以及对 Tailnet 通道 `server:port` 的
 3 秒原始 TCP 连接（Tailnet 地址被路由排除在 TUN 之外，因此这是真正的绕行探测）。
 
@@ -170,7 +196,7 @@ Linux 出口控制 GUI 的「一键排查」按钮触发 `POST /api/egress/diagn
 | direct_foreign | connectivity-check.ubuntu.com | 本机直连外网（规则 DIRECT） |
 | egress_cn | www.baidu.com | 国内直连（GEOSITE,cn → DIRECT） |
 | egress_foreign | www.cloudflare.com | 真实出口链路（MATCH → 所选节点） |
-| egress_exit_ip | 1.1.1.1（无 DNS） | 同一出口链路的出口侧判别 |
+| egress_exit_ip | 1.1.1.1（无 DNS） | 对固定 IP 的出站 HTTPS 可达性 |
 | candidate_health | 各候选节点 | 控制器单节点 healthcheck（毫秒或失败） |
 | node_tcp | 仅 Tailnet 通道 server:port | 原始 TCP（ok/refused/timeout） |
 
@@ -180,19 +206,19 @@ Linux 出口控制 GUI 的「一键排查」按钮触发 `POST /api/egress/diagn
 
 | code | 触发条件 | 含义 |
 |---|---|---|
-| `egress_healthy` | 全部层成功 | 出口链路健康 |
+| `egress_healthy` | 四个 HTTP 探测成功，未发现候选探测失败 | 本轮探测目标可达 |
 | `local_internet_down` | direct_foreign 失败 | 本机直连外网故障，与节点无关 |
 | `controller_unreachable` | 任一候选探测遇控制器故障 | 控制器问题，绝不记为节点失败（同自动评估语义） |
 | `node_service_down` | 全候选失测 + Tailnet TCP 拒绝 | 节点服务疑似停机 |
 | `node_network_unreachable` | 全候选失测 + Tailnet TCP 超时/不可达 | 到节点的网络路径不通 |
-| `node_service_unresponsive` | 全候选失测 + Tailnet TCP 正常 + 链路（含 IP 直连）全失败 | 节点服务疑似挂起（端口在监听但不响应）或节点侧出口故障；与网络丢包（上一行）区分 |
-| `exit_dns_poisoned` | 候选失测 + 出口 IP 可达 + 域名层失败 | 疑似出口侧解析故障；高延迟劣化链路上解析超时也会形成同样组合，需结合各层耗时判断，勿仅凭此码定论 |
-| `egress_degraded` | 全部成功但 egress_foreign > 3000 ms | 中继路径劣化 |
+| `node_service_unresponsive` | 全候选失测，至少一个 Tailnet TCP 正常，固定 IP 探测失败 | 节点服务疑似挂起或节点侧出口故障 |
+| `exit_dns_poisoned` | 至少一个候选失测，固定 IP 可达，`egress_foreign` 失败 | 疑似出口侧解析故障；也需排查延迟与传输故障 |
+| `egress_degraded` | 四个 HTTP 探测成功，未发现候选探测失败，且 `egress_foreign` 超过 3000 ms | 境外 HTTPS 路径耗时偏高 |
 | `egress_anomaly` | 未命中上述组合的失败 | 转诊断手册 3.3 人工排查 |
 
 限制：探测目标为固定公共常量，不接受任何客户端输入；响应只含固定字段、取整毫秒与
-匿名节点 ID，不包含节点 IP、URL、原始 curl 输出或控制器错误文本；端点只读私有注册表、
-从不写入，也不改变 selector。单次探测成功只代表该次观察；该电池是 3.3 矩阵的快速分诊
+匿名节点 ID，不包含节点 IP、URL、原始 curl 输出或控制器错误文本。端点读取注册表与 selector，
+保留现有选择。单次探测成功只代表该次观察。这组探测是 3.3 矩阵的快速分诊
 子集，GUI 或面板本身不可达、需要系统性取证时，仍按
 [诊断手册 3.3](diagnostics-runbook.md#33-候选失败控制器故障与自动策略停顿) 人工排查。
 
@@ -232,8 +258,7 @@ CLI delay_test_failed 是统一安全码，不能仅据此区分两类故障。
 手动选择任何节点（含 `--defer`）都会暂停已启用的策略，且**不替换候选**；明确
 `auto resume` 后才继续。手动 PUT 结果不确定也先持久化暂停，再返回未知结果，
 保留原 desired 供后续只读核查，避免自动策略抢回。节点从缓存消失时挂起，恢复后才继续。
-没有全节点测速或负载均衡；备用深度上限为 8 个显式候选，新增通道/节点不会自动进入
-探测集合。
+自动策略的探测范围仅限最多 8 个显式候选。全量顺序测速使用独立的 `nmd source bench`。
 
 策略只控制本机 mihomo 选择器，不代表整机所有流量或 AI 业务可用。系统级服务账户
 仍无权读取 root 私有注册表，不放宽权限。事件写入 `auto_events`，GUI 展示实际节点、
@@ -295,6 +320,23 @@ active 分别代表保存的选择和实时控制器选择，不能把“保存�
 不证明出口身份或整机所有流量均经过该节点。无论结果如何，AI 业务始终为 not_tested。
 provider health check/delay 即使以后单独启用，也只能表示其测试目标的连通性。
 
+来源模式的出口身份校验失败时，`nmd verify` 在标准错误输出一条脱敏 JSON。
+`phase` 为 `before_probe` 表示探测前的读取，`after_probe` 表示探测后的回读和身份校验。
+错误记录由固定错误码、阶段和必要的探测退出码组成。
+
+| `error` | 含义 |
+| --- | --- |
+| `egress_probe_request_failed` | HTTPS 探测最多三次仍失败，`probe_exit_code` 是末次探测命令的退出码 |
+| `egress_probe_missing_ip` / `egress_probe_invalid_ip` | HTTPS 响应缺少 IP 或 IP 格式无效 |
+| `selected_source_egress_ip_mismatch` | 观察到的 IP 与当前来源配置的期望不符 |
+| `selection_changed_during_verification` | 两次 selector 读取的节点不同，本次无法确认出口身份 |
+| `controller_unavailable` / `controller_request_failed` | 无法取得可用的控制器响应，或请求被拒绝、响应超限 |
+| `manual_selector_required` / `active_node_unknown_or_pending_apply` | selector 结构异常，或实际选择不在已知且已部署的节点中 |
+
+只有探测命令失败时才重试。探测和回读同时失败时，日志保留回读错误和探测退出码。
+配置或控制器发生未分类的错误时，使用
+`source_operation_failed_check_private_config_and_controller` 并保留 `phase`。
+
 - 手工 Tailnet 来源：故障时显式选择另一节点，或启用自动切换由其接管；不能假定所有
   SOCKS5 VPS 都是 exit node。若要恢复某个来源的 Tailscale exit node，需另行确认它
   提供 exit-node 能力并人工操作。
@@ -309,14 +351,16 @@ GUI `/api/sources` 复用同一后端（GET，含所属用户可读名称，仅�
 - `/api/channels/rename`：严格 `{id, display_name}`，只更新显示元数据。
 - `/api/channels/refresh`：严格 `{id}`，仅订阅通道；复用 CLI `--confirm` 后端，对已存
   私有 URL 做一次真实 HTTPS 下载并重写缓存，无 fixture/force/apply 等附加参数。
-- `/api/egress/diagnose`：严格空体 `{}`（拒绝任何字段）；执行一次固定分层探测电池
-  （见下节），只读私有注册表并只向固定公共目标发探测，不写任何配置或选择。
+- `/api/egress/diagnose` 接受空 JSON 对象 `{}`，执行[固定分层探测](#一键分层排查gui)。
 - `/api/egress/select`、`/api/egress/delay`、`/api/auto`：显式选择、单节点测速与策略配置。
+- `/api/egress/apply` 接受 `{}` 或 `{node}`，要求同源 `Origin`。POST 受理后返回 202，由本机
+  系统授权执行部署。GET 读取最近一次状态，`applied: true` 表示配置已经通过部署验证。
 
 请求体仍为 ≤4096 字节的严格字段 JSON；不接受任意文件、命令、接口覆盖或 apply/force
 等附加参数。Host、Origin、Fetch-Site、固定路径和 macOS 平台拒绝均适用于新路由。公开响应不回显
 订阅 URL、server、用户名、密码、控制器密钥或原始错误；节点/通道名称仅 owner-local。
-`channel_management` 仅在配置了来源的 Linux GUI 为 true；`network_mutations` 仍为 false。
+`channel_management` 对应 Linux 通道操作。实际面板的 `/api/capabilities` 仅在图形部署入口
+可用时标记 `network_mutations: true`。
 配置保存权限不是系统网络设置授权；订阅刷新是对固定私有 URL 的单次显式动作，保存
 表单本身不触发下载、测速、切换、部署或自动策略。
 system GUI 无权读取 root 私有来源时仍显示未知，不放宽权限。
@@ -324,15 +368,13 @@ system GUI 无权读取 root 私有来源时仍显示未知，不放宽权限。
 ## 开发验收
 
 ```bash
-python3 -m unittest discover -s tests -p 'test_egress_sources.py' -v
+python3 scripts/check_architecture.py
 python3 -m unittest discover -s tests -p 'test_*.py' -v  # Linux CI 全套
-bash -n install.sh nmd fetch-assets.sh local-setup.sh vps-setup.sh
+(for script in install.sh fetch-assets.sh nmd local-setup.sh vps-setup.sh; do bash -n "$script" || exit; done)
 node --check web/app.js
 ```
 
-新增测试只使用私有临时目录、合成 YAML/JSON、HTTPS 传输替身和 127.0.0.1 mock 控制器。
+离线测试使用私有临时目录、合成 YAML/JSON、HTTPS 传输替身和 127.0.0.1 mock 控制器。
 覆盖来源 CRUD、选择/刷新边界、脱敏、权限、模板直连保护、显式手动控制、自动切换状态机、
-单节点测速和 GUI 受限写端点。
-本次 Mac 不安装 NMD、不提权、不改真实 VPN/Tailscale/Clash/路由/DNS/系统服务/网络权限
-或持久凭据，不访问真实订阅，不做外网测速。systemd、真实核心配置/协议、TUN、服务
-生命周期和真实出口/AI 业务仍需在另行授权环境验收；离线 CI 不是这类实机证明。
+单节点测速、顺序测速和 GUI 受限操作端点。systemd、核心协议、TUN、服务生命周期与实际出口
+需在另行授权的主机上验收。

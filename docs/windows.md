@@ -10,7 +10,7 @@ NMD 在这里做只读监控和诊断：当前用户的 CLI、SQLite 历史，�
 
 ## Clash Verge Rev 配置校验（规划）
 
-与 Clash Verge Rev 共同使用时，NMD 只做监控（monitor）和诊断（diagnostics），流量由 Clash Verge Rev 管理。后续以只读方式校验它的配置，确认当前方案能跑通，并把结果和时间戳记在 NMD 自己的状态里。不调用 external-controller，不修改它的配置。设计和验收标准见 [跨平台分工](platforms.md)。本 PR 不实现校验器。
+配置校验仍在规划中。设计、external-controller 边界和验收标准见 [跨平台分工](platforms.md#clash-verge-rev-配置校验规划)。
 
 ## Python 与智能应用控制
 
@@ -52,13 +52,15 @@ python -m venv --without-pip .venv
 
 ## 执行策略与权限
 
-用户安装和计划任务都不需要管理员。执行策略用这一次进程的 Bypass，不改机器策略：
+以当前普通用户运行安装和计划任务。可用 Windows PowerShell 5.1 的 `powershell.exe`，
+或已安装的 PowerShell 7 的 `pwsh`。下面的 `Bypass` 只作用于这次启动的 PowerShell 进程。
 
 ```powershell
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-仓库里的 `nmd.ps1` 同样带这一次的 Bypass。安装后的 `nmd.cmd` 也只对自己启动的 PowerShell 使用 Bypass。
+源码的 `nmd.cmd` 与安装后的 `nmd.cmd` 都会带上该选项。直接执行 `nmd.ps1` 时，可在启动它的
+PowerShell 命令行显式传入该选项。
 
 ## 安装、运行、卸载
 
@@ -66,7 +68,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 ```powershell
 cd D:\Projects\network-monitor-and-diagnostics
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 安装会另克隆一份管理代码，写入当前用户的命令目录，并登记计划任务。它不启动任务，也不加登录触发。
@@ -83,6 +85,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 
 ```powershell
 nmd version
+nmd update --check          # 获取远端更新信息
+nmd update                  # 快进管理代码，采集任务仍按原状态运行
 nmd monitor enable          # 只加登录触发，不立即采集
 nmd monitor start           # 启动采集
 nmd monitor service-status
@@ -92,10 +96,11 @@ nmd gui                     # 127.0.0.1:8765；「设置与帮助」可编辑监
 nmd monitor stop
 nmd monitor disable         # 去掉登录触发，不停止正在运行的采集
 nmd monitor uninstall       # 删除计划任务；保留配置、日志与历史
-nmd uninstall               # 再去掉 nmd.cmd 和用户 PATH 中的命令目录；保留代码、配置与历史
+nmd uninstall               # 删除任务及所属命令入口，清理对应的用户 PATH 条目
 ```
 
 `install`、`enable`、`start` 是分开的。重新安装会保留已有触发器。计划任务的说明里带有本安装的路径；说明对不上的任务不会被修改。
+两种卸载都保留代码、配置、日志和历史。更新代码后如需让已运行的采集器加载新版本，显式运行 `nmd monitor restart`。
 
 隐私边界是用户配置文件的 ACL。这不是 POSIX 的 `0700`。同一用户下的其他程序不在这条边界里。
 
@@ -103,18 +108,18 @@ nmd uninstall               # 再去掉 nmd.cmd 和用户 PATH 中的命令目�
 
 ## 在 Town 上核对
 
-仓库若已在 `D:\Projects\network-monitor-and-diagnostics`，用下面的命令看解释器、能力和一次前台采集。安装前的命令都走仓库里的 `nmd.ps1`。
+仓库若已在 `D:\Projects\network-monitor-and-diagnostics`，用下面的命令看解释器、能力和一次前台采集。源码的 `nmd.cmd` 会调用同目录的 `nmd.ps1`。
 
 ```powershell
 cd D:\Projects\network-monitor-and-diagnostics
 python -c "import sys; print(sys.version); print(sys.executable)"
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\nmd.ps1 machine capabilities
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\nmd.ps1 monitor status --dry-run
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\nmd.ps1 monitor config-check --config .\examples\monitor-local.json
+.\nmd.cmd machine capabilities
+.\nmd.cmd monitor status --dry-run
+.\nmd.cmd monitor config-check --config .\examples\monitor-local.json
 $state = Join-Path $env:LOCALAPPDATA 'nmd-monitor-preview'
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\nmd.ps1 monitor run --config .\examples\monitor-local.json --state-dir $state --once
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\nmd.ps1 monitor status --state-dir $state
-pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+.\nmd.cmd monitor run --config .\examples\monitor-local.json --state-dir $state --once
+.\nmd.cmd monitor status --state-dir $state
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 打开新终端后再核对已安装的命令：

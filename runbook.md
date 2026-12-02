@@ -4,8 +4,9 @@
 故障排查与出口切换的操作者决策树（按只读观察/配置保存/显式网络修改/回滚分类）见
 [诊断与切换运维 Runbook](docs/diagnostics-runbook.md)。
 可选[多出口来源管理](docs/egress-sources.md)在已记录 scope 的 configDir/egress 中保留
-私有来源与缓存，通过 CLI 显式管理；订阅只导入节点，不接管本机配置。GUI 提供本机出口
-切换、单节点测速、自动模式以及通道添加/重命名；订阅刷新、连接定义更新/删除与部署仍只在 CLI 中显式执行。
+私有来源与缓存。订阅只导入节点。Linux 面板可添加或重命名通道、显式刷新订阅、切换出口、
+单节点测速及编辑自动策略。修改连接定义、删除通道和顺序测速通过 CLI 执行。Linux 个人安装
+可通过 [图形授权](docs/egress-sources.md#从面板应用配置) 发起部署。
 未启用来源时，兼容原来的 VPS SOCKS5 `203.0.113.20:1080` 与 `NMD_VPS_PUB` 注入。
 
 ## 管理安装与 monitor 范围
@@ -152,7 +153,8 @@ Actions 日志或产物中的旧值；公开前需要单独处理这些表面。
 | `install` / `monitor install` | 安装当前 scope 的 monitor 单元，不自动启动/启用，不部署网络 |
 | `update --check` | fetch origin/main，显示更新；不改 checkout 或运行配置 |
 | `update` | 拒绝脏目录/分叉 → fetch → 临时候选代码语法校验 → Git 快进；不下载资产、不 apply、不重启 |
-| `apply` / `refresh` | 显式下载缺少的代理资产、部署当前网络版本并验证，不拉取远端 |
+| `apply` / `refresh` | 补齐 checkout 资产，用现有核心部署配置和 DNS，再运行 `verify`。续接已有首次部署标记时会完成启动和自启 |
+| `mihomo-update` / `geo-update` | 前者校验并替换核心，成功后接着更新地理数据。后者单独校验并替换地理数据。见 [mihomo 核心更新](#mihomo-核心更新) |
 | `version` | 管理安装的完整 Git 提交号 |
 | `status` | 安装 scope、目录、远端、提交、网络待应用状态及服务/Tailscale/DNS/路由 |
 | `install-cli` | 修复已记录安装的命令链接；个人范围按需注册 PATH |
@@ -161,8 +163,8 @@ Actions 日志或产物中的旧值；公开前需要单独处理这些表面。
 | `start` / `restart` | 校验已部署配置后启动/重启 mihomo；不切换 exit node 或自启 |
 | `stop` | 停止 mihomo、清 DNS 缓存并确认 TUN 消失；保留 Tailscale |
 | `enable` / `disable` | 仅更改 mihomo 开机自启 |
-| `logs` | 最近 50 条 mihomo 日志；实时日志为 `journalctl -u mihomo -f` |
-| `setup` | 兼容网络部署命令，只部署系统文件，不启动；与新版 install 的 monitor 安装不同 |
+| `logs` | 旧单 VPS 模式显示最近 50 条 mihomo 日志。来源模式用 `nmd source status` 查看脱敏状态 |
+| `setup` | 无运行配置时用 checkout 里的资产安装核心和部署配置。采集单元由 `nmd monitor install` 管理 |
 | `cutover` | 检查 VPS → 清除 exit node → 应用、启动并自启 mihomo → 验证 |
 | `rollback` | 停止 mihomo 并取消自启，显式选择 VPS exit node，仍依赖 VPS |
 | `test-stop` | 临时停止 mihomo 检查 Tailscale，退出时尝试恢复原状态 |
@@ -195,21 +197,26 @@ Git 是版本记录；安装 checkout 的 `.git/config` 中 `nmd` 段记录 home
 
 ### mihomo 核心更新
 
-Linux 本机和 VPS 默认安装 MetaCubeX/mihomo 的 GitHub Releases `latest`（该接口不含预发布）。
-仓库不写死版本号。一次安装要固定标签时设置 `NMD_MIHOMO_VERSION=vX.Y.Z`，这个值只作用于当次命令，不写回仓库。
-无法解析出 `vX.Y.Z` 时安装停止，不猜测下一个地址。地理数据仍单独取 `meta-rules-dat` 的 `latest`。
-macOS 实验路径的 Darwin 二进制仍固定版本并核对 SHA-256，不走这条 latest 策略。
+Linux 本机和 VPS 默认取 MetaCubeX/mihomo 的 GitHub Releases `latest`。要指定某次使用的
+`vX.Y.Z` 标签，在实际下载进程的环境中设置 `NMD_MIHOMO_VERSION`。经过 `sudo` 时应确认变量
+传到提权后的进程。地理数据取 `meta-rules-dat` 的 `latest`。macOS 实验路径使用独立固定版本的
+Darwin 二进制，见 [macOS 使用说明](docs/macos.md#新机器实验性常驻守护)。
 
-本机已有 `/usr/bin/mihomo` 时，`nmd apply` 不替换它。升级核心和地理数据是两条命令，都先下载并核对 SHA-256，核对失败不碰服务。通过后才停掉正在运行的 mihomo、更换文件、再启动：
+| 目的 | 入口与效果 |
+| --- | --- |
+| 部署当前配置 | Linux 本机 `nmd apply` 使用 checkout 里的 `geoip.metadb` 与 `GeoSite.dat` 覆盖部署目录中的副本，并保留已有核心。资产缺失时由 `fetch-assets.sh` 下载 deb 与两份数据；此下载流程没有 SHA-256 校验 |
+| 升级核心和地理数据 | `nmd mihomo-update` 先按发布资产的 SHA-256 校验官方 gz，再替换核心。核心阶段成功后自动执行地理数据更新。Linux 本机使用不带 `-v3` 后缀的 `mihomo-linux-<arch>-<tag>.gz`，路径为 `/usr/bin/mihomo`。VPS 使用 `/usr/local/bin/mihomo`，amd64 且 CPU 有 avx2 时选 `-v3` |
+| 仅更新地理数据 | `nmd geo-update` 按发布附带的 `.sha256sum` 校验 `geoip.metadb` 与 `geosite.dat`，分别安装为 `/etc/mihomo/geoip.metadb` 与 `/etc/mihomo/GeoSite.dat` |
 
-```bash
-nmd mihomo-update
-nmd geo-update
-```
+两个更新命令都需要系统权限。每一阶段在下载和校验通过后才停止正在运行的 mihomo，替换文件，
+然后重启服务。原先停止的服务保持停止。替换后启动失败时，脚本尽力恢复该阶段已有的文件并再尝试
+启动。核心已更新而地理数据阶段失败时，整条命令返回失败，核心保留新版本；修复报错后可单独重试
+`nmd geo-update`。两条更新命令写入系统目录，后续 `nmd apply` 仍会从 checkout 复制地理数据。
 
-`mihomo-update` 只更换 `/usr/bin/mihomo`（官方 `mihomo-linux-<arch>-<tag>.gz`，与 deb 同一条构建，不带 v3 后缀）。`geo-update` 只更换 `/etc/mihomo/geoip.metadb` 和 `GeoSite.dat`，摘要来自 `meta-rules-dat` 旁边的 `.sha256sum`。服务原先是停着的，换完保持停止。首次缺少核心时，显式网络部署才会安装 checkout 里已经下载的 deb。
-
-VPS 由那台机器自己执行 `vps-setup.sh`。成功后命令在 `/usr/local/bin/vps-setup`。`sudo vps-setup` 按同一顺序更新核心，并重写 `1080` 配置和看门狗；核心资产在 amd64 且 CPU 有 avx2 时用 `-v3` 构建。`sudo vps-setup geo` 只更新地理数据，不更换二进制、不改配置。家里的 `nmd` 不登录 VPS。校验失败时不停止服务；已经停过并换过文件之后失败，则退回替换前的文件和服务状态。
+VPS 安装在该机器上执行。运行仓库的 `vps-setup.sh` 完成部署后，`sudo vps-setup` 仍用于完整安装，
+包括重写 1080 配置及看门狗。它还安装 `/usr/local/bin/nmd`，供 `sudo nmd mihomo-update` 和
+`sudo nmd geo-update` 使用。旧安装的 `sudo vps-setup geo` 仍是地理数据更新入口。Linux 本机的
+管理命令只作用于本机，VPS 的升级需登录该 VPS 执行。
 
 以下系统文件只属于显式网络部署，不由 monitor install / uninstall 管理：
 
@@ -236,8 +243,8 @@ VPS 由那台机器自己执行 `vps-setup.sh`。成功后命令在 `/usr/local/
 4. resolved 的 `~tailscale.com ~tailscale.io` 比 TUN 的 `~.` 更具体；使用
    `223.5.5.5` / `119.29.29.29`。这两个 DNS IP 同时排除 TUN，避免 mihomo
    挂起时登录域名查询仍被劫持。公共 DNS 与物理网络本身必须可达。
-5. 官方控制/登录网段 `198.51.100.0/24`、日志网段 `203.0.113.0/24` 及其
-   IPv6 网段也排除 TUN。DERP IP 会变化，tailscaled 的标记路由覆盖其传输。
+5. 模板保留 `route-exclude-address` 和直连规则中的测试网段 `198.51.100.0/24`、
+   `203.0.113.0/24` 作为文档占位。DERP IP 会变化，tailscaled 的标记路由保护其传输。
 6. MagicDNS 由 tailscaled 独立管理。mihomo 停止时仍可解析尾网设备名。
    exit node 必须为空，否则停止分流后整机仍会依赖 VPS。
 
@@ -245,7 +252,7 @@ VPS 由那台机器自己执行 `vps-setup.sh`。成功后命令在 `/usr/local/
 配置字段依据：[mihomo TUN](https://wiki.metacubex.one/config/inbound/tun/) 和
 [DNS](https://wiki.metacubex.one/config/dns/) 文档；resolved 域路由语义见本机
 `man resolved.conf` / `man systemd-resolved.service`。
-若以后更换 DNS、VPS 或 Tailscale 官方地址段，应同步修改排除项并重新验证。
+若更换实际 DNS 或 VPS 地址，应核对新地址的绕行规则并重新验证。
 
 ## 故障处理与验收
 
@@ -294,7 +301,8 @@ sudo systemctl kill --kill-whom=main --signal=SIGCONT mihomo
 ## 仓库验证
 
 ```bash
-for script in install.sh nmd local-setup.sh vps-setup.sh; do bash -n "$script"; done
+python3 scripts/check_architecture.py
+(for script in install.sh fetch-assets.sh nmd local-setup.sh vps-setup.sh; do bash -n "$script" || exit; done)
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
@@ -325,14 +333,23 @@ DNS 集成或 TUN 崩溃清理。
 - VPS 1080 仅绑定尾网地址；ACL 与 VPS 部署继续由原有 `vps-setup.sh` 管理。
 
 
-## 部署恢复（更新）
+## 首次部署与续接
 
-- 首次部署完成凭据与 config.yaml 分离：`.initial-deploy-pending` 存在时重试必须恢复启动、自启和必要验证。
-- 标记只在全部步骤成功后删除；失败时先修复报错，再显式运行 `nmd apply`；install/update 不会续接网络部署。
-- 没有标记的已有停机安装继续保留停机状态；历史版本半安装请确认意图后手动 start / enable。
+1. 新网关先准备已登录的 Tailscale、可用的出口和私有配置。旧模式按 [本机端点配置](#旧-vps-端点的本机配置)
+   准备两个地址；来源模式按 [出口通道](docs/egress-sources.md#最小操作闭环) 准备并选择节点。
+2. 当没有 `/etc/mihomo/config.yaml` 时，先在管理 checkout 运行 `bash ./fetch-assets.sh`，再运行
+   该安装的 `nmd setup`。`setup` 在缺少 `/usr/bin/mihomo` 时安装已下载的 deb，并部署配置和 DNS。
+   若系统已有配置，先确认它的归属与核心是否可执行，再使用 `nmd apply` 部署。核心缺失时须先安装核心。
+3. 确认未启用 Tailscale exit node 后，显式 `nmd start`，按需要 `nmd enable`，然后 `nmd verify`。
+   旧单 VPS 模式若需从 exit node 一次迁移到 mihomo，用 `nmd cutover`。
+
+底层 `local-setup.sh deploy` 的首次安装分支会在安装系统包前创建 `.initial-deploy-pending`。
+已有该标记时，修复报错后再运行 `nmd apply`，会继续完成 DNS、服务就绪、开机自启及必要验证，
+成功后删除标记。没有标记时 `apply` 保留原启停状态；历史半安装应确认操作意图后再显式启停。
+
 - 真实设备的名称、接口、DNS、路由与出口观测由操作者在获授权环境中核验，保存在仓库外的私有运维记录中；公开验收说明只保留通用步骤与合成样例。
 - VPS 安装失败会尝试恢复旧文件和服务状态；这是尽力恢复，并非 systemd / 文件系统原子事务。恢复失败时不删除备份，按错误输出中的私有目录恢复旧文件并检查服务后再手动清理。主机崩溃、断电和 SIGKILL 不受 shell trap 保护。
 - 实机验收仍需确认 systemd 启停、自启、TUN、DNS、直连隔离、VPS 重启后 1080 仅绑定 tailnet，以及故障恢复后旧代理可用。
 
 - VPS 安装器拒绝覆盖符号链接、masked unit 和非普通文件；请先人工确认这些路径的管理意图。
-- 离线 CI 仅运行 `test_*.py`、shell 语法和 Python 编译检查，不运行真实网络故障演练。
+- [离线 CI](.github/workflows/offline-tests.yml) 覆盖架构、语法、各平台单元测试、桌面壳检查及 Chromium 合成页面。实机网络故障演练需要另行授权。

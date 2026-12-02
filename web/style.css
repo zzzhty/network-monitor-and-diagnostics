@@ -99,8 +99,10 @@ button:focus-visible{outline:2px solid var(--accent-300);outline-offset:3px}
 .node-row.active .node-dot{color:var(--accent-300)}
 .node-name{font-weight:600;overflow-wrap:anywhere}
 .node-id{color:var(--ink-300);font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}
-.delay-btn,.auto-actions button{background:var(--bg-raised);border:var(--border-size-1) solid var(--border-plain);color:var(--ink-700);border-radius:6px;padding:var(--size-px-1) 12px;cursor:pointer;font:inherit}
-.delay-btn:disabled{opacity:.5;cursor:default}
+.delay-btn,.deployment-btn,.auto-actions button{background:var(--bg-raised);border:var(--border-size-1) solid var(--border-plain);color:var(--ink-700);border-radius:6px;padding:var(--size-px-1) 12px;cursor:pointer;font:inherit}
+.delay-btn:disabled,.deployment-btn:disabled{opacity:.5;cursor:default}
+.deployment-btn{white-space:nowrap}
+@media(max-width:840px){.node-row.with-deployment{flex-wrap:wrap}.node-row.with-deployment .node-select{flex-basis:100%}}
 .auto-actions>button:disabled{display:none}
 .auto-actions{display:flex;flex-wrap:wrap;gap:var(--size-px-2);margin:10px 0}
 .delay-result{min-width:70px;display:inline-flex;align-items:center;justify-content:flex-end;gap:4px;text-align:right;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink-300)}

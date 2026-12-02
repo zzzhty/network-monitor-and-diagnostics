@@ -78,13 +78,16 @@ usage() {
   restart      校验已部署配置并重启
   enable       开机自启（不立即启动）
   disable      取消开机自启（不立即停止）
-  setup        首次安装资产与管理配置；不启动 mihomo
-  mihomo-update  下载 mihomo、核对 SHA-256，通过后停服务、更换二进制、再启动
-  geo-update   只下载并核对 geoip.metadb 与 GeoSite.dat，通过后停服务、更换、再启动
-  apply        先校验，再部署配置和 DNS 保护；保持原来的启停状态
+  setup        首次安装资产与管理配置；不启动 mihomo。已有配置时用 apply
+  apply        部署当前配置和 DNS，并把 checkout 里的地理数据装进 /etc/mihomo。不更换已有的 /usr/bin/mihomo。保持原来的启停状态
+  mihomo-update  只升级本机 /usr/bin/mihomo。核对 SHA-256 通过后才停服务、更换、再启动，然后自动执行 geo-update。不改配置
+  geo-update   只核对并升级 geoip.metadb 与 GeoSite.dat。不更换 mihomo。也可以单独运行
   cutover      检查 VPS 后关闭 exit node，应用并启动分流、设为自启
   rollback     停止分流并取消自启，显式恢复 VPS exit node（仍依赖 VPS）
   test-stop    临时停机验证 Tailscale 连通性，结束时恢复原来的启停状态
+nmd update 只快进代码，不在本脚本里。apply 不升级已有核心。
+mihomo-update 核对并更换核心后自动执行 geo-update。单独更新地理数据用 geo-update。
+VPS 上的命令也是 nmd mihomo-update 和 nmd geo-update。sudo vps-setup 仍是完整安装。家里的 nmd 不登录 VPS。
 修改系统的命令自动调用 sudo；verify/test-stop 会发起网络探测。
 HELP
 }
@@ -346,6 +349,7 @@ tailscale_checks() {
 
 verify() {
   local failed=0 egress baidu fip attempt before
+  local trace_error_option=-S probe_exit_code=0
   if [[ ${1:-} == running ]] && ! systemctl is-active --quiet mihomo; then
     echo "FAIL 首次部署必须运行 mihomo" >&2
     return 1
@@ -363,20 +367,25 @@ verify() {
   if systemctl is-active --quiet mihomo; then
     if source_mode; then
       before=$(source_backend current) || return 1
+      trace_error_option=--no-show-error
     fi
     # 刚重启后 VPS 拨号有短暂预热期（context deadline exceeded）；有界重试只容忍
     # 该瞬态，接受标准不变：curl 成功但出口不符时不重试，直接判 FAIL。
     for attempt in 1 2 3; do
-      if egress=$(curl --noproxy '*' --connect-timeout 4 --max-time 15 -fsS \
+      if egress=$(curl --noproxy '*' --connect-timeout 4 --max-time 15 -fs "$trace_error_option" \
         https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^ip=//p'); then
+        probe_exit_code=0
         break
+      else
+        probe_exit_code=$?
       fi
       egress=
       if (( attempt < 3 )); then sleep 2; fi
     done
     [[ -n $egress ]] || failed=1
     if source_mode; then
-      source_backend verify --before "$before" --observed "$egress" || failed=1
+      source_backend verify --before "$before" --observed="$egress" \
+        --probe-exit-code "$probe_exit_code" || failed=1
     elif [[ $egress == "$VPS_PUB" ]]; then
       echo "PASS VPS 出口 $egress"
     else
@@ -572,14 +581,14 @@ update_mihomo_binary() {
   esac
   stage=$(mktemp -d)
   stage=$(cd "$stage" && pwd -P)
-  trap 'rm -rf -- "$stage"' RETURN
+  trap '[[ -n ${stage:-} ]] && rm -rf -- "$stage"; trap - RETURN' RETURN
   body=$(mihomo_release_body)
   tag=$(mihomo_tag_from_body "$body")
   name="mihomo-linux-${arch}-${tag}.gz"
   digest=$(mihomo_digest_for "$body" "$name")
   curl --connect-timeout 10 --max-time 180 -fsSL -o "$stage/mihomo.gz" \
     "https://github.com/MetaCubeX/mihomo/releases/download/${tag}/${name}"
-  check_sha256 "$digest" "$stage/mihomo.gz"
+  check_sha256 "$digest" "$stage/mihomo.gz" || return 1
   gunzip "$stage/mihomo.gz"
   chmod 755 "$stage/mihomo"
   refuse_special_file "$MIHOMO"
@@ -605,13 +614,13 @@ update_geo_data() {
   require_sha256sum
   stage=$(mktemp -d)
   stage=$(cd "$stage" && pwd -P)
-  trap 'rm -rf -- "$stage"' RETURN
+  trap '[[ -n ${stage:-} ]] && rm -rf -- "$stage"; trap - RETURN' RETURN
   for name in geoip.metadb geosite.dat; do
     base=https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest
     curl --connect-timeout 10 --max-time 180 -fsSL -o "$stage/$name" "$base/$name"
     curl --connect-timeout 10 --max-time 30 -fsSL -o "$stage/$name.sha256sum" "$base/$name.sha256sum"
     digest=$(checksum_digest "$stage/$name.sha256sum" "$name")
-    check_sha256 "$digest" "$stage/$name"
+    check_sha256 "$digest" "$stage/$name" || return 1
   done
   refuse_special_file "$CONFIG_DIR/geoip.metadb" "$CONFIG_DIR/GeoSite.dat"
   [[ ! -f $CONFIG_DIR/geoip.metadb ]] || cp -p "$CONFIG_DIR/geoip.metadb" "$stage/old-geoip.metadb"
@@ -685,7 +694,10 @@ main() {
       activate_dns
       echo '安装完成；使用 cutover 检查 VPS 并启动分流。'
       ;;
-    mihomo-update) update_mihomo_binary ;;
+    mihomo-update)
+      update_mihomo_binary
+      update_geo_data
+      ;;
     geo-update) update_geo_data ;;
     apply) apply_config ;;
     deploy)

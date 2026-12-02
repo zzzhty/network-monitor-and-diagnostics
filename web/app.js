@@ -19,6 +19,7 @@
   let pendingChannel = false, pendingPolicy = false, candidateDrafts = null, diagnoseReport = null, pendingDiagnose = false;
   let configState = null, configLoading = false, pendingConfig = false, daemonStatus = null;
   let exitState = null, pendingExit = false, exitEpoch = 0;
+  let deployment = null, pendingDeployment = false, deploymentEpoch = 0, deploymentNotice = '';
   const $ = id => document.getElementById(id);
   const make = (tag, value, cls) => {
     const el = document.createElement(tag);
@@ -97,6 +98,9 @@
   }
   const controlsEnabled = () => capabilities?.platform === 'linux' && capabilities?.local_egress_control === true && snapshot?.collector?.data_origin !== 'demo';
   const channelManagementEnabled = () => controlsEnabled() && capabilities?.channel_management === true;
+  const deploymentEnabled = () => controlsEnabled() && capabilities?.network_mutations === true;
+  const deploymentBusy = () => pendingDeployment || deployment?.status === 'running';
+  const deploymentReady = () => deploymentEnabled() && deployment !== null && !deploymentBusy() && !pendingSelect;
   // Monitor-config editing is the macOS write path; demo stays fully read-only.
   const configManagementEnabled = () => capabilities?.config_management === true && snapshot?.collector?.data_origin !== 'demo';
   const exitReady = () => capabilities?.daemon === true && !!exitState && !exitState.unsupported
@@ -217,9 +221,15 @@
   }
   const controlErrors = {
     read_only: '此环境仅支持只读诊断；出口控制不可用。', invalid_body: '输入无效或过长，请检查字段。',
-    node_not_found: '节点不存在，可能已随订阅刷新变化。', node_not_deployed_apply_first: '节点未部署，请先运行 nmd apply。',
+    node_not_found: '节点不存在，可能已随订阅刷新变化。', node_not_deployed_apply_first: '节点未部署。请先应用配置。',
     selection_outcome_unknown_read_status_before_retry: '切换结果不确定，已停止重试；请刷新查看当前出口。',
     delay_test_failed: '测速失败或该节点当前不可达。', source_operation_busy: '操作冲突，请稍后重试。',
+    deployment_busy: '已有部署或管理操作正在运行，请稍后重试。',
+    deployment_authorization_incomplete: '图形授权或系统命令未完成。请检查本机授权窗口，或在终端运行 nmd apply 查看原因。',
+    deployment_authorization_unavailable: '系统图形授权不可用，请在终端运行 nmd apply。',
+    deployment_unavailable: '当前安装无法从面板部署，请在终端运行 nmd apply。',
+    deployment_failed: '部署未完成或验证失败。请查看网关状态，确认后再重试。',
+    deployment_selection_failed: '配置已应用，切换未确认。请核对当前出口。',
     auto_not_configured: '自动切换尚未配置。', auto_legacy_payload_removed: '旧版主备参数已移除；请使用候选列表配置或更新候选。',
     invalid_channel_name: '显示名称须为 1–128 个字符，不能含控制字符。', source_already_exists: '通道 ID 已存在，请使用另一个 ID。',
     invalid_source_id: '通道 ID 需以小写字母开头，只含小写字母、数字和短横线，最长 32 字符。',
@@ -579,6 +589,17 @@
     renderChannels();
     const nodes = Array.isArray(sources?.nodes) ? sources.nodes : [];
     const displayOf = id => { const node = nodes.find(item => item.id === id); return node?.display || id; };
+    const canDeploy = deploymentEnabled();
+    $('egress-deployment').hidden = !canDeploy;
+    $('egress-apply').disabled = !deploymentReady();
+    let deploymentStatus = deploymentNotice;
+    if (deploymentBusy()) deploymentStatus = '正在应用配置，请留意本机系统授权窗口。';
+    else if (!deploymentStatus && deployment?.status === 'succeeded') {
+      deploymentStatus = deployment.node ? `配置已应用，已切换到 ${displayOf(deployment.node)} 并读回确认。` : '配置已应用并通过验证。';
+    } else if (!deploymentStatus && deployment?.status === 'failed') {
+      deploymentStatus = controlErrors[deployment.error] || controlErrors.deployment_failed;
+    } else if (!deploymentStatus && !deployment) deploymentStatus = '暂时无法读取部署状态。';
+    text('egress-deployment-status', deploymentStatus);
     text('egress-active', sources?.controller === 'observed' && sources?.active ? `当前出口：${displayOf(sources.active)}` : '当前出口未知或尚未应用来源配置');
     $('egress-sources').replaceChildren();
     for (const source of (sources?.sources || []).slice(0, 32)) {
@@ -607,9 +628,9 @@
       group.append(make('h2', `${channelLabel(source)} · ${connectionLabel(source.kind)} · ${source.node_count} 个节点`));
       for (const node of nodes.filter(item => item.source === source.id)) {
         const active = sources.active === node.id;
-        const row = make('div', undefined, 'node-row' + (active ? ' active' : ''));
+        const row = make('div', undefined, 'node-row' + (active ? ' active' : '') + (canDeploy ? ' with-deployment' : ''));
         const select = make('button', undefined, 'node-select');
-        select.type = 'button'; select.dataset.node = node.id; select.disabled = pendingSelect || !canControl;
+        select.type = 'button'; select.dataset.node = node.id; select.disabled = pendingSelect || deploymentBusy() || !canControl;
         const dot = make('span', undefined, 'node-dot');
         dot.append(statusIcon(active ? 'dot-filled' : 'dot-hollow'));
         select.append(dot, make('span', node.display || node.id, 'node-name'), make('span', node.id, 'node-id'));
@@ -623,7 +644,14 @@
           mark.classList.add('delay-fail-mark');
           result.prepend(mark);
         }
-        row.append(select, delay, result);
+        row.append(select);
+        if (canDeploy) {
+          const apply = make('button', '应用并切换', 'deployment-btn');
+          apply.type = 'button'; apply.dataset.applyNode = node.id; apply.disabled = !deploymentReady();
+          apply.setAttribute('aria-label', `应用并切换到 ${displayOf(node.id)}`);
+          row.append(apply);
+        }
+        row.append(delay, result);
         group.append(row);
       }
       $('egress-node-list').append(group);
@@ -773,6 +801,18 @@
         return Promise.all([statusFetch, exitFetch]);
       })
       .catch(() => { capabilities = null; });
+    const deploymentRequest = capabilityRequest.then(async () => {
+      if (!deploymentEnabled() || pendingDeployment) return;
+      const epoch = deploymentEpoch;
+      let state = null;
+      try {
+        const response = await fetch('/api/egress/apply', { signal: abort.signal, cache: 'no-store', credentials: 'same-origin' });
+        if (response.ok) state = await response.json();
+      } catch { /* Wait for the next refresh to observe a result. */ }
+      if (epoch !== deploymentEpoch) return;
+      deployment = state?.schema_version === 1 ? state : null;
+      if (deployment && deployment.status !== 'idle') deploymentNotice = '';
+    });
     const sourceRequest = fetch('/api/sources', { signal: abort.signal, cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } })
       .then(response => response.ok ? response.json() : null)
       .then(value => { sources = value?.schema_version === 1 && Array.isArray(value.sources) ? value : null; })
@@ -784,7 +824,7 @@
       if (!valid(data)) throw new Error('invalid_snapshot');
       snapshot = data; failure = null;
     } catch (error) { failure = error.name === 'AbortError' ? '读取快照超时。' : '无法读取有效监控快照。'; }
-    finally { await Promise.all([sourceRequest, capabilityRequest]); clearTimeout(timeout); busy = false; $('refresh').disabled = false; render(); }
+    finally { await Promise.all([sourceRequest, deploymentRequest]); clearTimeout(timeout); busy = false; $('refresh').disabled = false; render(); }
   }
   const titles = { overview: '网络概览', probes: '探测明细', incidents: '事件记录', egress: '出口节点', help: '设置与帮助' };
   document.querySelectorAll('[data-page]').forEach(button => button.addEventListener('click', () => {
@@ -797,10 +837,13 @@
     if (button.dataset.page === 'help' && configState && !configState.dirty) loadConfig(true);
   }));
   async function controlSelect(id) {
-    if (pendingSelect) return;
+    if (pendingSelect || deploymentBusy()) return;
     pendingSelect = true; note('正在切换出口…'); render();
     try { await postJSON('/api/egress/select', { node: id }); note('已切换并读回确认。'); }
-    catch (error) { note(controlErrors[error.message] || '切换失败。'); }
+    catch (error) {
+      note(error.message === 'node_not_deployed_apply_first' && !deploymentEnabled()
+        ? '节点未部署，请先运行 nmd apply。' : controlErrors[error.message] || '切换失败。');
+    }
     finally { pendingSelect = false; await refresh(); }
   }
   async function controlDelay(id) {
@@ -810,7 +853,27 @@
     catch { delayResults.set(id, false); }
     finally { pendingDelay.delete(id); render(); }
   }
+  async function controlDeployment(node = null) {
+    if (!deploymentReady()) return;
+    deploymentEpoch += 1;
+    pendingDeployment = true;
+    deploymentNotice = '';
+    render();
+    try {
+      deployment = await postJSON('/api/egress/apply', node ? { node } : {}, 8000, deploymentEnabled);
+    } catch (error) {
+      deployment = null;
+      deploymentNotice = controlErrors[error.message] || '提交结果未知。刷新后查看部署状态。';
+    } finally {
+      pendingDeployment = false;
+      render();
+      await refresh();
+    }
+  }
+  $('egress-apply').addEventListener('click', () => controlDeployment());
   $('egress-node-list').addEventListener('click', event => {
+    const apply = event.target.closest('[data-apply-node]');
+    if (apply) { controlDeployment(apply.dataset.applyNode); return; }
     const delay = event.target.closest('.delay-btn');
     if (delay) { controlDelay(delay.dataset.node); return; }
     const select = event.target.closest('.node-select');
@@ -857,7 +920,9 @@
     pendingRefresh.add(id); text('channel-action-note', '正在更新订阅…'); renderChannels();
     try {
       await postJSON('/api/channels/refresh', { id }, 30000);
-      text('channel-action-note', '已更新订阅并重写节点缓存；列表稍后自动刷新，部署仍需 nmd apply。');
+      text('channel-action-note', deploymentEnabled()
+        ? '已更新订阅并重写节点缓存。需要部署时，点击「应用配置」。'
+        : '已更新订阅并重写节点缓存。需要部署时，在终端运行 nmd apply。');
     } catch (error) { text('channel-action-note', controlErrors[error.message] || '更新订阅失败。'); }
     finally { pendingRefresh.delete(id); await refresh(); }
   }

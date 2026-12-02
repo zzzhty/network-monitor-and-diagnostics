@@ -479,12 +479,24 @@ class ControllerTests(LocalControllerFixture):
         with self.assertRaisesRegex(e.SourceError, "selection_changed"):
             e.verify_observed(self.directory, self.node("tail-b"), "198.51.100.11")
 
-    def test_verify_shell_uses_selector_instead_of_legacy_expected_ip(self):
+    def verify_shell(self, cloudflare_body):
+        calls = self.base / "trace-calls"
+        calls.write_text("")
+        calls_path = shlex.quote(str(calls))
         script = f'''
 source {shlex.quote(str(ROOT / 'local-setup.sh'))}
 systemctl() {{ return 0; }}
 tailscale_checks() {{ :; }}
-curl() {{ case "$*" in *baidu*) echo 200;; *cloudflare*) echo ip=198.51.100.10;; esac; }}
+sleep() {{ :; }}
+curl() {{
+  case "$*" in
+    *baidu*) echo 200 ;;
+    *cloudflare*)
+      echo trace >> {calls_path}
+      {cloudflare_body}
+      ;;
+  esac
+}}
 timeout() {{ shift; "$@"; }}
 getent() {{ echo 198.18.0.5; }}
 verify
@@ -492,10 +504,68 @@ verify
         result = subprocess.run(["bash", "-c", script], env=dict(os.environ, NMD_SOURCES_DIR=str(self.directory),
                                 NMD_LOCAL_ENV=str(self.base / "missing.env"), NMD_VPS_PUB="203.0.113.99"),
                                 text=True, encoding="utf-8", capture_output=True, timeout=10)
+        return result, len(calls.read_text().splitlines())
+
+    def test_verify_shell_uses_selector_instead_of_legacy_expected_ip_after_retry(self):
+        calls_path = shlex.quote(str(self.base / "trace-calls"))
+        result, attempts = self.verify_shell(
+            f'if [[ $(cat {calls_path}) == trace ]]; then return 28; fi\n'
+            'echo ip=198.51.100.10')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("verified_expected_ip", result.stdout)
         self.assertNotIn("PASS VPS", result.stdout)
+        self.assertEqual(attempts, 2)
         self.assertEqual([item[0] for item in self.requests], ["GET", "GET"])
+
+    def test_verify_shell_distinguishes_egress_failures(self):
+        cases = (
+            ("egress_probe_request_failed", "echo ip=198.51.100.10; return 28", 28),
+            ("egress_probe_missing_ip", "echo SYNTHETIC_TRACE_SECRET", 0),
+            ("egress_probe_invalid_ip", "echo ip=--SYNTHETIC_TRACE_SECRET", 0),
+            ("selected_source_egress_ip_mismatch", "echo ip=198.51.100.11", 0),
+            ("selection_changed_during_verification", "echo ip=198.51.100.10", 0),
+            ("selection_changed_during_verification", "return 28", 28),
+        )
+        for error, probe, probe_exit_code in cases:
+            with self.subTest(error=error, probe_exit_code=probe_exit_code):
+                self.current = self.node("tail-a")
+                self.change_after_read = error == "selection_changed_during_verification"
+                result, attempts = self.verify_shell(probe)
+                report = {"error": error, "phase": "after_probe"}
+                if probe_exit_code:
+                    report["probe_exit_code"] = probe_exit_code
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(json.loads(result.stderr), report)
+                self.assertNotIn("SYNTHETIC_TRACE_SECRET", result.stdout)
+                self.assertNotIn("198.51.100.", result.stdout)
+                self.assertEqual(attempts, 3 if probe_exit_code else 1)
+
+    def test_verify_reports_controller_failure_at_each_read(self):
+        self.response_code = 401
+        result, attempts = self.verify_shell("return 28")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stderr), {"error": "controller_request_failed", "phase": "before_probe"})
+        self.assertEqual(attempts, 0)
+
+        result = subprocess.run([sys.executable, str(ROOT / "scripts/egress_sources.py"), "verify",
+                                 "--sources-dir", str(self.directory), "--before", self.current,
+                                 "--observed", "198.51.100.10"],
+                                text=True, encoding="utf-8", capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stderr), {"error": "controller_request_failed", "phase": "after_probe"})
+        self.assertEqual(result.stdout, "")
+
+    def test_verify_sanitizes_unclassified_private_config_errors(self):
+        with self.store.edit() as value:
+            value["controller"]["url"] = "http://127.0.0.1:SYNTHETIC_PRIVATE_SECRET"
+        result, attempts = self.verify_shell("return 28")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stderr), {
+            "error": "source_operation_failed_check_private_config_and_controller",
+            "phase": "before_probe",
+        })
+        self.assertNotIn("SYNTHETIC_PRIVATE_SECRET", result.stdout)
+        self.assertEqual(attempts, 0)
 
 
 class AutoTests(LocalControllerFixture):

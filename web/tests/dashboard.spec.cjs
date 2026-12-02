@@ -45,6 +45,7 @@ const assertChannelFields = async (page, kind) => {
 };
 let mode = 'empty', requests = [], posts = [], snapshot, refreshHold = 0;
 let diagnoseView = null;
+let deploymentView = { schema_version: 1, status: 'idle' };
 let capabilityView = { schema_version: 1, platform: 'linux', network_mutations: false, native_desktop: false, local_egress_control: true, channel_management: true, config_management: false, daemon: false, read_only_gui: false };
 let daemonView = { schema_version: 1, label: 'io.github.zzzhty.nmd-daemon', takeover_active: true,
   phase: 'active', result: null, boot_id: 1, on_boot: false,
@@ -62,6 +63,7 @@ const autoConfig = { version: 3, enabled: true, paused: false,
 const server = http.createServer((req, res) => {
   requests.push([req.method, req.url]);
   res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'");
+  res.setHeader('Referrer-Policy', 'no-referrer');
   if (req.method === 'POST') {
     let raw = '';
     req.on('data', chunk => { raw += chunk; });
@@ -98,6 +100,14 @@ const server = http.createServer((req, res) => {
         sourceView.active = body.node; if (sourceView.auto?.enabled) { sourceView.auto.paused = true; sourceView.selection_mode = 'manual'; }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify({ result: 'selected_and_observed', active: body.node }));
+      }
+      if (req.url === '/api/egress/apply') {
+        if (!capabilityView.network_mutations || req.headers.origin !== `http://${req.headers.host}`) {
+          res.writeHead(403); return res.end('{"error":"origin_not_allowed"}');
+        }
+        deploymentView = { schema_version: 1, status: 'running', node: body.node || null };
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify(deploymentView));
       }
       if (req.url === '/api/egress/delay' && body && typeof body.node === 'string') {
         if (failingNodes.includes(body.node)) { res.writeHead(409); return res.end('{"error":"delay_test_failed"}'); }
@@ -180,6 +190,10 @@ const server = http.createServer((req, res) => {
     if (!sourceView) { res.writeHead(503); return res.end('unavailable'); }
     res.setHeader('Content-Type', 'application/json');
     return res.end(JSON.stringify(sourceView));
+  }
+  if (req.url === '/api/egress/apply') {
+    res.setHeader('Content-Type', 'application/json');
+    return res.end(JSON.stringify(deploymentView));
   }
   if (req.url === '/api/snapshot') {
     if (mode === 'error') { res.writeHead(503); return res.end('unavailable'); }
@@ -470,6 +484,34 @@ const server = http.createServer((req, res) => {
     await page.waitForFunction(() => document.querySelector('#diagnose-results').textContent.includes('出口侧解析故障'));
     assert.match(await page.locator('#diagnose-results').textContent(), /失败（dns_error）/);
     assert.equal(await page.locator('#egress img').count(), 0);
+    assert.equal(await page.locator('#egress-deployment').isVisible(), false);
+    capabilityView.network_mutations = true;
+    await refresh();
+    const deploymentPostsBefore = posts.length;
+    const applyRequest = page.waitForResponse(response => response.url().endsWith('/api/egress/apply') && response.status() === 202);
+    await page.locator('#egress-apply').click();
+    await applyRequest;
+    await page.waitForFunction(() => document.getElementById('egress-deployment-status').textContent.includes('系统授权窗口'));
+    assert.equal(await page.locator('#egress-apply').isEnabled(), false);
+    deploymentView = { ...deploymentView, status: 'failed', applied: false, error: 'deployment_authorization_incomplete' };
+    await refresh();
+    assert.match(await page.locator('#egress-deployment-status').textContent(), /图形授权或系统命令未完成/);
+    const deployNode = 'nmd-sub-a-0123456789abcdef0123';
+    const deployRequest = page.waitForResponse(response => response.url().endsWith('/api/egress/apply') && response.status() === 202);
+    await page.locator(`[data-apply-node="${deployNode}"]`).click();
+    await deployRequest;
+    assert.deepEqual(posts.slice(deploymentPostsBefore).map(([url, body]) => [url, JSON.parse(body)]),
+      [['/api/egress/apply', {}], ['/api/egress/apply', { node: deployNode }]]);
+    deploymentView = { ...deploymentView, status: 'succeeded', applied: true };
+    sourceView.active = deployNode;
+    await page.reload();
+    await page.locator('[data-page="egress"]').click();
+    await page.waitForFunction(() => document.getElementById('egress-deployment-status').textContent.includes('并读回确认'));
+    assert.match(await page.locator('#egress-current-name').textContent(), /香港 01/);
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    capabilityView.network_mutations = false;
     capabilityView.platform = 'macos';
     capabilityView.local_egress_control = false;
     capabilityView.channel_management = false;
@@ -626,8 +668,8 @@ const server = http.createServer((req, res) => {
     const before = requests.filter(r => r[1] === '/api/snapshot').length;
     await page.waitForTimeout(5200);
     assert.ok(requests.filter(r => r[1] === '/api/snapshot').length > before, 'visible page polls');
-    const readable = ['/', '/app.js', '/style.css', '/logo.png', '/api/snapshot', '/api/sources', '/api/capabilities', '/api/config', '/api/daemon/status', '/api/daemon/exits', '/favicon.ico'];
-    const writable = ['/api/egress/select', '/api/egress/delay', '/api/egress/diagnose', '/api/auto', '/api/channels', '/api/channels/rename', '/api/channels/refresh', '/api/config', '/api/daemon/takeover/stop', '/api/daemon/takeover/exit'];
+    const readable = ['/', '/app.js', '/style.css', '/logo.png', '/api/snapshot', '/api/sources', '/api/capabilities', '/api/config', '/api/daemon/status', '/api/daemon/exits', '/api/egress/apply', '/favicon.ico'];
+    const writable = ['/api/egress/select', '/api/egress/delay', '/api/egress/diagnose', '/api/egress/apply', '/api/auto', '/api/channels', '/api/channels/rename', '/api/channels/refresh', '/api/config', '/api/daemon/takeover/stop', '/api/daemon/takeover/exit'];
     assert.ok(requests.every(([method, url]) => (method === 'GET' && readable.includes(url)) || (method === 'POST' && writable.includes(url))), 'only intended same-origin requests');
     // Render only the bundled error page. Never launch the desktop binary,
     // invoke a custom URL handler, read real configuration, or start a sidecar.

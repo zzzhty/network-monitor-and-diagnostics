@@ -8,11 +8,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
+import egress_sources
 import manager
 import observability
 
@@ -137,10 +139,10 @@ class DashboardAPITests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(5)
 
-    def request(self, path, headers=None, method='GET'):
+    def request(self, path, headers=None, method='GET', body=None):
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
         try:
-            conn.request(method, path, headers=headers or {})
+            conn.request(method, path, headers=headers or {}, body=body)
             response = conn.getresponse()
             return response.status, dict(response.getheaders()), response.read()
         finally:
@@ -169,6 +171,8 @@ class DashboardAPITests(unittest.TestCase):
         self.assertEqual(self.request('/api/auto', method='POST')[0], 405 if observability.nmd_platform.name() != 'linux' else 503)
         self.assertEqual(self.request('/api/channels/refresh', method='POST')[0], 405 if observability.nmd_platform.name() != 'linux' else 503)
         self.assertEqual(self.request('/api/egress/diagnose', method='POST')[0], 405 if observability.nmd_platform.name() != 'linux' else 503)
+        self.assertEqual(self.request('/api/egress/apply', method='POST')[0], 405)
+        self.assertEqual(self.request('/api/egress/apply')[0], 404)
         self.assertEqual(self.request('/api/egress/select?node=x', method='POST')[0], 400)
         self.assertFalse(self.state.exists())
 
@@ -213,6 +217,144 @@ class DashboardAPITests(unittest.TestCase):
             self.assertEqual(status, 200, body)
             self.assertTrue(headers['Content-Type'].startswith(content))
             self.assertNotIn('Access-Control-Allow-Origin', headers)
+
+    def test_deployment_requires_explicit_same_origin_body_and_exposes_result_after_disconnect(self):
+        path = '/api/egress/apply'
+        node = 'nmd-tail-' + 'a' * 20
+        headers = {'Origin': f'http://127.0.0.1:{self.port}', 'Content-Type': 'application/json'}
+        started, release = threading.Event(), threading.Event()
+
+        def wait_for_authorization(target):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError('authorization did not finish')
+            return {'status': 'succeeded', 'applied': True}
+
+        deploy = Mock(side_effect=wait_for_authorization)
+        with patch.object(self.server, 'deploy', deploy):
+            for origin in (None, 'http://other.invalid'):
+                request_headers = {'Content-Type': 'application/json'}
+                if origin:
+                    request_headers['Origin'] = origin
+                self.assertEqual(self.request(path, request_headers, 'POST', '{}')[0], 403)
+            for body in ('{"command":"apply"}', '{"node":null}', '{"node":"untrusted-path"}'):
+                self.assertEqual(self.request(path, headers, 'POST', body)[0], 400)
+            deploy.assert_not_called()
+            try:
+                status, _, body = self.request(path, headers, 'POST', json.dumps({'node': node}))
+                self.assertEqual(status, 202)
+                self.assertEqual(json.loads(body)['status'], 'running')
+                self.assertTrue(started.wait(2))
+                self.assertEqual(self.request(path, headers, 'POST', '{}')[0], 409)
+                self.assertEqual(json.loads(self.request(path)[2])['status'], 'running')
+            finally:
+                release.set()
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                result = json.loads(self.request(path)[2])
+                if result['status'] != 'running':
+                    break
+                time.sleep(0.01)
+            self.assertEqual(result, {'schema_version': 1, 'node': node,
+                                      'status': 'succeeded', 'applied': True})
+            deploy.assert_called_once_with(node)
+
+
+class GraphicalDeploymentTests(unittest.TestCase):
+    node = 'nmd-tail-' + 'a' * 20
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.sources = self.root / 'private' / 'egress'
+        self.settings = {'pendingApply': 'false', 'appliedRevision': 'previous'}
+        self.calls = []
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(manager.nmd_platform, 'name', return_value='linux'))
+        stack.enter_context(patch.object(manager, '_euid', return_value=1000))
+        self.scope = stack.enter_context(patch.object(manager, 'scope_of', return_value='user'))
+        stack.enter_context(patch.object(manager, 'managed'))
+        stack.enter_context(patch.object(manager, 'source_directory', return_value=self.sources))
+        stack.enter_context(patch.object(manager, 'setting', side_effect=self.setting))
+        stack.enter_context(patch.object(manager, 'git', return_value='candidate'))
+        stack.enter_context(patch.object(manager, 'ensure_assets', side_effect=lambda root: self.calls.append('assets')))
+        self.polkit = stack.enter_context(patch.object(manager.subprocess, 'run', side_effect=self.authorize))
+        self.verify = stack.enter_context(patch.object(manager, 'network_command', side_effect=self.verify_network))
+        self.store = stack.enter_context(patch.object(egress_sources, 'Store'))
+        stack.enter_context(patch.object(egress_sources, 'inventory', return_value={self.node: None}))
+        self.select = stack.enter_context(patch.object(egress_sources, 'select', side_effect=self.select_node))
+
+    def setting(self, root, key, value=None):
+        if value is not None:
+            self.settings[key] = value
+        return self.settings.get(key, '')
+
+    def authorize(self, *args, **kwargs):
+        self.calls.append('authorize')
+        self.assertEqual(self.settings['pendingApply'], 'true')
+
+    def verify_network(self, root, command):
+        self.assertEqual(command, 'verify')
+        self.calls.append('verify')
+
+    def select_node(self, store, node):
+        self.assertEqual(self.settings['appliedRevision'], 'candidate')
+        self.calls.append('select')
+
+    def test_managed_gui_exposes_apply_to_non_root_owner(self):
+        (self.root / '.git').mkdir()
+        self.settings.update(home=str(self.root), stateDir=str(self.root / 'state'), configDir=str(self.sources.parent))
+        uid = self.root.stat().st_uid
+        with patch.object(manager, 'ROOT', self.root), patch.object(manager, '_euid', return_value=uid), \
+                patch.object(manager, 'PKEXEC', Path(sys.executable)), patch.object(observability, 'serve_dashboard') as serve:
+            manager.main(['gui', '--port', '0'])
+        self.assertEqual('deploy' in serve.call_args.kwargs, uid != 0)
+        self.assertEqual(self.calls, [])
+
+    def test_gui_uses_fixed_graphical_apply_and_verifies_before_selecting(self):
+        result = manager.apply_from_dashboard(self.root, self.node)
+        self.assertEqual(result, {'status': 'succeeded', 'applied': True})
+        self.assertEqual(self.calls, ['assets', 'authorize', 'verify', 'select'])
+        self.polkit.assert_called_once_with(
+            [str(manager.PKEXEC), '--disable-internal-agent', str(self.root / 'local-setup.sh'),
+             'apply', '--sources-dir', str(self.sources)], check=True, stdin=subprocess.DEVNULL)
+        self.select.assert_called_once_with(self.store.return_value, self.node)
+        self.assertEqual(self.settings, {'pendingApply': 'false', 'appliedRevision': 'candidate'})
+
+    def test_authorization_or_verification_failure_leaves_pending_and_never_selects(self):
+        for stage in ('authorization', 'verification'):
+            with self.subTest(stage=stage):
+                self.settings['pendingApply'] = 'false'
+                self.polkit.reset_mock(side_effect=True)
+                self.verify.reset_mock(side_effect=True)
+                if stage == 'authorization':
+                    self.polkit.side_effect = subprocess.CalledProcessError(126, ['pkexec'])
+                else:
+                    self.verify.side_effect = subprocess.CalledProcessError(1, ['verify'])
+                result = manager.apply_from_dashboard(self.root, self.node)
+                expected = 'deployment_authorization_incomplete' if stage == 'authorization' else 'deployment_failed'
+                self.assertEqual(result, {'status': 'failed', 'applied': False, 'error': expected})
+                self.assertEqual(self.settings, {'pendingApply': 'true', 'appliedRevision': 'previous'})
+                self.select.assert_not_called()
+                if stage == 'authorization':
+                    self.verify.assert_not_called()
+
+    def test_selection_failure_reports_successfully_applied_configuration_without_raw_error(self):
+        self.select.side_effect = egress_sources.SourceError('private command output')
+        result = manager.apply_from_dashboard(self.root, self.node)
+        self.assertEqual(result, {'status': 'failed', 'applied': True, 'error': 'deployment_selection_failed'})
+        self.assertEqual(self.settings['pendingApply'], 'false')
+
+    def test_system_scope_unknown_node_and_busy_install_never_authorize(self):
+        with manager.lock(self.root / '.git' / 'nmd.lock'):
+            self.assertEqual(manager.apply_from_dashboard(self.root, self.node)['error'], 'deployment_busy')
+        self.assertEqual(manager.apply_from_dashboard(self.root, 'nmd-other-' + 'b' * 20)['error'], 'node_not_found')
+        self.scope.return_value = 'system'
+        self.assertEqual(manager.apply_from_dashboard(self.root, self.node)['error'], 'deployment_unavailable')
+        self.assertEqual(self.calls, [])
+        self.polkit.assert_not_called()
 
 
 class FakeBridge:

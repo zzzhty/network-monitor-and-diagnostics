@@ -2,15 +2,15 @@
 
 这是一条显式选择的 macOS 实验路径，不自动启用，也不是生产稳定。它不改 Linux Home 上已经在用的 mihomo 与默认行为，Windows 延期。仓库不因此安装服务、不改系统网络，也不连接真实机器。
 
-记录来自用户本机实测，时间是 2026-11-17（Asia/Shanghai）。本仓库没有重跑这些测试，也没有原始日志。下面不写真实主机地址、用户目录、完整配置、账户或密钥。规则示例用文档占位地址 `203.0.113.20`，并注明它不是实测机器上的地址。
+2026-11-17（Asia/Shanghai）的隔离实验由用户在本机执行，原始日志未收入仓库。仓库实现有独立的只读复跑和回退记录，见下文对应日期。规则示例使用文档占位地址 `203.0.113.20`。
 
 实测表明：mihomo 1.19.34 的 TUN 可以和官方 Tailscale 同时运行。当时清掉了官方 Tailscale 的 exit node，官方 Tailscale 仍负责 tailnet 和 MagicDNS。mihomo 的海外出口是每台 VPS 自己的 SOCKS over tailnet，不是 Tailscale exit node。短时真实应用测试通过，随后在保持唤醒的情况下做了近 8 小时网络探针。
 
 ## 状态矩阵
 
-三列不要混写。用户隔离配置是机器上另一个目录里的实验，不是本 PR 的代码或安装包。本 PR 的静态/CI 只说明仓库里的纯函数和文档。本 PR 代码尚未在实机运行。这句指共存实验和回退实现；只读采集在 `4044472` 上有过一次部分验收。代理交叉读取已于 2026-11-19 在已安装代码上复跑，见下文。
+表中区分用户的隔离配置、仓库的离线检查与仓库代码的实机观察。原记录中的「本 PR 代码尚未在实机运行」描述 2026-11-17 隔离实验时的状态。随后部分只读采集在 `4044472` 上验收，代理交叉读取于 2026-11-19 复跑。回退记录和剩余验收项分别见下文。
 
-| 项 | 用户隔离配置 | 本 PR 静态 / CI | 本 PR 实机 |
+| 项 | 用户隔离配置 | 仓库静态 / CI | 仓库实机 |
 | --- | --- | --- | --- |
 | mihomo 1.19.34 TUN 与官方 Tailscale 同时运行 | 短时应用测试与近 8 小时探针已观察 | 未重跑 | 未跑 |
 | 清 exit node，保留 tailnet 与 MagicDNS；海外出口为 VPS SOCKS over tailnet | 已观察 | 示例里写明约束 | 未跑 |
@@ -19,11 +19,11 @@
 | `resolv.conf` 不能单独判断；作用域 DNS 不保证全部走 native | 已观察 | 示例把这两项标成 false | 未跑 |
 | 三项代理指向无监听的 `127.0.0.1:7897`；关闭后恢复。Enabled No 不是故障 | 已观察。来源 Clash 只是推测 | dead proxy 只读分类有单测 | 未跑 |
 | 过夜 95 次采样，以及 04:06 的 1080 窗口 | 已观察。窗口根因未定 | 结论边界有单测 | 未跑 |
-| 过夜回退 08:53:55 rc 0 | 已观察 | 回退清单有单测，控制器未实现 | 未跑 |
+| 过夜回退 08:53:55 rc 0 | 已观察 | 回退控制器有离线回归 | 过夜回退待验收；`accept` 有单独的实机记录 |
 | 域名修复前 `ws.chatgpt.com` 有两条 GeoIP 直连超时 | 已观察。DNS 来源未知 | 旧顺序的夹具能复现这条直连 | 未跑 |
 | 四个 `DOMAIN-SUFFIX` 放在国内规则前，10 分钟短测命中 | 已观察，见下节 | 规则顺序和子域有单测 | 未跑 |
 | 10 分钟结束时的 RESTORED 12:14:30 | 只读核查通过 | 清单有单测 | 未跑。仓库实现尚未验证 |
-| Tailscale status 时间序列 | 55 次字段因 2000 字节截断而不可用 | 纯函数拒绝先截断再解析 | 采集器未接入 |
+| Tailscale status 时间序列 | 55 次字段因 2000 字节截断而不可用 | 完整、有界 JSON 接入 `macos_readonly` | 只读单次采样已观察；长时间序列待验收 |
 | 睡眠唤醒、真实 IPv6、04:06 的 23 秒根因 | 未完成。短测未复现不等于修复 | 只锁定“不能标成完成” | 未跑 |
 
 Linux CI 通过不能标成 macOS 运行通过。
@@ -115,7 +115,7 @@ rc 不是 0 时，传输不算完成。HTTP 200 不是 App 登录或聊天通过
 
 ### 10 分钟隔离短测与只读回退
 
-这次仍是用户隔离配置，不是本 PR 的代码或安装包。时间是 2026-11-17（Asia/Shanghai）。watchdog 12:04:28 启动，mihomo 12:04:29 启动，截止 12:14:28。12:07:19 时进程、心跳、native DNS、系统代理关闭和空的 Tailscale exit node 都正常。四个 `DOMAIN-SUFFIX` 已经加载在国内规则前面。
+此记录来自用户隔离配置，时间为 2026-11-17（Asia/Shanghai）。当时记录的「不是本 PR 的代码或安装包」指本轮隔离实验。watchdog 12:04:28 启动，mihomo 12:04:29 启动，截止 12:14:28。12:07:19 时进程、心跳、native DNS、系统代理关闭和空的 Tailscale exit node 都正常。四个 `DOMAIN-SUFFIX` 已经加载在国内规则前面。
 
 从 12:05:21 起，`ws.chatgpt.com` 至少 7 次都是 `DomainSuffix(chatgpt.com)` 到 `NMD-EXIT`。`chatgpt.com`、`ab`、`codex-cloud`、`chat.openai.com`、`api.openai.com`、`cdn.platform.openai.com`、`oaiusercontent` 和 `persistent.oaistatic.com` 也命中专用规则，没有再走 GeoIP 或 DIRECT。整段 10 分钟里，四个后缀共 55 条：chatgpt 族 42、openai 8、oaiusercontent 3、oaistatic 2。其中 ws 的 7 条都走代理，这一族没有 GeoIP/DIRECT。
 
@@ -125,21 +125,21 @@ rc 不是 0 时，传输不算完成。HTTP 200 不是 App 登录或聊天通过
 
 Tailscale status 仍不可用：隔离采集把 `tailscale status --json` 的 stdout 先切到 2000 字节再解析，命令 rc 是 0，但 backend、self online 和 peer 字段全是空。同一次运行里单独查询看到 BackendState 为 Running、Self.Online 为 true。路由、prefs 和 1080 记录还在，status 时间序列没有。55 次都是这个结果。VPS 侧没有采集，也没有已授权通道。不启动 SSH。
 
-截止 12:14:28 的回退在 12:14:30 返回 rc 0，标记 RESTORED。12:17:43 的只读核查没有本次测试的 mihomo、watchdog、sampler 或 collector，没有 utun5，scutil 里没有 198.18，也没有 sing-tun。默认路由回到官方 Tailscale，原来的 exit node、allow-lan 和 CorpDNS 已恢复，HTTP、HTTPS 和 SOCKS 仍是关闭。watchdog 和 sampler 在截止的同一秒各调用了一次 restore，两次都成功。这记下同秒重复回退的幂等风险。仓库实现尚未验证，本仓库没有实验启动器。
+截止 12:14:28 的回退在 12:14:30 返回 rc 0，标记 RESTORED。12:17:43 的只读核查没有本次测试的 mihomo、watchdog、sampler 或 collector，没有 utun5，scutil 里没有 198.18，也没有 sing-tun。默认路由回到官方 Tailscale，原来的 exit node、allow-lan 和 CorpDNS 已恢复，HTTP、HTTPS 和 SOCKS 仍是关闭。watchdog 和 sampler 在截止的同一秒各调用了一次 restore，两次都成功。同秒重复回退的仓库实现尚未验证。
 
 过夜 08:53:55 的回退成功仍然有效。它和这次 10 分钟回退都只属于用户隔离配置。
 
 ## 开发入口
 
-后续 macOS 工作从下面的纯函数接着做，不从隔离目录里的临时脚本搬进产品。
+实验路径由下列仓库模块实现。
 
-| 顺序 | 模块任务 | 状态 |
+| 顺序 | 模块任务 | 实现与验收范围 |
 | --- | --- | --- |
-| 1 | `scripts/macos_coexist.py` 的规则、探针、代理和 status 白名单 | 本 PR。不改网络 |
+| 1 | `scripts/macos_coexist.py` 的规则、探针、代理和 status 白名单 | 纯函数，离线验证 |
 | 2 | 只读适配：把完整 stdout 交给 `normalize_tailscale_status` | 已由 `scripts/macos_readonly.py` 接入。不在解析前按输出上限切片 |
 | 3 | 显式打开的 macOS 采样字段，默认关闭 | 已接入。`macos_readonly.enabled` 默认为 false |
 | 4 | 配置生成与启动前快照 | 已接入：`scripts/macos_prepare.py`（Phase A）。离线生成 + 只读快照；不启动进程、不改网络、不用 sudo |
-| 5 | 切网或回退控制器 | 已接入：`scripts/macos_takeover.py`（Phase B）。sudo 前台、绝对截止、幂等回退；未实机运行 |
+| 5 | 切网或回退控制器 | `scripts/macos_takeover.py`（Phase B）。sudo 前台、绝对截止、幂等回退。`accept` 实机观察见 [2026-11-18 记录](#2026-11-18-实机记录b83d27a) |
 | 6 | 常驻守护与开机自启 | 已接入：`scripts/nmd_daemon.py`（Phase C）。root 管理器 + 用户 daemon、无绝对截止、健康/panic 回退、面板归属 daemon；未实机运行 |
 
 现有采集器 `scripts/nmd_monitor.py` 的 `_run` 在命令输出超过 65536 字节时返回 `output_too_large` 和空正文，不会把截断前缀解析成健康。Tailscale status 另有一条有界读取，上限是解析器的 1 MiB；超过上限或读到一半时丢掉正文，不解析前缀。仓库里没有先切 2000 字节再解析 Tailscale JSON 的实现。Linux 的 `local-setup.sh` 把完整 JSON 交给解析器，这次不改它。
@@ -321,8 +321,8 @@ starting 或 needs_rollback，启动会先把那次回退做完。未安装守�
 加载的 root 管理器会被 `apply` 拉起。用户 LaunchAgent 不在这次重载里。
 显式只读入口是 `nmd macos preflight --tier readonly|daemon|takeover`：面板档
 不要求 mihomo；守护档在 start/restart 之前；接管档在改网络之前。`fail` 和
-`unknown` 都不继续。终端里这条命令逐项显示进度并在末尾给中文摘要；管道和
-`--json` 仍是原来的一份 JSON。守护进程内部的预检门禁不读这段终端文字。daemon 代码没有在实机运行。另一终端的
+`unknown` 都不继续。终端里这条命令逐项显示进度并在末尾给中文摘要；管道默认输出 JSON，
+也可显式用 `--json` 或 `--summary`。守护进程内部的预检门禁读取结构化结果。常驻接管待实机验收。另一终端的
 `sudo nmd macos rollback` 不拿管理器的锁：它读 pin，只在 `owned-mihomo.json`
 里的 pid、`ps` 的启动时间、完整 argv（含精确的 `-d` 工作目录）和会话组
 长身份同时对得上时才发信号，再按这份原始快照恢复。pid 被同名进程复用、
@@ -404,7 +404,7 @@ sudo ./nmd macos accept --inputs /PATH/TO/inputs.json \
 
 ## 回退约束
 
-Phase B 起，`scripts/macos_takeover.py` 把下面的清单实现为 sudo 前台控制器，`implemented_in_this_repository` 已为 true。清单本身不变，控制器同样未在实机运行：
+`scripts/macos_takeover.py` 负责 sudo 前台接管和回退，`implemented_in_this_repository` 为 true。实机覆盖范围见 [2026-11-18 记录](#2026-11-18-实机记录b83d27a)。
 
 - 先做快照，独立 watchdog 确认存活之后才切网。`accept` 还要 sentinel ready，否则零变更
 - 绝对截止时间。短测 10 分钟，过夜最长 8 小时，到期不续期。截止按墙钟，睡眠不把会话延长
@@ -419,14 +419,11 @@ Phase B 起，`scripts/macos_takeover.py` 把下面的清单实现为 sudo 前�
 
 ## 合并前与之后
 
-合并前至少要满足：静态测试和架构检查通过；证据矩阵仍把用户隔离配置、本 PR 静态/CI、本 PR 实机分成三列；示例 JSON 仍然不能被 mihomo 直接加载。本 PR 代码尚未在实机运行的范围见上文：共存实验、回退和这次的代理交叉读取都还没有实机复跑。是否合并由用户决定，CI 变绿不自动合并。
+仓库的离线检查见 [CI 工作流](../.github/workflows/offline-tests.yml)。示例 profile JSON 需经生成器转为 mihomo YAML。实机验收仍需覆盖以下场景，并记录实际使用的版本。
 
-这些还没有完成，也不阻塞把上面的纯函数当作下一步的开发基线：
-
-1. 在本仓库代码上再跑一次 Mac。用户隔离配置的结果不能代替它。App 实际发送仍没有由本 PR 观察。
-2. 只读采集在 `4044472` 上做过一次部分验收。代理交叉读取已于 2026-11-19 复跑，缺键不再把关闭的代理盖成未知。同秒两次 restore 的幂等风险仍在；仓库实现尚未验证。
-3. 睡眠唤醒的实机验收。2026-11-18 的那次睡眠是真的，但控制器因 `proxy_drift` 回退，而判定当时的代理表没有留下，所以不算通过。CI 仍只覆盖注入时钟。还要在写入 `wake.proxy` 的新 head 上，于 accept 会话中和常驻 residency 中再睡眠再唤醒，核对路由、DNS、系统代理（只观察、不写回）和 exit node。`sleep_wake_verified` 仍是 false。常驻 residency 还没有测。
+1. 在使用仓库版本的 macOS 上重新核对长时间运行、App 实际发送和常驻接管。
+2. 复验同秒两次 `restore`。只读采集在 `4044472` 上做过部分验收，代理交叉读取已于 2026-11-19 复跑。
+3. 在 `accept` 会话和常驻接管中复验睡眠唤醒，核对路由、DNS、只读的系统代理状态和 exit node。
+   2026-11-18 的睡眠触发 `proxy_drift` 回退，判定时的代理表未留存，`sleep_wake_verified` 仍为 false。离线检查使用注入时钟。
 4. 真实 IPv6。无 AAAA 不是故障，`curl -6` 的 IPv4 映射不算通过。
 5. 过夜 23 秒 1080 窗口的根因。短测没有复现，也不等于修复。不启动 SSH。
-
-Linux CI 通过不能标成 macOS 运行通过。这条 PR 保持 draft。

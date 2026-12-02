@@ -7,9 +7,9 @@ NMD 按机器角色分工，不在每台电脑上重复做一遍网关。
 | 角色 | 服务器 / 网关 | 桌面机 | 桌面机 |
 | 谁管流量 | NMD 部署并管理系统 mihomo，TUN 接管整机 | 与 Clash Verge Rev 共同使用时，由 Clash Verge Rev 管理 | 与 Clash Verge Rev 共同使用时，由 Clash Verge Rev 管理 |
 | NMD 在这里做什么 | 部署、分流、监控、自动修复 | 监控（monitor）和诊断（diagnostics） | 监控（monitor）和诊断（diagnostics） |
-| 后台 | systemd：系统 mihomo，以及独立的 monitor 单元 | 可选常驻守护（root supervisor + 用户 daemon，`nmd macos daemon install`，默认关）；桌面壳 LaunchAgent 仍可选 | 当前用户的计划任务 `\NMD\Monitor`，登录期间运行 |
+| 后台 | systemd 管理系统 mihomo 与独立的 monitor 单元 | 可选常驻守护（root 管理器与用户 daemon，`nmd macos daemon install`）；用户 daemon 和桌面壳分别使用登录 LaunchAgent | 当前用户的计划任务 `\NMD\Monitor`，登录期间运行 |
 
-macOS 和 Windows 上，NMD 的默认定位是监控（monitor）和诊断（diagnostics）。与 Clash Verge Rev 共同使用时，流量由 Clash Verge Rev 管理。桌面端长期用哪一款客户端仍在调研（具体软件调研中，待定）。macOS 另有两条实验路径：`sudo nmd macos takeover` 以 sudo 前台方式自行运行 mihomo 接管整机出口（绝对截止、幂等回退、无常驻），以及 `nmd macos daemon install` 安装 Paseo 式常驻守护（root 管理器监督接管、无绝对截止、健康驱动回退与 panic 恢复、面板归属 daemon）。试运行可用 `takeover-start --rollback-after 5m`，只给定这一次，不改 `on_boot`。两者见 [macos-mihomo-tailscale.md](macos-mihomo-tailscale.md)，均默认关闭、显式启用；Windows 无此路径。除此之外 NMD 不部署 mihomo，不改 DNS、路由、TUN 或系统代理。安装和命令见 [macOS 使用说明](macos.md)、[Windows 使用说明](windows.md)。Linux 的部署、切换和验收见 [runbook.md](../runbook.md)。
+macOS 和 Windows 上，NMD 的默认定位是监控（monitor）和诊断（diagnostics）。与 Clash Verge Rev 共同使用时，流量由 Clash Verge Rev 管理。桌面端长期用哪一款客户端仍在调研（具体软件调研中，待定）。macOS 另可显式使用前台接管或常驻守护接管。启动、定时回退和默认开机策略见 [macOS 共存实验](macos-mihomo-tailscale.md)。安装和命令见 [macOS 使用说明](macos.md)、[Windows 使用说明](windows.md)。Linux 的部署、切换和验收见 [运维手册](../runbook.md)。
 
 ## 为什么这样分
 
@@ -41,10 +41,10 @@ monitor 单元和 mihomo 服务是两件事。`nmd monitor install` 不部署网
 
 这两个系统是桌面机。NMD 的边界：
 
-- macOS：源码 CLI、只读诊断面板，以及「设置与帮助」里对自己 `monitor.json` 的编辑。可选 `nmd desktop install` 做用户级桌面壳；登录自启是 LaunchAgent，只启动这个壳。没有 monitor 服务，也没有网络部署。
-- Windows：当前用户的 CLI、SQLite 和可编辑监控配置的面板。后台是计划任务 `\NMD\Monitor`。不安装 Windows 服务，不安装桌面壳。
+- macOS 提供 CLI、浏览器面板和可选的用户级桌面壳。普通面板可编辑 `monitor.json`，采集通过前台命令启动。显式安装的常驻守护可监督后台采集和接管。采集与桌面壳使用不同的 LaunchAgent。
+- Windows 提供当前用户的 CLI、SQLite 和可编辑监控配置的面板。后台采集由计划任务 `\NMD\Monitor` 管理。
 
-两边都拒绝来源/通道管理、`adopt` 和 Linux 的系统网络命令。与 Linux 共享的动词留在顶层，包括 apply / refresh。macOS 的 apply 仍可能 bootstrap 未加载的 root job，并回退正在进行的接管。`nmd apply` / `refresh` 在 Linux 和 macOS 上是同一次事务：先标待应用，再激活本机已安装的运行面，成功后才记录版本。Linux 激活 mihomo 部署并校验；macOS 在已安装常驻守护时，若这次重载需要地理数据，先补齐缺少的 `geosite.dat` / `geoip.metadb`，再做只读预检，通过后才执行 `nmd macos daemon restart`（先 stop 再 start）。不下载 Linux 的 mihomo 安装包，不调用 `takeover-start`。下载或预检失败则不 stop、不 sudo。若当时有进行中的接管，stop 会先按快照回退，DNS、路由或 Tailscale exit node 会回到接管前；回退未完成则 stop 失败且不 bootout 仍在恢复的管理器。若 `on_boot` 为 true，且这次启动被管理器当成新的一次开机，它可能开始接管。这个标志由 `nmd macos daemon on-boot` 修改，`apply` 不改它。Windows 仍拒绝 `apply`。
+出口来源与通道管理限 Linux。Linux 和 macOS 共用顶层 `nmd apply` / `refresh`，都在操作成功后记录版本。Linux 部署并验证网关配置。macOS 在准备和预检通过后重载已安装的 root 管理器，可能回退正在进行的接管。具体步骤见 [macOS 应用版本](macos.md#6-记录版本)。Windows 只需通过 `nmd update` 更新管理代码。
 
 ### 外部客户端
 
@@ -71,7 +71,7 @@ Linux `config.yaml` 里可以跨平台对照的意图是：`tailscale.com` 与 `
 
 ### Clash Verge Rev 配置校验（规划）
 
-这一节只写设计和验收标准，是后续工作。本 PR 不实现校验器。
+校验器尚未实现。本节定义后续实现的输入、结果与验收标准。
 
 与 Clash Verge Rev 共同使用时，NMD 的功能是监控（monitor）和诊断（diagnostics）。校验用来确认当前方案能在 Clash Verge Rev 上跑通：私有地址和国内直连，其余经 Tailscale 上的 VPS 出海，并记下每次状态。这部分监控是 NMD 自己的实现。
 
@@ -102,9 +102,8 @@ DERP 和打洞不要被 TUN 劫持。Linux 靠 tailscaled 的 fwmark。`198.51.1
 
 每次校验把结果和时间戳写入 NMD 自己的状态目录，也就是现有采集器的 `--state-dir`。Windows 安装后的目录是 `%LOCALAPPDATA%\nmd-monitor`。面板按时间展示这些记录。记录属于 NMD，不写回 Verge。
 
-后续实现同时满足这四条才算完成：
+后续实现按下列条件验收。
 
 1. 一次校验产出一条带时间戳的记录，上表每一项都有结果。对不上版本的字段标成「需按实际 Verge/mihomo 版本核对」，不记成通过。
 2. 记录留在 NMD 状态目录里，面板能按时间看到历史。
 3. 实现不调用 external-controller，不修改 Verge/mihomo 配置，不把两份配置合成一份文件。
-4. 在上述实现落地之前，仓库里没有这个校验器。本 PR 不含它。

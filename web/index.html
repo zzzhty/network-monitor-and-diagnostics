@@ -52,7 +52,7 @@
       <div class="stats"><article class="card"><p class="eyebrow">COLLECTOR</p><h2>采集器</h2><p id="collector-state" class="metric">未知</p><p id="collector-detail" class="muted">等待监控数据</p></article><article class="card"><p class="eyebrow">LATEST SNAPSHOT</p><h2>最近采样</h2><p id="sample-time" class="metric time">—</p><p id="sample-age" class="muted">未知</p></article><article class="card"><p class="eyebrow">OPEN INCIDENTS</p><h2>快照内未结束事件</h2><p id="incident-count" class="metric">—</p><p class="muted">仅统计返回记录，非完整历史总数</p></article></div>
       <div class="section-heading"><h2>访问路径</h2><span class="muted">两条路径分别观测</span></div>
       <div id="paths" class="paths"></div>
-      <article class="card gaps"><h2>出口来源</h2><p id="egress-active" class="muted">当前出口未知</p><div id="egress-sources"></div><p class="muted">显示控制器所报选择，不证明网络或 AI 业务可用。Linux 节点切换、单节点测速与自动故障切换在「出口节点」页进行；添加/重命名通道只保存配置；订阅可用「更新订阅」按钮显式刷新，部署通过 nmd apply 显式执行；macOS 与模拟演示仅只读，不读取来源配置。</p></article>
+      <article class="card gaps"><h2>出口来源</h2><p id="egress-active" class="muted">当前出口未知</p><div id="egress-sources"></div><p class="muted">显示控制器所报选择，不证明网络或 AI 业务可用。Linux 节点切换、单节点测速与自动故障切换在「出口节点」页进行；添加/重命名通道只保存配置；订阅可用「更新订阅」按钮显式刷新，应用配置需要终端或系统图形授权；macOS 与模拟演示仅只读，不读取来源配置。</p></article>
       <article class="card gaps"><h2>监控空窗与数据完整性</h2><div id="gaps"></div></article>
     </section>
     <section id="probes" class="page" aria-label="探测明细" hidden><div class="section-heading"><h2>最近探测结果</h2><span class="muted">耗时单位：毫秒</span></div><div id="probe-list" class="list"></div></section>
@@ -83,11 +83,16 @@
             </fieldset>
             <button id="channel-add-submit" type="submit">保存通道</button>
           </fieldset>
-          <p class="muted">只保存私有配置，不下载订阅、不测速、不部署、不切换。订阅保存后可在通道行点击「更新订阅」显式刷新（等同 CLI --confirm），部署用 nmd apply；新通道不会自动加入主备策略。Tailnet 仅接受 Tailnet 字面 IP，并绑定 tailscale0；不是 Tailscale exit-node 管理。</p>
+          <p class="muted">只保存私有配置，不下载订阅、不测速、不部署、不切换。订阅保存后可在通道行点击「更新订阅」显式刷新（等同 CLI --confirm），保存和刷新后另行应用配置；新通道不会自动加入候选策略。Tailnet 仅接受 Tailnet 字面 IP，并绑定 tailscale0；不是 Tailscale exit-node 管理。</p>
           <p id="channel-action-note" class="muted" role="status"></p>
         </form>
       </article>
       <div class="section-heading"><h2>节点列表</h2><span class="muted">点击行切换出口 · 测速为单节点手动触发</span></div>
+      <div id="egress-deployment" hidden>
+        <button id="egress-apply" class="deployment-btn" type="button">应用配置</button>
+        <p class="muted">通过系统授权后部署配置，期间可能短暂影响联网。</p>
+        <p id="egress-deployment-status" class="muted" role="status"></p>
+      </div>
       <div id="egress-node-list" class="list" aria-label="出口节点列表"></div>
       <p id="egress-action-note" class="muted" role="status"></p>
       <article class="card">
@@ -105,7 +110,7 @@
         <p id="auto-policy" class="muted"></p>
         <div class="section-heading"><h2>切换时间线</h2><span class="muted">最近 20 条</span></div>
         <div id="auto-timeline" class="timeline"></div>
-        <p class="muted">自动模式按优先级评估明确指定的 2–8 个候选，可来自任意通道，按连续失败/成功次数和冷却周期在候选之间切换：当前候选不健康时切到最高优先的健康候选，更高优先候选恢复后回切。手动选择任何节点都会暂停自动策略，候选保持不变，需显式恢复。候选列表启用后也可直接更新；添加通道不会开始探测。订阅可在通道列表显式更新；部署仍由 nmd apply 显式执行。</p>
+        <p class="muted">自动模式按优先级评估明确指定的 2–8 个候选，可来自任意通道，按连续失败/成功次数和冷却周期在候选之间切换：当前候选不健康时切到最高优先的健康候选，更高优先候选恢复后回切。手动选择任何节点都会暂停自动策略，候选保持不变，需显式恢复。候选列表启用后也可直接更新；添加通道不会开始探测。订阅更新与应用配置需分别操作。</p>
       </article>
     </section>
     <section id="help" class="page" aria-label="设置与帮助" hidden>
@@ -128,7 +133,7 @@
         </form>
       </article>
       <p id="config-unavailable" class="muted" hidden>此环境的监控配置由 nmd CLI 与安装流程管理，面板不提供编辑。</p>
-      <article class="card prose"><p class="eyebrow">OBSERVE AND CONTROL, EXPLICITLY</p><h2>一个独立的观察与出口控制窗口</h2><p>此界面读取本地监控快照；Linux 可提供本机出口节点的切换、单节点测速与自动故障切换开关，macOS 面板可在「设置与帮助」编辑监控配置（保存只写私有配置文件），模拟演示仅提供只读诊断。关闭窗口不会停止监控，刷新页面也不会启动采集器。</p><h3>访问路径是什么意思？</h3><p>系统默认路径使用当前系统路由，可能已经过 TUN、出口节点或系统代理，不能直接理解为“直连”。显式代理路径通过指定代理端点发起探测。</p><h3>出口节点页能做什么？</h3><p>Linux 出口控制启用时，切换会立即修改本机 mihomo 选择器并读回确认；测速仅对单个节点手动发起，探测地址固定，不提供批量或后台测速；「一键排查」按固定公共目标分层探测一次并给出固定结论码，仅作快速分诊。自动故障切换是手动开启的可选模式，在按优先级排序的候选列表（2–8 个）之间切换。Linux 可添加和重命名通道，保存配置不会下载订阅、部署或切换。订阅可在通道列表中点击「更新订阅」显式刷新；删除/改连接与网络部署由 nmd CLI 显式执行。</p><h3>如何理解状态？</h3><p>成功只表示对应探测在采样时成功；失败仅反映该次探测结果。未知、数据过期、采集器停止或监控空窗均不能当作网络正常。此界面不会自动推断根因。</p><h3>如何操作？</h3><p>采集器的启动、停止和网络配置由独立的 nmd CLI 管理。macOS 的「监控配置」只保存采样周期与探测项定义，不启动采集或修改网络；常驻守护卡片上的接管出口只把 SOCKS 服务器和端口写入 daemon.json，不启动接管，不改 on_boot，也不把所选节点设为 Tailscale exit-node。Linux 的监控配置由 nmd CLI 与 systemd 安装管理。此界面不提供系统网络设置、任意命令执行或网络部署；订阅刷新仅按通道显式发起，通道配置只保存到所属用户的私有注册表。</p><h3>刷新与时间</h3><p>页面可见时每 5 秒读取一次快照，请求超时为 4 秒（出口操作为 8 秒，订阅刷新与一键排查最长 30 秒），不并发轮询。页面隐藏时暂停轮询。数据超过 max(30 秒, 预期采集周期 × 2) 将标为过期。时间使用浏览器本地时区，持续时间根据记录时间计算。</p><p id="timezone" class="muted"></p></article>
+      <article class="card prose"><p class="eyebrow">OBSERVE AND CONTROL, EXPLICITLY</p><h2>一个独立的观察与出口控制窗口</h2><p>此界面读取本地监控快照；Linux 可提供本机出口节点的切换、单节点测速与自动故障切换开关，macOS 面板可在「设置与帮助」编辑监控配置（保存只写私有配置文件），模拟演示仅提供只读诊断。关闭窗口不会停止监控，刷新页面也不会启动采集器。</p><h3>访问路径是什么意思？</h3><p>系统默认路径使用当前系统路由，可能已经过 TUN、出口节点或系统代理，不能直接理解为“直连”。显式代理路径通过指定代理端点发起探测。</p><h3>出口节点页能做什么？</h3><p>Linux 出口控制启用时，切换会立即修改本机 mihomo 选择器并读回确认；测速仅对单个节点手动发起，探测地址固定，不提供批量或后台测速；「一键排查」按固定公共目标分层探测一次并给出固定结论码，仅作快速分诊。自动故障切换是手动开启的可选模式，在按优先级排序的候选列表（2–8 个）之间切换。Linux 可添加和重命名通道，保存配置不会下载订阅、部署或切换。订阅可在通道列表中点击「更新订阅」显式刷新；删除和修改连接定义由 nmd CLI 执行。Linux 个人安装可通过系统图形授权应用配置或应用并切换。</p><h3>如何理解状态？</h3><p>成功只表示对应探测在采样时成功；失败仅反映该次探测结果。未知、数据过期、采集器停止或监控空窗均不能当作网络正常。此界面不会自动推断根因。</p><h3>如何操作？</h3><p>用 nmd CLI 管理采集器的启停。macOS 的「监控配置」只保存采样周期与探测项定义，不启动采集或修改网络；常驻守护卡片上的接管出口只把 SOCKS 服务器和端口写入 daemon.json，不启动接管，不改 on_boot，也不把所选节点设为 Tailscale exit-node。Linux 的监控配置由 nmd CLI 与 systemd 安装管理。界面仅提供列出的操作。订阅刷新按通道显式发起，通道配置保存到所属用户的私有注册表。图形授权不可用时，用 nmd apply 部署。</p><h3>刷新与时间</h3><p>页面可见时每 5 秒读取一次快照，请求超时为 4 秒（出口操作为 8 秒，订阅刷新与一键排查最长 30 秒），不并发轮询。页面隐藏时暂停轮询。数据超过 max(30 秒, 预期采集周期 × 2) 将标为过期。时间使用浏览器本地时区，持续时间根据记录时间计算。</p><p id="timezone" class="muted"></p></article>
     </section>
     <footer><span>NMD / 本地面板</span><span>证据优先 · 独立监控 · 无云端依赖</span></footer>
   </main>
