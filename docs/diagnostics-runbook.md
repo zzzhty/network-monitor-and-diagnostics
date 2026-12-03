@@ -32,7 +32,7 @@
 | `nmd monitor service-status` / `logs` | R，但会创建/打开管理锁 | 查询 systemd / journal，不启停服务 | 管理者；不是诊断 SQLite 快照 |
 | `nmd check` | R，但创建临时配置/provider/日志，可能含私有来源；正常退出清理 | 调用本地 mihomo 校验，不覆盖运行配置；需现有资产 | 管理者；不要传播临时原始内容 |
 | `nmd verify`、可选 `nmd diagnostics` | R/N，仅探测 | 真实 DNS/HTTPS/出口或配置的设备探测；不部署、不 PUT selector | 管理者；仅在允许外网探测时使用 |
-| `nmd source list` / `nodes` / `export`、`nmd channel auto status` | R，脱敏离线视图 | 不测速/切换 | 管理者；未安装源码可使用显式私有 sources-dir |
+| `nmd source list` / `nodes` / `export`、`nmd channel auto status` | R，脱敏离线视图。list、nodes、status、auto status 默认可读分节；export 为缩进 JSON。脚本加 `--json` 取单行 JSON | 不测速/切换 | 管理者；未安装源码可使用显式私有 sources-dir |
 | `nmd source status [--offline]` | R | 默认 GET 回环 selector；offline 不查控制器，active 不能当实时值 | 管理者 |
 | `nmd source delay <完整节点ID>` | R/N，仅测速 | 经本地控制器触发核心真实联网；固定 URL/超时，不改变 selector | 管理者；失败码不能单独证明节点故障 |
 | `nmd source bench` | C/N，顺序测速、保存选择、暂停已启用的策略 | 逐个切换已部署节点，通过回环 HTTP 代理测速。结束时尝试恢复测速前保存的节点 | 管理者；随后核对实际出口。恢复条件见 [顺序速率](egress-sources.md#顺序速率) |

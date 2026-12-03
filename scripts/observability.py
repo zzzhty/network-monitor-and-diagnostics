@@ -508,7 +508,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 
 def print_json(value):
-    print(json.dumps(value, ensure_ascii=False, allow_nan=False))
+    print(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False))
 
 
 @contextmanager

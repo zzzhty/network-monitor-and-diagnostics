@@ -335,6 +335,32 @@ class RenderTests(SourceFixture):
         self.assertIn("SYNTHETIC_LABEL_SECRET",
                       json.dumps(e.public_status(self.directory, False, include_display=True)))
 
+    def test_channel_text_lists_parameters_without_secrets(self):
+        value = self.populate()
+        view = e.public_status(self.directory, online=False)
+        text = e.render_channel_report(view)
+        self.assertTrue(text.startswith("通道\n"))
+        self.assertIn("\n来源\n", text)
+        self.assertIn("\n节点\n", text)
+        self.assertIn("tail-a", text)
+        self.assertIn("sub-a", text)
+        self.assertIn("已隐藏", text)
+        self.assertNotIn("SYNTHETIC_LABEL_SECRET", text)
+        for secret in (URL, "SYNTHETIC_PATH_SECRET", "SYNTHETIC_URL_SECRET", "SYNTHETIC_PASSWORD",
+                       "SYNTHETIC_USER", value["controller"]["secret"], "192.0.2.20", "100.64.0.10"):
+            self.assertNotIn(secret, text)
+        nodes = e.render_channel_report(e.public_status(self.directory, online=False, include_display=True))
+        self.assertIn("显示名", nodes)
+        self.assertIn("SYNTHETIC_LABEL_SECRET", nodes)
+        self.assertNotIn("SYNTHETIC_PASSWORD", nodes)
+        self.assertNotIn(URL, nodes)
+        compact = e.encode(view).decode()
+        self.assertNotIn("\n", compact)
+        self.assertEqual(json.loads(e.format_cli(view)), json.loads(compact))
+        auto = e.render_auto_status({"selection_mode": "manual", "auto": None, "desired": None})
+        self.assertIn("自动策略: 未配置", auto)
+        self.assertIn("未选择", auto)
+
 
 class LocalControllerFixture(SourceFixture):
     def setUp(self):
@@ -824,10 +850,10 @@ class CLITests(SourceFixture):
         definition.write_bytes(e.encode(TAIL))
         definition.chmod(0o600)
         self.assertEqual(self.invoke("add", "tail-a", "--file", str(definition)).returncode, 0)
-        nodes = json.loads(self.invoke("nodes").stdout)["nodes"]
+        nodes = json.loads(self.invoke("nodes", "--json").stdout)["nodes"]
         self.assertEqual(len(nodes), 1)
         self.assertEqual(self.invoke("select", nodes[0]["id"], "--defer").returncode, 0)
-        status = self.invoke("status", "--offline")
+        status = self.invoke("status", "--offline", "--json")
         self.assertEqual(status.returncode, 0, status.stderr)
         self.assertEqual(json.loads(status.stdout)["desired"], nodes[0]["id"])
         self.assertEqual(self.invoke("select", nodes[0]["id"]).returncode, 1)
@@ -835,14 +861,17 @@ class CLITests(SourceFixture):
     def test_nodes_cli_shows_display_but_export_stays_shareable(self):
         _linux_source_cli(self)
         self.populate()
-        nodes = json.loads(self.invoke("nodes").stdout)["nodes"]
+        nodes = json.loads(self.invoke("nodes", "--json").stdout)["nodes"]
         self.assertTrue(nodes and all(node["display"] for node in nodes))
         self.assertNotIn("SYNTHETIC_LABEL_SECRET", self.invoke("export").stdout)
+        self.assertNotIn("SYNTHETIC_LABEL_SECRET", self.invoke("list").stdout)
+        self.assertIn("\n来源\n", self.invoke("list").stdout)
+        self.assertIn("\n", self.invoke("export").stdout)
 
     def test_delay_cli_without_controller_reports_sanitized_failure(self):
         _linux_source_cli(self)
         self.populate()
-        nodes = json.loads(self.invoke("nodes").stdout)["nodes"]
+        nodes = json.loads(self.invoke("nodes", "--json").stdout)["nodes"]
         result = self.invoke("delay", nodes[0]["id"])
         self.assertEqual(result.returncode, 1)
         self.assertIn("delay_test_failed", result.stderr)
@@ -850,7 +879,7 @@ class CLITests(SourceFixture):
     def test_auto_cli_configure_and_status(self):
         _linux_source_cli(self)
         self.populate()
-        nodes = json.loads(self.invoke("nodes").stdout)["nodes"]
+        nodes = json.loads(self.invoke("nodes", "--json").stdout)["nodes"]
         tail = next(node["id"] for node in nodes if node["source"] == "tail-a")
         subscription = next(node["id"] for node in nodes if node["source"] == "sub-a")
         # Legacy primary/secondary flags are gone: argparse rejects them without echoing values.
@@ -860,7 +889,8 @@ class CLITests(SourceFixture):
         enabled = self.invoke("auto", "enable", "--node", subscription, "--node", tail)
         self.assertEqual(enabled.returncode, 0, enabled.stderr)
         self.assertIn("auto_enabled", enabled.stdout)
-        status = json.loads(self.invoke("auto", "status").stdout)
+        status = json.loads(self.invoke("auto", "status", "--json").stdout)
+        self.assertIn("候选 candidates", self.invoke("auto", "status").stdout)
         self.assertEqual(status["selection_mode"], "auto")
         self.assertEqual(status["auto"]["candidates"][0], {"source": "sub-a", "node": subscription})
         self.assertEqual(status["auto"]["candidates"][1], {"source": "tail-a", "node": tail})
@@ -885,7 +915,7 @@ class CLITests(SourceFixture):
         self.populate()
         self.assertEqual(self.invoke("list").returncode, 0)
         result = subprocess.run([sys.executable, str(ROOT / "scripts/manager.py"), "source",
-                                 "--sources-dir=" + str(self.directory), "list"],
+                                 "--sources-dir=" + str(self.directory), "list", "--json"],
                                 capture_output=True, text=True, encoding="utf-8", timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(json.loads(result.stdout)["sources"]), 3)
@@ -934,7 +964,7 @@ class InstalledCLITests(SourceFixture):
 
     def test_installed_default_uses_recorded_scope_directory(self):
         _linux_source_cli(self)
-        result = self.invoke("list")
+        result = self.invoke("list", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([source["id"] for source in json.loads(result.stdout)["sources"]], ["recorded"])
 

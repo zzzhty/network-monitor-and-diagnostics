@@ -636,6 +636,7 @@ class IndependentCLITests(unittest.TestCase):
         result = self.invoke('machine', 'capabilities')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['schema_version'], 1)
+        self.assertIn('\n  "schema_version":', result.stdout)
 
     def test_status_does_not_create_state(self):
         with tempfile.TemporaryDirectory() as tmp:

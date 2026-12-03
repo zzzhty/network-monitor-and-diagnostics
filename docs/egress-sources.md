@@ -104,19 +104,19 @@ nmd source add tail-b --file /private/location/tail-b.json
 nmd source add sub-a --file /private/location/sub-a.json
 nmd channel add proxy-a --file /private/location/proxy-a.json
 nmd channel rename sub-a --name "订阅显示名称"    # 不改变 ID、缓存、选择或候选
-nmd source list                            # 旧命令仍可用
+nmd source list                            # 可读分节；--json 为单行脱敏 JSON。旧命令仍可用
 nmd source refresh sub-a --fixture /path/to/synthetic-provider.yaml  # 离线 fixture
 # 获授权后，真实订阅刷新使用：nmd source refresh sub-a --confirm
-nmd source nodes
+nmd source nodes                           # 含显示名；--json 同样可用
 nmd source select nmd-tail-a-匿名摘要 --defer  # 使用 nodes 实际返回的完整 ID
-nmd source status --offline
+nmd source status --offline                # 默认可读文本；脚本加 --json
 # 获授权的 Linux 主机：nmd apply
 nmd source status                          # 仅 GET 本机 selector，不测速
 # 已部署节点，显式改变运行中出口：
 nmd source select nmd-sub-a-匿名摘要 --confirm
 nmd source delay nmd-sub-a-匿名摘要        # 单节点手动测速（见下）
 nmd channel auto enable --node "$PRIMARY_NODE" --node "$SECONDARY_NODE"  # 显式候选（可重复 --node），见下
-nmd source export                          # 仅脱敏 JSON
+nmd source export                          # 缩进的脱敏 JSON；--json 为单行
 ```
 
 通道重命名不改变节点 ID，既有无显示名称的配置继续使用原摘要输入。连接/凭据变化会改变

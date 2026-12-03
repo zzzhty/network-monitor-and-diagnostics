@@ -20,6 +20,7 @@ import stat
 import sys
 import tempfile
 import time
+import unicodedata
 from urllib.parse import quote, urlencode, urlsplit
 
 GROUP = "NMD-EXIT"
@@ -63,6 +64,11 @@ class ControllerProbeError(SourceError):
 def encode(value):
     """Compact canonical JSON. Node ids hash these bytes, so spacing stays fixed."""
     return json.dumps(value, ensure_ascii=True, sort_keys=True, allow_nan=False).encode()
+
+
+def format_cli(value):
+    """Indented JSON for short command results. Digests and files keep encode()."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
 
 
 def encode_registry(value):
@@ -1090,6 +1096,209 @@ def verify_observed(directory, before, observed, *, probe_exit_code=0):
             "ai_business": "not_tested"}
 
 
+_CONTROLLER_LABELS = {
+    "not_queried": "未查询",
+    "observed": "已观测",
+    "unavailable_or_pending_apply": "不可用或尚未应用",
+}
+
+
+def _display_width(text):
+    return sum(2 if unicodedata.east_asian_width(char) in ("F", "W") else 1 for char in text)
+
+
+def _scalar(value):
+    """One visible cell. Nested objects and control characters stay out of the text view."""
+    if value is None or isinstance(value, (dict, list)):
+        return "-"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    text = str(value)
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        return "-"
+    return text
+
+
+def _stamp(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "-"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(value))
+    except (OverflowError, OSError, ValueError):
+        return "-"
+
+
+def _pad(text, width):
+    return text + (" " * max(0, width - _display_width(text)))
+
+
+def _format_table(headers, rows):
+    rendered = [[_scalar(cell) for cell in row] for row in rows]
+    widths = [_display_width(header) for header in headers]
+    for row in rendered:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], _display_width(cell))
+
+    def line(cells):
+        return "  ".join(_pad(cell, widths[index]) for index, cell in enumerate(cells)).rstrip()
+
+    output = [line(headers), line("-" * width for width in widths)]
+    output.extend(line(row) for row in rendered)
+    return output
+
+
+def _node_ref(value):
+    if value is None:
+        return "未选择"
+    return _scalar(value)
+
+
+def _active_label(view):
+    active = view.get("active")
+    if isinstance(active, str) and active:
+        return _scalar(active)
+    if view.get("controller") == "not_queried":
+        return "未查询"
+    return "未选择"
+
+
+def _controller_label(value):
+    text = _scalar(value)
+    gloss = _CONTROLLER_LABELS.get(value)
+    if gloss:
+        return f"{text}（{gloss}）"
+    return text
+
+
+def _auto_lines(auto):
+    lines = ["自动策略"]
+    lines.append(f"启用 enabled: {'yes' if auto.get('enabled') else 'no'}")
+    lines.append(f"暂停 paused: {'yes' if auto.get('paused') else 'no'}")
+    for key, label in (("fail_after", "失败阈值"), ("recover_after", "恢复阈值"), ("cooldown", "冷却周期")):
+        parameter = auto.get(key)
+        if isinstance(parameter, int) and not isinstance(parameter, bool):
+            lines.append(f"{label} {key}: {parameter}")
+    lines.append("候选 candidates")
+    candidates = auto.get("candidates")
+    if isinstance(candidates, list) and candidates:
+        for index, pin in enumerate(candidates, 1):
+            if isinstance(pin, dict):
+                lines.append(f"  {index}  {_scalar(pin.get('source'))}  {_scalar(pin.get('node'))}")
+            else:
+                lines.append(f"  {index}  -")
+    else:
+        lines.append("  （无）")
+    return lines
+
+
+def _source_rows(sources):
+    show_name = any(isinstance(item, dict) and "display_name" in item for item in sources)
+    headers = ["ID", "类型", "连接", "节点", "期望出口", "刷新时间"]
+    if show_name:
+        headers.insert(1, "显示名")
+    rows = []
+    hidden = []
+    groups = {}
+    for item in sources:
+        if not isinstance(item, dict):
+            continue
+        row = [item.get("id"), item.get("kind"), item.get("connection"), item.get("node_count"),
+               "已配置" if item.get("expected_ip_configured") else "未配置",
+               _stamp(item.get("refreshed_at"))]
+        if show_name:
+            row.insert(1, item.get("display_name"))
+        rows.append(row)
+        if item.get("url") == "[redacted]":
+            hidden.append(_scalar(item.get("id")))
+        reason = item.get("fallback")
+        if isinstance(reason, str) and reason and not any(ord(char) < 32 for char in reason):
+            groups.setdefault(reason, []).append(_scalar(item.get("id")))
+    return headers, rows, hidden, groups
+
+
+def _node_rows(nodes):
+    show_display = any(isinstance(item, dict) and "display" in item for item in nodes)
+    headers = ["ID", "通道", "协议"]
+    if show_display:
+        headers.append("显示名")
+    rows = []
+    for item in nodes:
+        if not isinstance(item, dict):
+            continue
+        row = [item.get("id"), item.get("channel") or item.get("source"), item.get("protocol")]
+        if show_display:
+            row.append(item.get("display"))
+        rows.append(row)
+    return headers, rows
+
+
+def render_channel_report(view):
+    """Readable allowlist of one public channel view. Same fields as the JSON, no extras."""
+    if not isinstance(view, dict):
+        return format_cli(view) + "\n"
+    lines = [
+        "通道",
+        f"模式 mode: {_scalar(view.get('mode'))}",
+        f"分流组 group: {_scalar(view.get('group'))}",
+        f"选择 selection_mode: {_scalar(view.get('selection_mode'))}",
+        f"期望 desired: {_node_ref(view.get('desired'))}",
+        f"当前 active: {_active_label(view)}",
+        f"控制器 controller: {_controller_label(view.get('controller'))}",
+        f"健康检查 health_check: {_scalar(view.get('health_check'))}",
+        f"业务探测 ai_business: {_scalar(view.get('ai_business'))}",
+        f"观测 observed_at: {_stamp(view.get('observed_at'))}",
+        "",
+        "来源",
+    ]
+    sources = view.get("sources") if isinstance(view.get("sources"), list) else []
+    headers, rows, hidden, groups = _source_rows(sources)
+    lines.extend(_format_table(headers, rows) if rows else ["（无）"])
+    if hidden:
+        lines.append("订阅地址: " + ", ".join(hidden) + " 已隐藏")
+    if len(groups) == 1:
+        reason = next(iter(groups))
+        lines.append(f"回退 fallback: {reason}")
+    elif groups:
+        lines.append("回退 fallback")
+        for reason, identifiers in groups.items():
+            lines.append(f"  {', '.join(identifiers)}: {reason}")
+    lines.extend(["", "节点"])
+    nodes = view.get("nodes") if isinstance(view.get("nodes"), list) else []
+    headers, rows = _node_rows(nodes)
+    lines.extend(_format_table(headers, rows) if rows else ["（无）"])
+    if isinstance(view.get("auto"), dict):
+        lines.append("")
+        lines.extend(_auto_lines(view["auto"]))
+    return "\n".join(lines) + "\n"
+
+
+def render_auto_status(result):
+    if not isinstance(result, dict):
+        return format_cli(result) + "\n"
+    lines = [
+        f"选择 selection_mode: {_scalar(result.get('selection_mode'))}",
+        f"期望 desired: {_node_ref(result.get('desired'))}",
+    ]
+    if isinstance(result.get("auto"), dict):
+        lines.extend(_auto_lines(result["auto"]))
+    else:
+        lines.append("自动策略: 未配置")
+    return "\n".join(lines) + "\n"
+
+
+def _write_result(result, args):
+    if getattr(args, "json", False):
+        print(encode(result).decode())
+        return
+    if args.command in {"list", "nodes", "status"}:
+        sys.stdout.write(render_channel_report(result))
+        return
+    if args.command == "auto" and getattr(args, "auto_action", None) == "status":
+        sys.stdout.write(render_auto_status(result))
+        return
+    print(format_cli(result))
+
+
 class Parser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         kwargs["allow_abbrev"] = False
@@ -1111,48 +1320,61 @@ def main(argv=None, directory=None, allow_directory_override=True):
         # spelling, including equals syntax, before reads or mutations occur.
         parser.set_defaults(sources_dir=directory)
     commands = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
-    for action in ("list", "nodes", "export", "status"):
-        sub = commands.add_parser(action, help="redacted JSON only")
+
+    def command_parser(name, **kwargs):
+        sub = commands.add_parser(name, **kwargs)
+        sub.add_argument("--json", action="store_true", help="print one-line redacted JSON")
+        return sub
+
+    for action in ("list", "nodes", "status"):
+        sub = command_parser(action, help="readable redacted view; --json for one-line JSON")
         if action == "status":
             sub.add_argument("--offline", action="store_true")
+    command_parser("export", help="indented redacted JSON; --json for one line")
     for action in ("add", "update"):
-        sub = commands.add_parser(action)
+        sub = command_parser(action)
         sub.add_argument("id")
         sub.add_argument("--file", type=Path, required=True, help="owner-private JSON definition; never put URLs in argv")
-    sub = commands.add_parser("rename", help="change only the Channel display name")
+    sub = command_parser("rename", help="change only the Channel display name")
     sub.add_argument("id")
     sub.add_argument("--name", required=True)
-    sub = commands.add_parser("remove")
+    sub = command_parser("remove")
     sub.add_argument("id")
-    sub = commands.add_parser("refresh")
+    sub = command_parser("refresh")
     sub.add_argument("id")
     group = sub.add_mutually_exclusive_group(required=True)
     group.add_argument("--fixture", type=Path, help="offline Clash YAML/JSON fixture")
     group.add_argument("--confirm", action="store_true", help="explicitly fetch the one private HTTPS URL")
-    sub = commands.add_parser("select")
+    sub = command_parser("select")
     sub.add_argument("node")
     group = sub.add_mutually_exclusive_group(required=True)
     group.add_argument("--defer", action="store_true", help="save desired selection only; next explicit apply")
     group.add_argument("--confirm", action="store_true", help="change running loopback selector and read back")
-    sub = commands.add_parser("delay")
+    sub = command_parser("delay")
     sub.add_argument("node", help="manual single-node latency check via loopback controller")
-    commands.add_parser("bench", help="sequential latency and throughput of each cached node through the running selector")
+    command_parser("bench", help="sequential latency and throughput of each cached node through the running selector")
     sub = commands.add_parser("auto")
     actions = sub.add_subparsers(dest="auto_action", required=True, parser_class=Parser)
-    enable = actions.add_parser("enable", help="opt in to automatic failover between pinned nodes ordered by preference")
+
+    def auto_parser(name, **kwargs):
+        sub = actions.add_parser(name, **kwargs)
+        sub.add_argument("--json", action="store_true", help="print one-line redacted JSON")
+        return sub
+
+    enable = auto_parser("enable", help="opt in to automatic failover between pinned nodes ordered by preference")
     group = enable.add_mutually_exclusive_group(required=True)
     group.add_argument("--node", action="append", metavar="NODE", help="candidate node, highest priority first; repeatable")
     group.add_argument("--nodes", metavar="A,B,...", help="comma-separated candidate nodes, highest priority first")
     enable.add_argument("--fail-after", type=int)
     enable.add_argument("--recover-after", type=int)
     enable.add_argument("--cooldown", type=int)
-    actions.add_parser("disable")
-    replace = actions.add_parser("set-candidates", help="replace the ordered candidate list of the existing policy")
+    auto_parser("disable")
+    replace = auto_parser("set-candidates", help="replace the ordered candidate list of the existing policy")
     group = replace.add_mutually_exclusive_group(required=True)
     group.add_argument("--node", action="append", metavar="NODE")
     group.add_argument("--nodes", metavar="A,B,...")
-    actions.add_parser("resume", help="clear the pause a manual selection caused")
-    actions.add_parser("status")
+    auto_parser("resume", help="clear the pause a manual selection caused")
+    auto_parser("status", help="readable policy view; --json for one-line JSON")
     args = parser.parse_args(argv)
     store = Store(args.sources_dir)
     if args.command in {"list", "nodes", "status", "export"}:
@@ -1202,7 +1424,7 @@ def main(argv=None, directory=None, allow_directory_override=True):
             del value["sources"][args.id]
             value["cache"].pop(args.id, None)
         result = {"result": "removed_pending_apply"}
-    print(encode(result).decode())
+    _write_result(result, args)
 
 
 # Only these fixed reasons may cross the local-setup verification boundary.
