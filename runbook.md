@@ -208,6 +208,8 @@ Darwin 二进制，见 [macOS 使用说明](docs/macos.md#新机器实验性常�
 | 升级核心和地理数据 | `nmd mihomo-update` 先按发布资产的 SHA-256 校验官方 gz，再替换核心。核心阶段成功后自动执行地理数据更新。Linux 本机使用不带 `-v3` 后缀的 `mihomo-linux-<arch>-<tag>.gz`，路径为 `/usr/bin/mihomo`。VPS 使用 `/usr/local/bin/mihomo`，amd64 且 CPU 有 avx2 时选 `-v3` |
 | 仅更新地理数据 | `nmd geo-update` 按发布附带的 `.sha256sum` 校验 `geoip.metadb` 与 `geosite.dat`，分别安装为 `/etc/mihomo/geoip.metadb` 与 `/etc/mihomo/GeoSite.dat` |
 
+两个命令会在终端按文件显示下载进度，并提示校验与安装阶段。重定向标准错误时，进度以普通阶段日志呈现。
+
 两个更新命令都需要系统权限。每一阶段在下载和校验通过后才停止正在运行的 mihomo，替换文件，
 然后重启服务。原先停止的服务保持停止。替换后启动失败时，脚本尽力恢复该阶段已有的文件并再尝试
 启动。核心已更新而地理数据阶段失败时，整条命令返回失败，核心保留新版本；修复报错后可单独重试

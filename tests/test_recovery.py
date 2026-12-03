@@ -10,18 +10,34 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _bash(text, timeout=15):
+def _bash(text, timeout=15, *, terminal=False):
     """Run bash -c without host startup files. Invalid UTF-8 becomes visible escapes."""
     env = os.environ.copy()
     for key in ('BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS', 'POSIXLY_CORRECT', 'MIHOMO'):
         env.pop(key, None)
     env['PYTHONIOENCODING'] = 'utf-8'
     env['PYTHONUTF8'] = '1'
-    completed = subprocess.run(['bash', '-c', text], capture_output=True, env=env, timeout=timeout)
+    if terminal:
+        master, slave = os.openpty()
+    try:
+        completed = subprocess.run(['bash', '-c', text], stdout=subprocess.PIPE,
+                                   stderr=slave if terminal else subprocess.PIPE,
+                                   env=env, timeout=timeout)
+        stderr = completed.stderr
+        if terminal:
+            # The mocked commands emit only a few lines. Keep the slave open
+            # while reading so Linux reports an empty buffer instead of EIO.
+            os.set_blocking(master, False)
+            with os.fdopen(master, 'rb', closefd=False) as stream:
+                stderr = stream.read() or b''
+    finally:
+        if terminal:
+            os.close(slave)
+            os.close(master)
     return subprocess.CompletedProcess(
         completed.args, completed.returncode,
         completed.stdout.decode('utf-8', errors='backslashreplace'),
-        completed.stderr.decode('utf-8', errors='backslashreplace'))
+        stderr.decode('utf-8', errors='backslashreplace'))
 
 
 class RecoveryTests(unittest.TestCase):
@@ -31,8 +47,8 @@ class RecoveryTests(unittest.TestCase):
         self.base = Path(self.temp.name)
         self.events = self.base / 'events'
 
-    def shell(self, text):
-        return _bash(text)
+    def shell(self, text, *, terminal=False):
+        return _bash(text, terminal=terminal)
 
     def event_log(self):
         if not self.events.exists():
@@ -369,7 +385,10 @@ nmd_command geo-update
         self.assertTrue((config / 'GeoSite.dat').is_file())
         events = self.event_log()
         self.assertNotIn('mihomo/releases', events)
+        self.assertNotIn('--progress-bar', events)
         self.assertLess(events.find('systemctl stop mihomo'), events.find('systemctl restart mihomo'))
+        self.assertIn('下载 geoip.metadb', result.stderr)
+        self.assertIn('下载 geosite.dat', result.stderr)
         self.assertIn('PASS geoip.metadb GeoSite.dat', result.stdout)
 
     def test_local_updates_check_hash_before_stopping(self):
@@ -475,7 +494,7 @@ update_mihomo_binary
         chained = script.replace(
             'update_mihomo_binary\n',
             'require_root() { :; }\nmain mihomo-update\n')
-        result = self.shell(chained)
+        result = self.shell(chained, terminal=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('PASS mihomo v9.9.9', result.stdout)
         self.assertIn('PASS geoip.metadb GeoSite.dat', result.stdout)
@@ -483,6 +502,7 @@ update_mihomo_binary
         self.assertEqual((config / 'geoip.metadb').read_text(), 'geo-geoip.metadb\n')
         self.assertEqual((config / 'GeoSite.dat').read_text(), 'geo-geosite.dat\n')
         events = self.event_log()
+        self.assertEqual(events.count('--progress-bar'), 3)
         self.assertEqual(events.count('systemctl stop mihomo'), 2)
         self.assertLess(events.find('systemctl stop mihomo'), events.find('systemctl restart mihomo'))
 
@@ -548,7 +568,7 @@ nmd_command mihomo-update
         self.assertEqual((config / 'config.yaml').read_text(), 'keep-config')
         self.assertFalse((config / 'geoip.metadb').exists())
         self.events.write_text('')
-        result = self.shell(script)
+        result = self.shell(script, terminal=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('PASS mihomo v9.9.9', result.stdout)
         self.assertIn('PASS geoip.metadb GeoSite.dat', result.stdout)
@@ -557,6 +577,7 @@ nmd_command mihomo-update
         self.assertEqual((config / 'geoip.metadb').read_text(), 'geo-geoip.metadb\n')
         self.assertEqual((config / 'GeoSite.dat').read_text(), 'geo-geosite.dat\n')
         events = self.event_log()
+        self.assertEqual(events.count('--progress-bar'), 3)
         self.assertEqual(events.count('systemctl stop mihomo'), 2)
         self.assertIn('mihomo/releases', events)
         self.assertIn('meta-rules-dat', events)

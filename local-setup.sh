@@ -570,6 +570,14 @@ install_regular() {
   mv -f "$dest.new" "$dest"
 }
 
+download_update_asset() {
+  local seconds=$1 dest=$2 url=$3
+  local -a progress=(--silent)
+  if [[ -t 2 ]]; then progress=(--no-silent --progress-bar); fi
+  printf '正在下载 %s\n' "${url##*/}" >&2
+  curl --connect-timeout 10 --max-time "$seconds" -fSL "${progress[@]}" -o "$dest" "$url"
+}
+
 # Home package line matches fetch-assets.sh: mihomo-linux-<arch>-<tag>.gz, no v3 suffix.
 update_mihomo_binary() {
   local stage body tag name digest was_active=0 arch
@@ -582,17 +590,20 @@ update_mihomo_binary() {
   stage=$(mktemp -d)
   stage=$(cd "$stage" && pwd -P)
   trap '[[ -n ${stage:-} ]] && rm -rf -- "$stage"; trap - RETURN' RETURN
+  echo '正在读取 mihomo 发布信息' >&2
   body=$(mihomo_release_body)
   tag=$(mihomo_tag_from_body "$body")
   name="mihomo-linux-${arch}-${tag}.gz"
   digest=$(mihomo_digest_for "$body" "$name")
-  curl --connect-timeout 10 --max-time 180 -fsSL -o "$stage/mihomo.gz" \
+  download_update_asset 180 "$stage/mihomo.gz" \
     "https://github.com/MetaCubeX/mihomo/releases/download/${tag}/${name}"
+  printf '正在校验 %s 的 SHA-256\n' "$name" >&2
   check_sha256 "$digest" "$stage/mihomo.gz" || return 1
   gunzip "$stage/mihomo.gz"
   chmod 755 "$stage/mihomo"
   refuse_special_file "$MIHOMO"
   [[ ! -f $MIHOMO ]] || cp -p "$MIHOMO" "$stage/old-mihomo"
+  printf '正在安装 mihomo %s\n' "$tag" >&2
   systemctl is-active --quiet mihomo && was_active=1
   if (( was_active )); then systemctl stop mihomo; fi
   install_regular 755 "$stage/mihomo" "$MIHOMO"
@@ -617,7 +628,8 @@ update_geo_data() {
   trap '[[ -n ${stage:-} ]] && rm -rf -- "$stage"; trap - RETURN' RETURN
   for name in geoip.metadb geosite.dat; do
     base=https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest
-    curl --connect-timeout 10 --max-time 180 -fsSL -o "$stage/$name" "$base/$name"
+    download_update_asset 180 "$stage/$name" "$base/$name"
+    printf '正在校验 %s 的 SHA-256\n' "$name" >&2
     curl --connect-timeout 10 --max-time 30 -fsSL -o "$stage/$name.sha256sum" "$base/$name.sha256sum"
     digest=$(checksum_digest "$stage/$name.sha256sum" "$name")
     check_sha256 "$digest" "$stage/$name" || return 1
@@ -625,6 +637,7 @@ update_geo_data() {
   refuse_special_file "$CONFIG_DIR/geoip.metadb" "$CONFIG_DIR/GeoSite.dat"
   [[ ! -f $CONFIG_DIR/geoip.metadb ]] || cp -p "$CONFIG_DIR/geoip.metadb" "$stage/old-geoip.metadb"
   [[ ! -f $CONFIG_DIR/GeoSite.dat ]] || cp -p "$CONFIG_DIR/GeoSite.dat" "$stage/old-GeoSite.dat"
+  echo '正在安装地理数据' >&2
   systemctl is-active --quiet mihomo && was_active=1
   if (( was_active )); then systemctl stop mihomo; fi
   install_regular 644 "$stage/geoip.metadb" "$CONFIG_DIR/geoip.metadb"
