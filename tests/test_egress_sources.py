@@ -868,6 +868,52 @@ class CLITests(SourceFixture):
         self.assertIn("\n来源\n", self.invoke("list").stdout)
         self.assertIn("\n", self.invoke("export").stdout)
 
+    def test_text_cli_hides_nonprinting_labels_but_preserves_json(self):
+        _linux_source_cli(self)
+        display_name = "SYNTHETIC_CHANNEL\u009b2J"
+        e.put_source(self.store, "sub-a", {"kind": "subscription", "url": URL,
+                                           "display_name": display_name})
+        labels = ["正常节点👩\u200d💻", "SYNTHETIC_C1\u009b2J", "SYNTHETIC_LINE\u2028end",
+                  "SYNTHETIC_PARAGRAPH\u2029end", "SYNTHETIC_SURROGATE\ud800",
+                  "SYNTHETIC_ESC\x1b[2J"]
+        fixture = self.base / "nonprinting.json"
+        fixture.write_bytes(e.encode({"proxies": [
+            {"name": label, "type": "socks5", "server": "192.0.2.20", "port": 1080,
+             "username": "SYNTHETIC_USER", "password": "SYNTHETIC_PASSWORD"}
+            for label in labels]}))
+        fixture.chmod(0o600)
+        e.refresh(self.store, "sub-a", fixture)
+        expected = {node["name"]: node["display"]
+                    for node in self.store.load()["cache"]["sub-a"]["nodes"]}
+        for args in (("nodes",), ("status", "--offline")):
+            with self.subTest(args=args):
+                text = self.invoke(*args)
+                self.assertEqual(text.returncode, 0, text.stderr)
+                self.assertEqual(text.stderr, "")
+                self.assertIn(labels[0], text.stdout)
+                for label in labels[1:] + [display_name]:
+                    self.assertNotIn(label, text.stdout)
+                for marker in ("SYNTHETIC_C1", "SYNTHETIC_LINE", "SYNTHETIC_PARAGRAPH",
+                               "SYNTHETIC_SURROGATE", "SYNTHETIC_ESC", "SYNTHETIC_CHANNEL"):
+                    self.assertNotIn(marker, text.stdout)
+                for char in ("\u009b", "\u2028", "\u2029", "\x1b"):
+                    self.assertNotIn(char, text.stdout)
+                compact = self.invoke(*args, "--json")
+                self.assertEqual(compact.returncode, 0, compact.stderr)
+                self.assertEqual(len(compact.stdout.splitlines()), 1)
+                view = json.loads(compact.stdout)
+                self.assertEqual({node["id"]: node["display"] for node in view["nodes"]}, expected)
+                self.assertEqual(view["sources"][0]["display_name"], display_name)
+                self.assertEqual(set(expected.values()), set(labels))
+                for output in (text.stdout, compact.stdout):
+                    for secret in (URL, "SYNTHETIC_PASSWORD", "SYNTHETIC_USER", "192.0.2.20"):
+                        self.assertNotIn(secret, output)
+        for args in (("list",), ("list", "--json"), ("export",), ("export", "--json")):
+            result = self.invoke(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("SYNTHETIC_", result.stdout)
+            self.assertNotIn(labels[0], result.stdout)
+
     def test_delay_cli_without_controller_reports_sanitized_failure(self):
         _linux_source_cli(self)
         self.populate()
