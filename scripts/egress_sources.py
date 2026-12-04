@@ -1114,7 +1114,9 @@ def _scalar(value):
     if isinstance(value, bool):
         return "yes" if value else "no"
     text = str(value)
-    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+    # Preserve the old JSON path, but do not emit terminal controls, Unicode
+    # line separators or lone surrogates into a human-readable cell.
+    if any(unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in text):
         return "-"
     return text
 
