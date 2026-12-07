@@ -1944,6 +1944,41 @@ class TailnetBindAndTimerTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(captured["seconds"], 300)
 
+    def test_takeover_start_reexec_accepts_a_uv_interpreter(self):
+        # Keep the real euid. Patching it would make the interpreter look
+        # unowned: cli_daemon and the trust check share the os module.
+        if os.geteuid() == 0:
+            self.skipTest("reexec only runs when not root")
+        import macos_takeover
+        from test_macos_takeover import uv_interpreter_layout
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = uv_interpreter_layout(Path(tmp))
+            captured = {}
+
+            def execv(program, argv):
+                captured["program"] = program
+                captured["argv"] = list(argv)
+                raise SystemExit(0)
+
+            stderr = io.StringIO()
+            with patch.object(d, "_mutation_gate", return_value=None), \
+                    patch.object(macos_takeover, "_trusted_sudo",
+                                 return_value=Path("/usr/bin/sudo")), \
+                    patch.object(macos_takeover, "_trusted_script",
+                                 return_value=Path("/usr/bin/nmd-script")), \
+                    patch.object(macos_takeover.sys, "executable", str(layout["shim"])), \
+                    patch.object(macos_takeover.os, "execv", side_effect=execv), \
+                    patch.object(macos_takeover.os, "execvp",
+                                 side_effect=AssertionError("execvp")), \
+                    contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    d.cli_daemon(["takeover-start", "--rollback-after", "5m"])
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertEqual(captured["program"], "/usr/bin/sudo")
+            self.assertEqual(captured["argv"], [
+                "/usr/bin/sudo", "--", str(layout["real"]), "/usr/bin/nmd-script",
+                "daemon", "takeover-start", "--rollback-after", "5m"])
+
 
 class SourceSafetyTests(unittest.TestCase):
     def test_source_keeps_the_mutation_surface_closed(self):
