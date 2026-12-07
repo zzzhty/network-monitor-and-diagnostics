@@ -299,6 +299,7 @@ const server = http.createServer((req, res) => {
     await refresh();
     await page.locator('[data-page="egress"]').click();
     assert.equal(await page.locator('#egress').isVisible(), true);
+    await page.locator('#channel-add-toggle').click();
     assert.match(await page.locator('#egress-current-name').textContent(), /香港 01 \| IEPL/);
     assert.equal(await page.locator('#egress-node-list img').count(), 0);
     assert.match(await page.locator('#auto-timeline').textContent(), /自动切换/);
@@ -429,6 +430,7 @@ const server = http.createServer((req, res) => {
     await page.locator('.delay-btn[data-node="nmd-sub-a-0123456789abcdef0123"]').click();
     await page.waitForFunction(() => document.querySelector('#egress-node-list').textContent.includes('失败'));
     failingNodes.length = 0;
+    await page.locator('#auto-editor > summary').click();
     await page.locator('#auto-candidate-rows select[data-rank="0"]').selectOption('nmd-sub-a-0123456789abcdef0123');
     await page.locator('#auto-candidate-rows select[data-rank="1"]').selectOption('nmd-sub-a-0123456789abcdef0123');
     const policyPostsBefore = posts.length;

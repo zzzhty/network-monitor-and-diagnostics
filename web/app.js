@@ -16,7 +16,7 @@
   applyTheme(storedTheme === 'light' || storedTheme === 'dark' || storedTheme === 'system' ? storedTheme : null);
   let busy = false, snapshot = null, failure = null, sources = null, pendingSelect = false, capabilities = null;
   const delayResults = new Map(), pendingDelay = new Set(), renameDrafts = new Map(), pendingRefresh = new Set();
-  let pendingChannel = false, pendingPolicy = false, candidateDrafts = null, diagnoseReport = null, pendingDiagnose = false;
+  let pendingChannel = false, channelFormOpen = false, pendingPolicy = false, candidateDrafts = null, diagnoseReport = null, pendingDiagnose = false;
   let configState = null, configLoading = false, pendingConfig = false, daemonStatus = null;
   let exitState = null, pendingExit = false, exitEpoch = 0;
   let deployment = null, pendingDeployment = false, deploymentEpoch = 0, deploymentNotice = '';
@@ -30,6 +30,15 @@
   const text = (id, value) => { $(id).textContent = value; };
   const finite = value => typeof value === 'number' && Number.isFinite(value);
   const date = value => finite(value) ? new Date(value * 1000).toLocaleString('zh-CN', { hour12: false, timeZoneName: 'short' }) : '未知';
+  const clock = value => finite(value) ? new Date(value * 1000).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
+  const shortWhen = value => {
+    if (!finite(value)) return '';
+    const when = new Date(value * 1000);
+    const hm = when.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+    return `${when.getMonth() + 1}/${when.getDate()} ${hm}`;
+  };
+  const msText = seconds => finite(seconds) && seconds >= 0 ? `${(seconds * 1000).toFixed(1)} ms` : '';
+  const timingFields = [['dns', 'DNS'], ['connect', '连接'], ['tls', 'TLS'], ['first_byte', '首字节'], ['total', '总计']];
   const elapsed = seconds => {
     if (!finite(seconds) || seconds < 0) return '未知';
     seconds = Math.floor(seconds);
@@ -86,12 +95,25 @@
     card.classList.toggle('status-unknown', kind !== 'success');
   }
   const empty = value => make('div', value, 'empty');
-  function details(pairs) {
-    const dl = make('dl', undefined, 'details');
+  function details(pairs, extra) {
+    const dl = make('dl', undefined, extra ? `details ${extra}` : 'details');
     for (const [key, value] of pairs) {
       const item = make('div'); item.append(make('dt', key), make('dd', value)); dl.append(item);
     }
     return dl;
+  }
+  function evidenceFold(payload) {
+    const fold = make('details', undefined, 'evidence-fold');
+    fold.append(make('summary', '证据'), make('pre', JSON.stringify(payload, null, 2), 'evidence'));
+    return fold;
+  }
+  function passiveSummary(sample) {
+    const flagged = value => value !== null && value !== undefined && value !== false && value !== '';
+    const interfaces = Array.isArray(sample.interfaces) ? sample.interfaces.length : 0;
+    const routes = Array.isArray(sample.ipv4_default_routes) && sample.ipv4_default_routes.length > 0;
+    const service = flagged(sample.service_observation_error) ? '服务观测有误' : '服务观测无报错';
+    const route = flagged(sample.route_observation_error) ? '路由观测有误' : '路由观测无报错';
+    return `接口 ${interfaces} 个 · ${routes ? '有 IPv4 默认路由' : '无 IPv4 默认路由'} · ${service} · ${route}`;
   }
   function valid(value) {
     return value && value.schema_version === 1 && value.collector && typeof value.collector === 'object' && ['samples', 'incidents', 'gaps'].every(key => Array.isArray(value[key]) && value[key].every(row => row && typeof row === 'object' && !Array.isArray(row)));
@@ -281,7 +303,11 @@
   function note(message) { text('egress-action-note', message || ''); }
   function renderChannels() {
     const canManage = channelManagementEnabled();
-    $('channel-add-form').hidden = !canManage;
+    if (!canManage) channelFormOpen = false;
+    const toggle = $('channel-add-toggle');
+    toggle.hidden = !canManage;
+    toggle.setAttribute('aria-expanded', channelFormOpen ? 'true' : 'false');
+    $('channel-add-form').hidden = !channelFormOpen;
     $('channel-create-fields').disabled = !canManage || pendingChannel;
     const subscription = $('channel-kind').value === 'subscription';
     $('channel-subscription-fields').hidden = !subscription;
@@ -609,7 +635,6 @@
     const runtime = snapshot?.collector?.auto_runtime || null;
     const candidates = Array.isArray(auto?.candidates) ? auto.candidates : [];
     const targetName = Number.isInteger(runtime?.target) ? ` · 当前目标：候选 ${runtime.target + 1}` : '';
-    const runtimeDetail = runtimeStateNames[runtime?.state] ? ` · ${runtimeStateNames[runtime.state]}` : '';
     const cooldownLeft = finite(runtime?.cooldown_remaining) && runtime.cooldown_remaining > 0
       ? ` · 切换冷却剩 ${runtime.cooldown_remaining} 周期` : '';
     const activeChannel = sources?.sources?.find(channel => nodes.some(node => node.id === sources.active && node.source === channel.id));
@@ -633,7 +658,9 @@
         select.type = 'button'; select.dataset.node = node.id; select.disabled = pendingSelect || deploymentBusy() || !canControl;
         const dot = make('span', undefined, 'node-dot');
         dot.append(statusIcon(active ? 'dot-filled' : 'dot-hollow'));
-        select.append(dot, make('span', node.display || node.id, 'node-name'), make('span', node.id, 'node-id'));
+        select.append(dot, make('span', node.display || node.id, 'node-name'));
+        if (active) select.append(make('span', '当前', 'node-current'));
+        select.append(make('span', node.id, 'node-id'));
         const delay = make('button', '测速', 'delay-btn');
         delay.type = 'button'; delay.dataset.node = node.id; delay.disabled = pendingDelay.has(node.id) || !canControl;
         const failedDelay = delayResults.has(node.id) && delayResults.get(node.id) === false;
@@ -659,9 +686,14 @@
     const candidatesText = candidates.length
       ? candidates.map((pin, index) => `候选${index + 1} ${displayOf(pin.node)}${runtime?.target === index ? ' ●当前' : ''}`).join(' · ')
       : '';
+    const currentPin = Number.isInteger(runtime?.target) ? candidates[runtime.target] : null;
+    const healthLead = runtime?.state === 'active' ? '健康' : '';
+    const stateLead = runtime?.state && runtime.state !== 'active' ? (runtimeStateNames[runtime.state] || '') : '';
+    const enabledLine = ['运行中', healthLead, currentPin ? `当前 ${displayOf(currentPin.node)}` : '', candidatesText, stateLead]
+      .filter(Boolean).join(' · ') + cooldownLeft;
     text('auto-state', !sources ? '通道数据不可用。' : !auto ? '自动切换未启用。'
       : auto.paused ? '已暂停：手动选择优先；明确恢复后才继续评估原有候选。'
-      : auto.enabled ? `运行中 · ${candidatesText}${runtimeDetail}${cooldownLeft}` : '已停用。');
+      : auto.enabled ? enabledLine : '已停用。');
     text('auto-policy', auto ? `连续失败 ${auto.fail_after} 次切到下一健康候选 · 更高优先候选连续成功 ${auto.recover_after} 次回切 · 切换后冷却 ${auto.cooldown} 周期` : '');
     renderCandidateRows(nodes, auto);
     text('auto-enable', auto?.enabled ? '更新候选列表' : '保存并启用候选');
@@ -683,9 +715,18 @@
     const recent = sample => fresh && finite(sample.observed_at) && now - sample.observed_at >= -2 && now - sample.observed_at <= threshold;
     let message = '尚无监控数据。网络状态未知，请通过 nmd CLI 配置并启动采集器。';
     if (failure) message = `${failure} 当前状态未知；旧记录仅供历史参考。`;
-    else if (fresh) message = `快照读取正常 · 最近采样 ${elapsed(Math.max(0, age))}前 · 每 5 秒刷新。最近有采样不代表采集器仍在运行。`;
-    else if (c && c.state !== 'no_data') message = `监控数据已过期或时间无效，当前网络状态未知。超过 ${threshold} 秒无新采样即视为过期。`;
-    text('connection', message); $('connection').classList.toggle('fresh', fresh);
+    else if (!fresh && c && c.state !== 'no_data') message = `监控数据已过期或时间无效，当前网络状态未知。超过 ${threshold} 秒无新采样即视为过期。`;
+    $('connection').classList.remove('fresh');
+    if (fresh) {
+      $('connection').hidden = true;
+      $('snapshot-freshness').hidden = false;
+      text('snapshot-freshness', `${elapsed(Math.max(0, age))}前 · 每 5 秒刷新`);
+    } else {
+      $('connection').hidden = false;
+      $('snapshot-freshness').hidden = true;
+      text('connection', message);
+      text('snapshot-freshness', '');
+    }
     text('collector-state', demoMode ? '模拟样本' : fresh ? '最近有采样' : '未知');
     // The question mark covers demo, a missing sample, and a failed read.
     // The clock is only a real snapshot past the freshness threshold.
@@ -694,10 +735,25 @@
       : 'unknown';
     placeCollectorMark(collectorIcon);
     text('collector-detail', demoMode ? '临时合成记录；未运行真实采集器' : fresh ? '进程是否仍运行：未验证' : failure ? '无法确认当前监控状态' : c?.state === 'no_data' ? '尚无采集记录' : '数据不新鲜或未提供');
-    text('sample-time', date(c?.last_sample_at));
+    const sampleEl = $('sample-time');
+    sampleEl.textContent = clock(c?.last_sample_at);
+    sampleEl.title = finite(c?.last_sample_at) ? date(c.last_sample_at) : '';
     text('sample-age', age === null ? '暂无采样时间' : `${elapsed(age)}前 · 本地时区`);
     const incidents = (snapshot?.incidents || []).slice(0, 100);
-    text('incident-count', fresh ? String(incidents.filter(item => !finite(item.recovered_at) && !item.end_reason).length) : '未知');
+    const openIncidents = incidents.filter(item => !finite(item.recovered_at) && !item.end_reason);
+    text('incident-count', fresh ? String(openIncidents.length) : '未知');
+    const recoveredAt = incidents.reduce((latest, item) => (
+      item.end_reason === 'recovered' && finite(item.recovered_at) && item.recovered_at > latest ? item.recovered_at : latest
+    ), -Infinity);
+    const incidentNote = $('incident-note');
+    const incidentBase = '仅统计返回记录，非完整历史总数';
+    if (fresh && openIncidents.length === 0 && recoveredAt > -Infinity) {
+      incidentNote.textContent = `最近恢复 ${shortWhen(recoveredAt)} · ${incidentBase}`;
+      incidentNote.title = date(recoveredAt);
+    } else {
+      incidentNote.textContent = incidentBase;
+      incidentNote.title = '';
+    }
     const byId = new Map();
     for (const sample of snapshot?.samples || []) if (typeof sample.id === 'string' && !byId.has(sample.id)) byId.set(sample.id, sample);
     const samples = Array.from(byId.values()).slice(0, 100);
@@ -709,9 +765,18 @@
       const pathRail = state === 'success' ? 'status-ok' : state === 'failure' ? 'status-fail' : 'status-unknown';
       const card = make('article', undefined, `card ${pathRail}`), head = make('div', undefined, 'path-head');
       head.append(make('h2', pathName(path)), markedBadge(state, undefined, pathIcon));
-      card.append(head, make('p', path === 'system' ? 'SYSTEM DEFAULT / OS ROUTING' : 'EXPLICIT PROXY / CONFIGURED ENDPOINT', 'path-code'));
+      card.append(head);
       card.append(make('p', group.length ? `${group.length} 项最近探测 · ${state === 'unknown' ? '当前结果不足以判断' : state === 'failure' ? '存在失败探测，请检查证据' : '所列最近探测成功'}` : '暂无对应路径的探测数据', 'muted'));
       card.append(make('p', path === 'system' ? '可能经过 TUN 或出口节点，不表示绕过代理。' : '仅表示指定代理端点路径，不代表全部系统流量。', 'muted'));
+      if (group.length) {
+        const list = make('ul', undefined, 'path-probes');
+        for (const item of group) {
+          const line = make('li');
+          line.append(make('span', item.id || '未知探测', 'path-probe-id'), make('span', msText(item.timings?.total) || '未提供', 'path-probe-ms'));
+          list.append(line);
+        }
+        card.append(list);
+      }
       $('paths').append(card);
     }
     $('gaps').replaceChildren();
@@ -719,7 +784,9 @@
     if (!gaps.length) $('gaps').append(make('p', '当前快照未记录空窗；这不保证历史监控连续或网络正常。', 'muted'));
     for (const gap of gaps) {
       const reason = { collector_restart: '采集器重启', sleep_or_clock_jump: '休眠或时钟跳变' }[gap.reason] || String(gap.reason || '未知原因');
-      $('gaps').append(make('p', `${date(gap.start)} → ${date(gap.end)} · ${reason} · ${elapsed(finite(gap.end) && finite(gap.start) ? gap.end - gap.start : null)}`, 'muted'));
+      const span = finite(gap.end) && finite(gap.start) ? gap.end - gap.start : null;
+      const longRestart = gap.reason === 'collector_restart' && finite(span) && span >= 180;
+      $('gaps').append(make('p', `${date(gap.start)} → ${date(gap.end)} · ${reason} · ${elapsed(span)}`, longRestart ? 'gap-long' : 'muted'));
     }
     $('probe-list').replaceChildren();
     if (!samples.length) $('probe-list').append(empty('暂无探测结果。缺少数据不代表成功。'));
@@ -731,8 +798,11 @@
       const card = make('article', undefined, `card ${sampleRail}`), head = make('div', undefined, 'row-head');
       head.append(make('h2', sample.id), markedBadge(sampleStatus, sampleRecent ? statusName(sample.status) : `当前未知 · 历史${statusName(sample.status)}`, sampleIcon));
       const total = sample.timings?.total;
-      card.append(head, details([['路径 / 类型', `${pathName(sample.path)} / ${sample.type || '未知'}`], ['观测时间', date(sample.observed_at)], ['总耗时', finite(total) && total >= 0 ? `${(total * 1000).toFixed(1)} ms` : '未提供']]));
-      card.append(make('pre', JSON.stringify({ error: sample.error ?? null, http_status: sample.http_status ?? null, timings_seconds: sample.timings || {}, ...(sample.type === 'passive' ? { synthetic: sample.synthetic ?? false, platform: sample.platform, interfaces: sample.interfaces, interface_states: sample.interface_states, interface_observation_error: sample.interface_observation_error, route_observation_error: sample.route_observation_error, services: sample.services, service_observation_error: sample.service_observation_error, ipv4_default_routes: sample.ipv4_default_routes, route_fingerprint: sample.route_fingerprint, macos_readonly: sample.macos_readonly ?? null } : {}) }, null, 2), 'evidence'));
+      const timings = sample.timings && typeof sample.timings === 'object' ? sample.timings : {};
+      card.append(head, details([['路径 / 类型', `${pathName(sample.path)} / ${sample.type || '未知'}`], ['观测时间', date(sample.observed_at)], ['总耗时', msText(total) || '未提供']]));
+      card.append(details(timingFields.map(([key, label]) => [label, msText(timings[key])]), 'timings'));
+      if (sample.type === 'passive') card.append(make('p', passiveSummary(sample), 'muted'));
+      card.append(evidenceFold({ error: sample.error ?? null, http_status: sample.http_status ?? null, timings_seconds: sample.timings || {}, ...(sample.type === 'passive' ? { synthetic: sample.synthetic ?? false, platform: sample.platform, interfaces: sample.interfaces, interface_states: sample.interface_states, interface_observation_error: sample.interface_observation_error, route_observation_error: sample.route_observation_error, services: sample.services, service_observation_error: sample.service_observation_error, ipv4_default_routes: sample.ipv4_default_routes, route_fingerprint: sample.route_fingerprint, macos_readonly: sample.macos_readonly ?? null } : {}) }));
       $('probe-list').append(card);
     }
     $('incident-list').replaceChildren();
@@ -827,6 +897,13 @@
     finally { await Promise.all([sourceRequest, deploymentRequest]); clearTimeout(timeout); busy = false; $('refresh').disabled = false; render(); }
   }
   const titles = { overview: '网络概览', probes: '探测明细', incidents: '事件记录', egress: '出口节点', help: '设置与帮助' };
+  const subtitles = {
+    overview: '区分访问路径，以实际探测证据观察网络。',
+    probes: '每条探测先看毫秒分解，原始记录收在证据里。',
+    incidents: '已记录事件的起止、恢复和证据。',
+    egress: '当前出口、节点切换和通道配置。',
+    help: '本面板能做的事，以及它故意不做的事。',
+  };
   document.querySelectorAll('[data-page]').forEach(button => button.addEventListener('click', () => {
     document.querySelectorAll('.page').forEach(page => { page.hidden = page.id !== button.dataset.page; });
     document.querySelectorAll('[data-page]').forEach(nav => {
@@ -834,6 +911,7 @@
       if (nav === button) nav.setAttribute('aria-current', 'page'); else nav.removeAttribute('aria-current');
     });
     text('page-title', titles[button.dataset.page]);
+    text('page-subtitle', subtitles[button.dataset.page]);
     if (button.dataset.page === 'help' && configState && !configState.dirty) loadConfig(true);
   }));
   async function controlSelect(id) {
@@ -880,6 +958,11 @@
     if (select) controlSelect(select.dataset.node);
   });
   $('channel-kind').addEventListener('change', renderChannels);
+  $('channel-add-toggle').addEventListener('click', () => {
+    if (!channelManagementEnabled()) return;
+    channelFormOpen = !channelFormOpen;
+    renderChannels();
+  });
   $('channel-add-form').addEventListener('submit', async event => {
     event.preventDefault();
     if (!channelManagementEnabled() || pendingChannel) return;
