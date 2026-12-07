@@ -1176,6 +1176,333 @@ class WorkdirTests(unittest.TestCase):
                 mod.resolve_geodata_dir("relative/geodata")
 
 
+class _StatUid:
+    """``os.stat_result`` has no ``_replace``. Keep every field, change the uid."""
+
+    def __init__(self, info, uid):
+        self._info = info
+        self.st_uid = uid
+
+    def __getattr__(self, name):
+        return getattr(self._info, name)
+
+
+def uv_interpreter_layout(base, *, bin_link=False, shim="absolute"):
+    """uv's macOS interpreter: a file shim plus a version-prefix directory symlink.
+
+    ``base/.local/bin/python3`` points through
+    ``cpython-3.13-macos-aarch64-none``, a relative symlink to
+    ``cpython-3.13.15-macos-aarch64-none``. ``shim="relative"`` stores the
+    file hop with ``..``. ``bin_link`` also links ``bin/python3`` to ``python3.13``.
+    """
+    base = Path(base)
+    versioned = base / "share" / "uv" / "python" / "cpython-3.13.15-macos-aarch64-none"
+    bindir = versioned / "bin"
+    bindir.mkdir(parents=True)
+    real = bindir / "python3.13"
+    real.write_bytes(b"interpreter\n")
+    if bin_link:
+        (bindir / "python3").symlink_to("python3.13")
+    alias = versioned.parent / "cpython-3.13-macos-aarch64-none"
+    alias.symlink_to(versioned.name, target_is_directory=True)
+    shim_dir = base / ".local" / "bin"
+    shim_dir.mkdir(parents=True)
+    leaf = "python3" if bin_link else "python3.13"
+    link = shim_dir / "python3"
+    target = alias / "bin" / leaf
+    if shim == "relative":
+        link.symlink_to(os.path.relpath(target, shim_dir))
+    elif shim == "absolute":
+        link.symlink_to(target)
+    else:
+        raise AssertionError(shim)
+    for directory in (
+            base,
+            base / "share",
+            base / "share" / "uv",
+            base / "share" / "uv" / "python",
+            versioned,
+            bindir,
+            base / ".local",
+            shim_dir):
+        os.chmod(directory, 0o700)
+    os.chmod(real, 0o755)
+    return {"shim": link, "alias": alias, "real": real, "versioned": versioned}
+
+
+class InterpreterTrustTests(unittest.TestCase):
+    """Interpreter hops can be trusted. Config, state, and geodata symlinks cannot."""
+
+    @contextlib.contextmanager
+    def _no_realpath(self):
+        def boom(*_args, **_kwargs):
+            raise AssertionError("realpath")
+
+        with patch.object(mod.Path, "resolve", boom), \
+                patch.object(mod.os.path, "realpath", boom):
+            yield
+
+    def _run(self, executable):
+        with self._no_realpath(), patch.object(mod.sys, "executable", str(executable)):
+            return mod._trusted_interpreter()
+
+    def test_uv_two_hop_layout_resolves_to_the_real_interpreter(self):
+        for shim in ("absolute", "relative"):
+            for bin_link in (False, True):
+                with self.subTest(shim=shim, bin_link=bin_link):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        layout = uv_interpreter_layout(Path(tmp), bin_link=bin_link, shim=shim)
+                        shim_text = os.readlink(layout["shim"])
+                        self.assertIn("cpython-3.13-macos-aarch64-none", shim_text)
+                        self.assertNotIn("cpython-3.13.15", shim_text)
+                        self.assertEqual(os.readlink(layout["alias"]), layout["versioned"].name)
+                        resolved = self._run(layout["shim"])
+                        self.assertEqual(resolved, layout["real"])
+                        self.assertNotIn("cpython-3.13-macos-aarch64-none", resolved.parts)
+                        self.assertIn("cpython-3.13.15-macos-aarch64-none", resolved.parts)
+                        self.assertEqual(resolved.name, "python3.13")
+
+    def test_regular_file_and_one_relative_symlink_still_resolve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            os.chmod(base, 0o700)
+            real = base / "python3.13"
+            real.write_bytes(b"interpreter\n")
+            os.chmod(real, 0o755)
+            self.assertEqual(self._run(real), real)
+            link = base / "python3"
+            link.symlink_to("python3.13")
+            self.assertEqual(os.readlink(link), "python3.13")
+            self.assertEqual(self._run(link), real)
+            with patch.object(mod.sys, "executable", "python3"):
+                with self.assertRaisesRegex(mod.TakeoverError, "untrusted_exec_path"):
+                    mod._trusted_interpreter()
+            missing = base / "missing-python"
+            with patch.object(mod.sys, "executable", str(missing)):
+                with self.assertRaisesRegex(mod.TakeoverError, "untrusted_exec_path"):
+                    mod._trusted_interpreter()
+            os.chmod(real, 0o666)
+            with patch.object(mod.sys, "executable", str(real)):
+                with self.assertRaisesRegex(mod.TakeoverError, "unsafe_path_parent"):
+                    mod._trusted_interpreter()
+
+    def test_untrusted_symlink_is_refused_before_it_is_followed(self):
+        stranger = 65534 if os.geteuid() != 65534 else 65533
+        for which in ("alias", "shim"):
+            with self.subTest(which=which):
+                with tempfile.TemporaryDirectory() as tmp:
+                    layout = uv_interpreter_layout(Path(tmp))
+                    reads = []
+                    real_lstat = os.lstat
+                    real_readlink = os.readlink
+
+                    def lstat(path, *args, **kwargs):
+                        info = real_lstat(path, *args, **kwargs)
+                        if Path(path) == layout[which]:
+                            return _StatUid(info, stranger)
+                        return info
+
+                    def readlink(path, *args, **kwargs):
+                        reads.append(Path(path))
+                        return real_readlink(path, *args, **kwargs)
+
+                    with patch.dict(mod.os.environ, {"SUDO_USER": ""}, clear=False), \
+                            patch.object(mod.os, "lstat", side_effect=lstat), \
+                            patch.object(mod.os, "readlink", side_effect=readlink), \
+                            patch.object(mod.sys, "executable", str(layout["shim"])):
+                        with self.assertRaisesRegex(mod.TakeoverError, "untrusted_exec_path"):
+                            mod._trusted_interpreter()
+                    self.assertNotIn(layout[which], reads)
+                    if which == "alias":
+                        self.assertIn(layout["shim"], reads)
+
+    def test_symlink_in_a_replaceable_directory_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            os.chmod(base, 0o700)
+            safe = base / "safe"
+            safe.mkdir()
+            os.chmod(safe, 0o700)
+            real = safe / "python3.13"
+            real.write_bytes(b"interpreter\n")
+            os.chmod(real, 0o755)
+            loose = base / "loose"
+            loose.mkdir()
+            shim = loose / "python3"
+            shim.symlink_to(real)
+            os.chmod(loose, 0o777)
+            with patch.object(mod.sys, "executable", str(shim)):
+                with self.assertRaisesRegex(mod.TakeoverError, "unsafe_path_parent"):
+                    mod._trusted_interpreter()
+            # Following the link would land on a file that is itself trusted.
+            self.assertEqual(mod._trusted_regular(real, root_only=False), real)
+
+    def test_symlink_cycle_and_overlong_chain_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            os.chmod(base, 0o700)
+            left = base / "left"
+            right = base / "right"
+            left.symlink_to(right)
+            right.symlink_to(left)
+            reads = []
+            real_readlink = os.readlink
+
+            def readlink(path, *args, **kwargs):
+                reads.append(Path(path))
+                return real_readlink(path, *args, **kwargs)
+
+            def alarm(_signum, _frame):
+                raise AssertionError("cycle was followed without bound")
+
+            previous = signal.signal(signal.SIGALRM, alarm)
+            signal.alarm(5)
+            try:
+                with patch.object(mod.os, "readlink", side_effect=readlink), \
+                        patch.object(mod.sys, "executable", str(left)):
+                    with self.assertRaisesRegex(mod.TakeoverError, "untrusted_exec_path"):
+                        mod._trusted_interpreter()
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+            self.assertLessEqual(reads.count(left) + reads.count(right), 4)
+
+            real = base / "python3.13"
+            real.write_bytes(b"interpreter\n")
+            os.chmod(real, 0o755)
+            limit = mod._INTERPRETER_LINK_HOPS
+            accepted = base / "accepted"
+            accepted.mkdir()
+            os.chmod(accepted, 0o700)
+            current = real
+            for index in range(limit):
+                link = accepted / f"hop{index}"
+                link.symlink_to(current)
+                current = link
+            self.assertEqual(self._run(current), real)
+            over = base / "over"
+            over.mkdir()
+            os.chmod(over, 0o700)
+            current = real
+            for index in range(limit + 1):
+                link = over / f"hop{index}"
+                link.symlink_to(current)
+                current = link
+            with patch.object(mod.sys, "executable", str(current)):
+                with self.assertRaisesRegex(mod.TakeoverError, "untrusted_exec_path"):
+                    mod._trusted_interpreter()
+
+    def test_root_trusts_sudo_user_hops_and_refuses_other_owners(self):
+        if os.getuid() == 0:
+            self.skipTest("sudo-user ownership needs a non-root file owner")
+        account = type("Account", (), {
+            "pw_uid": os.getuid(), "pw_dir": "/Users/alice", "pw_name": "alice"})()
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = uv_interpreter_layout(Path(tmp))
+            with patch.object(mod.os, "geteuid", return_value=0), \
+                    patch.dict(mod.os.environ, {"SUDO_USER": "alice"}), \
+                    patch("pwd.getpwnam", return_value=account):
+                self.assertEqual(self._run(layout["shim"]), layout["real"])
+            with patch.object(mod.os, "geteuid", return_value=0), \
+                    patch.dict(mod.os.environ, {"SUDO_USER": ""}, clear=False), \
+                    patch.object(mod.sys, "executable", str(layout["shim"])):
+                with self.assertRaisesRegex(mod.TakeoverError, "untrusted_exec_path"):
+                    mod._trusted_interpreter()
+
+    def test_system_alias_stays_in_the_path_and_a_wrong_target_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            os.chmod(base, 0o700)
+            private = base / "private"
+            private.mkdir()
+            os.chmod(private, 0o700)
+            real = private / "python3.13"
+            real.write_bytes(b"interpreter\n")
+            os.chmod(real, 0o755)
+            alias = base / "var"
+            alias.symlink_to(private)
+            executable = alias / "python3.13"
+            real_lstat = os.lstat
+
+            def lstat(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                if Path(path) == alias:
+                    return _StatUid(info, 0)
+                return info
+
+            with patch.dict(mod._SYSTEM_ALIAS, {alias.as_posix(): private.as_posix()}), \
+                    patch.object(mod.os, "lstat", side_effect=lstat):
+                self.assertEqual(self._run(executable), executable)
+                self.assertNotEqual(self._run(executable), real)
+
+            decoy = base / "decoy"
+            decoy.symlink_to(real)
+            with patch.dict(mod._SYSTEM_ALIAS, {decoy.as_posix(): str(base / "elsewhere")}), \
+                    patch.object(mod.sys, "executable", str(decoy)):
+                with self.assertRaisesRegex(mod.TakeoverError, "unsafe_path_symlink"):
+                    mod._trusted_interpreter()
+
+    def test_state_config_and_geodata_still_refuse_the_directory_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = uv_interpreter_layout(Path(tmp))
+            alias = layout["alias"]
+            self.assertEqual(self._run(layout["shim"]), layout["real"])
+            self.assertEqual(mod.assert_private_ancestors(layout["real"]), layout["real"])
+            with self.assertRaisesRegex(mod.TakeoverError, "unsafe_path_symlink"):
+                mod.assert_private_ancestors(alias / "state")
+            with self.assertRaisesRegex(mod.TakeoverError, "unsafe_path_symlink"):
+                mod.assert_private_ancestors(alias / "bin" / "python3.13")
+            with self.assertRaisesRegex(mod.TakeoverError, "unsafe_path_symlink"):
+                mod.resolve_geodata_dir(alias)
+            import nmd_daemon
+            with self.assertRaisesRegex(nmd_daemon.DaemonError, "config_not_regular"):
+                nmd_daemon._require_trusted_path(alias / "daemon.json")
+
+    def test_reexec_and_rollback_children_use_the_resolved_interpreter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            layout = uv_interpreter_layout(base)
+            captured = {}
+
+            def execv(program, argv):
+                captured["program"] = program
+                captured["argv"] = list(argv)
+                raise SystemExit(0)
+
+            def popen(argv, **_kwargs):
+                captured.setdefault("spawned", []).append(list(argv))
+
+                class Child:
+                    pid = 1
+
+                    def poll(self):
+                        return 0
+
+                return Child()
+
+            with self._no_realpath(), \
+                    patch.object(mod, "_trusted_sudo", return_value=Path("/usr/bin/sudo")), \
+                    patch.object(mod, "_trusted_script", return_value=Path("/usr/bin/nmd-script")), \
+                    patch.object(mod.sys, "executable", str(layout["shim"])), \
+                    patch.object(mod.os, "execvp", side_effect=AssertionError("execvp")), \
+                    patch.object(mod.os, "execv", side_effect=execv):
+                with self.assertRaises(SystemExit):
+                    mod.reexec_root(Path("/usr/bin/nmd-script"),
+                                    ["daemon", "takeover-start", "--rollback-after", "5m"])
+            self.assertEqual(captured["program"], "/usr/bin/sudo")
+            self.assertEqual(captured["argv"], [
+                "/usr/bin/sudo", "--", str(layout["real"]), "/usr/bin/nmd-script",
+                "daemon", "takeover-start", "--rollback-after", "5m"])
+            with patch.object(mod, "_trusted_script", return_value=Path("/usr/bin/nmd-script")), \
+                    patch.object(mod.sys, "executable", str(layout["shim"])), \
+                    patch.object(mod.subprocess, "Popen", side_effect=popen):
+                mod._spawn_watch(base, "pre-start-20260101T000000Z.json", 50)
+                mod._spawn_sentinel(base, "pre-start-20260101T000000Z.json", 50, 7)
+            self.assertEqual(
+                [argv[0] for argv in captured["spawned"]],
+                [str(layout["real"]), str(layout["real"])])
+
+
 class ContractPins(unittest.TestCase):
     def test_deadline_and_watchdog_constants(self):
         self.assertEqual((mod.DEFAULT_MINUTES, mod.MIN_MINUTES, mod.MAX_MINUTES), (10, 1, 480))

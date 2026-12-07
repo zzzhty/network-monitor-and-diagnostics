@@ -547,7 +547,9 @@ def wake_decision(*, woke, deadline_due, mihomo_alive, observed,
 
 # macOS ships /tmp, /var and /etc as root-owned symlinks into /private.
 # Any other symlink on a config or state path is an attacker-controlled
-# redirect. The walk uses lstat and never Path.resolve().
+# redirect. The walk uses lstat and never Path.resolve(). Interpreter
+# elevation does not loosen this walk: it resolves a short trusted chain
+# first, then the real file is checked here.
 _SYSTEM_ALIAS = {
     "/tmp": "/private/tmp",
     "/var": "/private/var",
@@ -2003,24 +2005,112 @@ def _lexical_join(base, raw):
     return current
 
 
+# Long enough for uv's file shim, version-prefix directory, and bin/python3.
+# Anything longer is refused so a cycle cannot spin.
+_INTERPRETER_LINK_HOPS = 8
+
+
+def _append_lexical(base, names):
+    """Append already-lexical components. ``.`` and ``..`` are not names."""
+    current = Path(base)
+    for name in names:
+        if name in ("", ".", ".."):
+            raise TakeoverError("unsafe_path_component")
+        current = current / name
+    return current
+
+
+def _expand_interpreter_symlink(path):
+    """Expand the first trusted symlink that is not a macOS system alias.
+
+    Returns ``(path, None)`` when nothing is left to follow, or
+    ``(expanded, link_stat)`` after one hop. The hop is ``lstat`` plus
+    ``readlink`` plus a lexical join. ``Path.resolve()`` is not used.
+    Components past that symlink wait for the next walk of the joined path.
+
+    Non-symlink rules match ``assert_private_ancestors``. ``/tmp``, ``/var``,
+    and ``/etc`` stay in the path when they are the root-owned aliases, so
+    the final check still sees them. A symlink at one of those paths with
+    any other target is refused instead of followed.
+    """
+    path = _absolute_lexical(path)
+    try:
+        root_info = os.lstat("/")
+    except OSError as exc:
+        raise TakeoverError("path_unusable") from exc
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        raise TakeoverError("unsafe_path_component")
+    if not _ancestor_writable_ok(Path("/"), root_info):
+        raise TakeoverError("unsafe_path_parent")
+    current = Path("/")
+    parts = path.parts[1:]
+    if not parts:
+        raise TakeoverError("untrusted_exec_path")
+    for index, name in enumerate(parts):
+        if name in ("", ".", ".."):
+            raise TakeoverError("unsafe_path_component")
+        current = current / name
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError as exc:
+            raise TakeoverError("untrusted_exec_path") from exc
+        except OSError as exc:
+            raise TakeoverError("path_unusable") from exc
+        if stat.S_ISLNK(info.st_mode):
+            if _trusted_system_alias(current, info):
+                continue
+            if current.as_posix() in _SYSTEM_ALIAS:
+                raise TakeoverError("unsafe_path_symlink")
+            if not _owner_allowed(info.st_uid):
+                raise TakeoverError("untrusted_exec_path")
+            try:
+                raw = os.readlink(current)
+            except OSError as exc:
+                raise TakeoverError("untrusted_exec_path") from exc
+            target = _lexical_join(current.parent, raw)
+            return _append_lexical(target, parts[index + 1:]), info
+        last = index == len(parts) - 1
+        if stat.S_ISDIR(info.st_mode):
+            if not _ancestor_writable_ok(current, info):
+                raise TakeoverError("unsafe_path_parent")
+            if last:
+                raise TakeoverError("untrusted_exec_path")
+            continue
+        if last and stat.S_ISREG(info.st_mode):
+            if stat.S_IMODE(info.st_mode) & 0o022:
+                raise TakeoverError("unsafe_path_parent")
+            return path, None
+        raise TakeoverError("unsafe_path_component")
+    raise TakeoverError("untrusted_exec_path")
+
+
 def _trusted_interpreter():
-    """The interpreter already running, or its one direct regular target."""
+    """The real interpreter behind a short chain of trusted symlinks.
+
+    uv on macOS is two hops: ``~/.local/bin/python3`` is a file symlink into
+    ``.../cpython-3.13-macos-aarch64-none/bin/python3.13``, and that version
+    prefix is itself a symlink to the patch release. One ``readlink`` leaves
+    the directory symlink in the path, and ``assert_private_ancestors``
+    refuses it.
+
+    Each hop must be owned by root, the current euid, or the sudo user, the
+    same set ``_owner_allowed`` already uses for the interpreter file. The
+    hop limit stops a cycle. The regular file at the end still has to pass
+    ``_trusted_regular``. Config, state, and geodata paths do not use this.
+    """
     path = Path(sys.executable)
     if not path.is_absolute():
         raise TakeoverError("untrusted_exec_path")
-    try:
-        info = path.lstat()
-    except OSError as exc:
-        raise TakeoverError("untrusted_exec_path") from exc
-    if stat.S_ISLNK(info.st_mode):
-        if info.st_uid not in (0, os.geteuid()):
+    seen = set()
+    while True:
+        expanded, info = _expand_interpreter_symlink(path)
+        if info is None:
+            return _trusted_regular(expanded, root_only=False)
+        ident = (info.st_dev, info.st_ino)
+        if ident in seen or len(seen) >= _INTERPRETER_LINK_HOPS:
             raise TakeoverError("untrusted_exec_path")
-        try:
-            raw = os.readlink(path)
-        except OSError as exc:
-            raise TakeoverError("untrusted_exec_path") from exc
-        path = _lexical_join(path.parent, raw)
-    return _trusted_regular(path, root_only=False)
+        seen.add(ident)
+        path = expanded
 
 
 def _trusted_script(path):
