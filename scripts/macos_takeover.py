@@ -19,7 +19,8 @@ deleting files already in the state directory.
 The rollback contract implemented here is the one recorded in
 docs/macos-mihomo-tailscale.md: snapshot first, stop our process, confirm
 scutil has no 198.18 after the native DNS cleanup, then restore the Tailscale
-exit node, allow-lan, accept-dns, and per-service NIC DNS. Two restores
+exit node, allow-lan, accept-dns, and per-service NIC DNS. The global
+nameserver set is then compared with the snapshot. Two restores
 racing in the same second serialize on a lock file; the second one sees the
 restored values and does not mutate again.
 
@@ -69,7 +70,9 @@ CRITICAL_THRESHOLD = 3  # 连续 3 次关键故障才回退。
 READY_TIMEOUT_SECONDS = 60
 READY_POLL_SECONDS = 2
 CLEANUP_TIMEOUT_SECONDS = 15
-RESOLVER_MATCH_SECONDS = 3
+# configd / mDNSResponder can lag tailscale set and networksetup by about
+# as long as the 198.18 cleanup window.
+RESOLVER_MATCH_SECONDS = CLEANUP_TIMEOUT_SECONDS
 COMMAND_TIMEOUT = 10
 
 MIHOMO_CANDIDATES = (
@@ -954,6 +957,23 @@ def scutil_has_no_198_18(runner=None, deadline_seconds=CLEANUP_TIMEOUT_SECONDS,
         sleep(1)
 
 
+def _normalize_nameserver(value):
+    """Canonical IP, or the original token when it is not an address.
+
+    ``%zone`` is not part of the address. IPv6 compares in compressed form,
+    so an expanded address and the same address with a zone suffix match.
+    """
+    if not isinstance(value, str):
+        return None
+    host = value.split("%", 1)[0].strip()
+    if not host:
+        return None
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        return value
+
+
 def _global_nameserver_set(resolvers):
     """Nameservers on ``scope == "global"`` rows. Scoped rows are ignored."""
     found = set()
@@ -966,22 +986,25 @@ def _global_nameserver_set(resolvers):
         if not isinstance(servers, list):
             continue
         for item in servers:
-            if isinstance(item, str) and item:
-                found.add(item)
+            normalized = _normalize_nameserver(item)
+            if normalized:
+                found.add(normalized)
     return found
 
 
 def _expected_global_nameservers(snapshot):
-    """Global nameservers the snapshot recorded, or None when it recorded none.
+    """Global nameservers to require, or None when the snapshot cannot say.
 
-    None means the caller must not fail the restore: the snapshot never
-    observed a global resolver list to compare against.
+    None means ``dns.resolvers`` was not recorded, or DNS was not observed.
+    An observed resolver list whose global rows have no nameservers is an
+    empty set: the live global set has to be empty too.
     """
     dns = snapshot.get("dns") if isinstance(snapshot, dict) else None
-    if not isinstance(dns, dict):
+    if not isinstance(dns, dict) or dns.get("status") != "observed":
         return None
-    found = _global_nameserver_set(dns.get("resolvers"))
-    return found or None
+    if "resolvers" not in dns or not isinstance(dns.get("resolvers"), list):
+        return None
+    return _global_nameserver_set(dns["resolvers"])
 
 
 def _read_global_nameservers(runner):
@@ -998,25 +1021,28 @@ def _read_global_nameservers(runner):
 
 def confirm_global_resolvers(snapshot, *, runner=None, sleep=None, now=None,
                              deadline_seconds=RESOLVER_MATCH_SECONDS):
-    """``match``, ``unobserved``, or ``failed`` after the NIC DNS restore.
+    """``(outcome, expected, observed)`` after the NIC DNS restore.
 
-    Scoped resolvers are not part of the comparison. A snapshot with no
-    global nameservers is ``unobserved`` and does not fail the rollback.
-    An unreadable listing, or a global set that still differs when the
-    short window ends, is ``failed``.
+    ``outcome`` is ``match``, ``unobserved``, or ``failed``. Scoped resolvers
+    are not part of the comparison. ``unobserved`` is only a snapshot that
+    did not record an observed resolver list. An observed empty global set
+    has to match an empty live set. An unreadable listing, or a global set
+    that still differs when the window ends, is ``failed``. ``observed`` is
+    the last live set, or None when that read could not be trusted.
     """
     expected = _expected_global_nameservers(snapshot)
     if expected is None:
-        return "unobserved"
+        return "unobserved", None, None
     sleep = sleep or time.sleep
     now = now or time.monotonic
     stop_at = now() + deadline_seconds
+    live = None
     while True:
         live = _read_global_nameservers(runner)
         if live is not None and live == expected:
-            return "match"
+            return "match", expected, live
         if now() >= stop_at:
-            return "failed"
+            return "failed", expected, live
         sleep(1)
 
 
@@ -1573,12 +1599,19 @@ def rollback(state_dir, *, runner=None, mutator=None, sleep=None, now=None,
         dns = snapshot.get("dns") if isinstance(snapshot.get("dns"), dict) else {}
         steps.extend(restore_service_dns(dns.get("services") or [],
                                          runner=runner, mutator=mutator))
-        confirmed = confirm_global_resolvers(
+        confirmed, expected, observed = confirm_global_resolvers(
             snapshot, runner=runner, sleep=sleep, now=now)
         if confirmed == "match":
             steps.append("global_resolvers_match")
         elif confirmed == "failed":
             steps.append("global_resolvers:failed")
+            failures.append({
+                "step": "global_resolvers",
+                "error": "global_resolvers_unreadable" if observed is None
+                else "global_resolvers_mismatch",
+                "expected": sorted(expected),
+                "observed": None if observed is None else sorted(observed),
+            })
     result = "rollback_incomplete" if _rollback_incomplete(steps) else "rollback_restored"
     payload = {"result": result, "steps": steps, "snapshot": chosen.name}
     if failures:

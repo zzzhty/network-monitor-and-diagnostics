@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 import macos_coexist
 import nmd_daemon as d
-from test_macos_takeover import EXIT_IP, FakeProcess, MIHOMO, PINNED_IP, Table, TS
+from test_macos_takeover import DNS_DIRTY, EXIT_IP, FakeProcess, MIHOMO, PINNED_IP, Table, TS
 
 def _mkdir_private(path, root):
     """Create ``path`` under ``root`` and clear group/world write on that chain.
@@ -386,6 +386,50 @@ class SupervisorTests(unittest.TestCase):
         self.assertTrue(sup._retry_rollback())
         self.assertEqual(sup.status()["phase"], d.PHASE_ROLLED_BACK)
         self.assertFalse(sup.status()["takeover_active"])
+
+    def test_global_resolver_mismatch_stays_needs_rollback(self):
+        magic = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 100.100.100.100\n"
+            "  if_index : 14 (utun7)\n"
+            "  flags : Request A records, Request AAAA records\n"
+        )
+        router = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  if_index : 11 (en0)\n"
+        )
+        table = Table(tcp_ok=False)
+        seen_ready = {"done": False}
+        original = table.runner
+
+        def runner(argv, timeout):
+            if tuple(argv) == ("/usr/sbin/scutil", "--dns"):
+                if table.clock < 1:
+                    return 0, magic, None
+                if not seen_ready["done"]:
+                    seen_ready["done"] = True
+                    return 0, DNS_DIRTY, None
+                return 0, router, None
+            return original(argv, timeout)
+
+        table.runner = runner
+        sup = make_supervisor(self.state, table)
+        self.assertEqual(sup.start_takeover()["result"], "takeover_active")
+        sup._watchdog_once()
+        sup._watchdog_once()
+        self.assertFalse(sup._watchdog_once())
+        rollback = sup.last_rollback
+        self.assertEqual(rollback["result"], "rollback_incomplete")
+        self.assertIn("global_resolvers:failed", rollback["steps"])
+        failure = next(item for item in rollback["failures"]
+                       if item["step"] == "global_resolvers")
+        self.assertEqual(failure["expected"], ["100.100.100.100"])
+        self.assertEqual(failure["observed"], ["192.168.1.1"])
+        self.assertEqual(sup.status()["phase"], d.PHASE_NEEDS_ROLLBACK)
+        self.assertEqual(sup.start_takeover(), {"error": "rollback_pending"})
 
     def test_a_passing_cycle_resets_the_failure_streak(self):
         table = Table(dns_dirty_window=(1, 10 ** 9))

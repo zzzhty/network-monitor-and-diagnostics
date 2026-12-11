@@ -461,19 +461,22 @@ def render_config(profile, inputs, *, geo_auto_update=True, tailscale_interface=
     return _HEADER + dump_yaml(document)
 
 
-def select_tailnet_interface(rows):
-    """The interface ``discover_tailnet_interface`` binds for these routes.
+def select_tailnet_interface(rows, tailnet=None):
+    """The interface that carries this tailnet aggregate.
 
     ``rows`` are ``(network, interface)`` from the read-only route parser.
-    One aggregate ``100.64.0.0/10`` wins over a longer prefix listed earlier.
+    The default aggregate is ``100.64.0.0/10``. Pass ``_TAILNET6`` to prefer
+    one ``fd7a:115c:a1e0::/48``. A unique aggregate wins over a longer prefix
+    listed earlier. A broader network such as ``fd00::/8`` is not a choice.
     Two aggregates, or longer prefixes on different interfaces, are no choice.
     """
+    if tailnet is None:
+        tailnet = _TAILNET4
     if not rows:
         return None
-    tailnet = _TAILNET4
     owners = []
     for network, iface in rows:
-        if network.version != 4 or network.prefixlen < tailnet.prefixlen:
+        if network.version != tailnet.version or network.prefixlen < tailnet.prefixlen:
             continue
         if not network.subnet_of(tailnet):
             continue
@@ -939,13 +942,23 @@ def _parse_scutil_dns(code, text, error):
         return {"status": "unavailable", "reason": error or "command_failed",
                 "resolvers": [], "has_198_18": None}
     resolvers, current = [], None
+    # Real ``scutil --dns`` puts MagicDNS in "DNS configuration" and still
+    # prints if_index for that utun. Only the scoped-queries section, or a
+    # flags list that contains Scoped, is a scoped resolver.
+    section = "global"
     for line in text.splitlines():
         stripped = line.strip()
+        if stripped == "DNS configuration (for scoped queries)":
+            section = "scoped"
+            continue
+        if stripped == "DNS configuration":
+            section = "global"
+            continue
         match = re.fullmatch(r"resolver #(\d+)", stripped)
         if match:
             if current is not None:
                 resolvers.append(current)
-            current = {"scope": "global", "nameservers": [], "search_domains": [],
+            current = {"scope": section, "nameservers": [], "search_domains": [],
                        "if_index": None}
             continue
         if current is None:
@@ -958,10 +971,15 @@ def _parse_scutil_dns(code, text, error):
         if match:
             current["search_domains"].append(match.group(1))
             continue
+        match = re.fullmatch(r"flags\s*:\s*(.*)", stripped)
+        if match:
+            flags = [part.strip() for part in match.group(1).split(",")]
+            if "Scoped" in flags:
+                current["scope"] = "scoped"
+            continue
         match = re.fullmatch(r"if_index\s*:\s*(\d+)(?:\s+\(.*\))?", stripped)
         if match:
             current["if_index"] = int(match.group(1))
-            current["scope"] = "scoped"
     if current is not None:
         resolvers.append(current)
     has_198_18 = None
@@ -1120,17 +1138,12 @@ def _parse_routes(code, text, error, family):
         if destination in ("default", "0.0.0.0", "::/0"):
             rows["default"].append({"family": family, "interface": interface,
                                     "gateway": gateway})
-            continue
-        if family == 4:
-            continue
-        network = None
-        with contextlib.suppress(ValueError):
-            network = ipaddress.ip_network(destination, strict=False)
-        if network is not None and (network.overlaps(_TAILNET4) or network.overlaps(_TAILNET6)):
-            if rows["tailnet"]["interface"] is None:
-                rows["tailnet"] = {"interface": interface, "status": "observed"}
-    if family == 4 and isinstance(text, str):
-        chosen = select_tailnet_interface(macos_readonly._parse_routes(text, 4) or [])
+    if isinstance(text, str) and family in (4, 6):
+        # Netif column from the read-only parser. A unique aggregate wins
+        # over an earlier broader route or a longer prefix on another interface.
+        tailnet = _TAILNET4 if family == 4 else _TAILNET6
+        chosen = select_tailnet_interface(
+            macos_readonly._parse_routes(text, family) or [], tailnet)
         if chosen:
             rows["tailnet"] = {"interface": chosen, "status": "observed"}
     rows["status"] = "observed"

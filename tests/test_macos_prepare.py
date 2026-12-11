@@ -277,13 +277,38 @@ class SnapshotTests(unittest.TestCase):
         snapshot = self.build()
         resolvers = snapshot["dns"]["resolvers"]
         self.assertEqual(resolvers[0]["nameservers"], ["100.100.100.100"])
-        self.assertEqual(resolvers[0]["scope"], "scoped")
+        self.assertEqual(resolvers[0]["scope"], "global")
+        self.assertEqual(resolvers[0]["if_index"], 14)
         self.assertEqual(resolvers[1]["nameservers"], ["198.18.0.2"])
+        self.assertEqual(resolvers[1]["scope"], "global")
         self.assertTrue(snapshot["dns"]["has_198_18"])
         self.assertFalse(snapshot["takeover_ready"]["scutil_has_no_198_18"])
         clean = self.build(fixtures(dns_text="resolver #1\n  nameserver[0]     : 100.100.100.100\n"))
         self.assertFalse(clean["dns"]["has_198_18"])
         self.assertTrue(clean["takeover_ready"]["scutil_has_no_198_18"])
+
+    def test_scoped_section_and_scoped_flag_are_not_global(self):
+        text = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 100.100.100.100\n"
+            "  if_index : 14 (utun7)\n"
+            "  flags : Request A records, Request AAAA records\n"
+            "resolver #2\n"
+            "  nameserver[0] : 1.1.1.1\n"
+            "  flags : Scoped, Request A records\n"
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  if_index : 11 (en0)\n"
+            "  flags : Scoped, Request A records, Request AAAA records\n"
+        )
+        parsed = mod._parse_scutil_dns(0, text, None)
+        self.assertEqual([row["scope"] for row in parsed["resolvers"]],
+                         ["global", "scoped", "scoped"])
+        self.assertEqual(parsed["resolvers"][0]["if_index"], 14)
+        self.assertEqual(parsed["resolvers"][0]["nameservers"], ["100.100.100.100"])
+        self.assertEqual(parsed["resolvers"][2]["nameservers"], ["192.168.1.1"])
 
     def test_proxy_parser_keeps_saved_values_and_bypass(self):
         proxy = self.build()["proxy"]
@@ -298,6 +323,30 @@ class SnapshotTests(unittest.TestCase):
         default = snapshot["routes"]["inet"]["default"]
         self.assertEqual(default, [{"family": 4, "interface": "en0", "gateway": "192.0.2.1"}])
         self.assertEqual(snapshot["routes"]["inet"]["tailnet"], {"interface": "utun7", "status": "observed"})
+
+    def test_ipv6_aggregate_wins_over_an_earlier_overlapping_route(self):
+        text = (
+            "Routing tables\n\nInternet6:\n"
+            "Destination                       Gateway                       Flags         Netif Expire\n"
+            "default                           fe80::1%en0                   UGc             en0\n"
+            "fd00::/8                          link#20                       UC              utun9\n"
+            "fd7a:115c:a1e0::abcd              link#14                       UHLW            utun8\n"
+            "fd7a:115c:a1e0::/48               link#14                       UC              utun7\n"
+        )
+        table = fixtures()
+        table[("/usr/sbin/netstat", "-rn", "-f", "inet6")] = (0, text, None)
+        snapshot = self.build(table)
+        self.assertEqual(snapshot["routes"]["inet6"]["default"],
+                         [{"family": 6, "interface": "en0", "gateway": "fe80::1%en0"}])
+        self.assertEqual(snapshot["routes"]["inet6"]["tailnet"],
+                         {"interface": "utun7", "status": "observed"})
+        host_only = text.replace(
+            "fd7a:115c:a1e0::/48               link#14                       UC              utun7\n",
+            "")
+        table[("/usr/sbin/netstat", "-rn", "-f", "inet6")] = (0, host_only, None)
+        without_aggregate = self.build(table)
+        self.assertEqual(without_aggregate["routes"]["inet6"]["tailnet"],
+                         {"interface": "utun8", "status": "observed"})
 
     def test_longer_prefix_listed_first_still_records_the_aggregate_interface(self):
         text = (

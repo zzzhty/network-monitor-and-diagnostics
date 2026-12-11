@@ -889,17 +889,131 @@ class RollbackTests(unittest.TestCase):
             self.assertGreaterEqual(table.clock, mod.RESOLVER_MATCH_SECONDS)
 
     def test_scoped_resolvers_do_not_break_a_global_match(self):
-        live = ("resolver #1\n"
-                "  nameserver[0] : 100.100.100.100\n"
-                "resolver #2\n"
-                "  nameserver[0] : 192.168.1.1\n"
-                "  if_index : 14 (en0)\n")
+        live = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 100.100.100.100\n"
+            "  if_index : 14 (utun7)\n"
+            "resolver #2\n"
+            "  nameserver[0] : 1.1.1.1\n"
+            "  flags : Scoped, Request A records\n"
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  if_index : 11 (en0)\n"
+            "  flags : Scoped, Request A records\n"
+        )
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
             self.write_snapshot(state, resolvers=[
-                {"scope": "global", "nameservers": ["100.100.100.100"]},
+                {"scope": "global", "nameservers": ["100.100.100.100"], "if_index": 14},
                 {"scope": "scoped", "nameservers": ["10.0.0.1"], "if_index": 1},
             ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, live, None)
+            result = self._rollback(state, table)
+            self.assertEqual(result["result"], "rollback_restored")
+            self.assertIn("global_resolvers_match", result["steps"])
+            self.assertEqual(table.clock, 0)
+
+    def test_magicdns_if_index_matches_and_a_router_global_does_not(self):
+        recorded = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 100.100.100.100\n"
+            "  if_index : 14 (utun7)\n"
+            "  flags : Request A records, Request AAAA records\n"
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  if_index : 11 (en0)\n"
+            "  flags : Scoped, Request A records\n"
+        )
+        parsed = macos_prepare._parse_scutil_dns(0, recorded, None)
+        self.assertEqual(parsed["resolvers"][0]["scope"], "global")
+        router = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  if_index : 11 (en0)\n"
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 100.100.100.100\n"
+            "  if_index : 14 (utun7)\n"
+            "  flags : Scoped\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=parsed["resolvers"])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, recorded, None)
+            matched = self._rollback(state, table)
+            self.assertEqual(matched["result"], "rollback_restored")
+            self.assertIn("global_resolvers_match", matched["steps"])
+            self.assertEqual(table.clock, 0)
+            table.clock = 0
+            table.scutil_reply = (0, router, None)
+            missed = self._rollback(state, table)
+            self.assertEqual(missed["result"], "rollback_incomplete")
+            self.assertIn("global_resolvers:failed", missed["steps"])
+            self.assertGreaterEqual(table.clock, mod.RESOLVER_MATCH_SECONDS)
+            failure = next(item for item in missed["failures"]
+                           if item["step"] == "global_resolvers")
+            self.assertEqual(failure["expected"], ["100.100.100.100"])
+            self.assertEqual(failure["observed"], ["192.168.1.1"])
+            self.assertEqual(failure["error"], "global_resolvers_mismatch")
+
+    def test_observed_empty_global_set_differs_from_a_missing_resolver_list(self):
+        scoped_only = (
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  flags : Scoped\n"
+            "  if_index : 11 (en0)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, scoped_only, None)
+            empty = self._rollback(state, table)
+            self.assertEqual(empty["result"], "rollback_restored")
+            self.assertIn("global_resolvers_match", empty["steps"])
+            self.assertEqual(table.clock, 0)
+            table.clock = 0
+            table.scutil_reply = (0, DNS_CLEAN, None)
+            occupied = self._rollback(state, table)
+            self.assertEqual(occupied["result"], "rollback_incomplete")
+            failure = next(item for item in occupied["failures"]
+                           if item["step"] == "global_resolvers")
+            self.assertEqual(failure["expected"], [])
+            self.assertEqual(failure["observed"], ["100.100.100.100"])
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state)
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, "resolver #1\n  nameserver[0] : 192.168.1.1\n", None)
+            missing = self._rollback(state, table)
+            self.assertEqual(missing["result"], "rollback_restored")
+            self.assertNotIn("global_resolvers_match", missing["steps"])
+            self.assertNotIn("global_resolvers:failed", missing["steps"])
+            self.assertNotIn("failures", missing)
+
+    def test_ipv6_nameservers_match_after_compression_and_zone_stripping(self):
+        live = (
+            "resolver #1\n"
+            "  nameserver[0] : fd7a:115c:a1e0::1%utun7\n"
+            "  nameserver[1] : fe80::1%en0\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[{
+                "scope": "global",
+                "nameservers": [
+                    "FD7A:115C:A1E0:0000:0000:0000:0000:1",
+                    "fe80:0000:0000:0000:0000:0000:0000:0001%en0",
+                ],
+            }])
             table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
             table.scutil_reply = (0, live, None)
             result = self._rollback(state, table)
@@ -929,6 +1043,11 @@ class RollbackTests(unittest.TestCase):
             self.assertIn("global_resolvers:failed", result["steps"])
             self.assertGreater(calls["dns"], 1)
             self.assertGreaterEqual(table.clock, mod.RESOLVER_MATCH_SECONDS)
+            failure = next(item for item in result["failures"]
+                           if item["step"] == "global_resolvers")
+            self.assertEqual(failure["error"], "global_resolvers_unreadable")
+            self.assertEqual(failure["expected"], ["100.100.100.100"])
+            self.assertIsNone(failure["observed"])
 
     def test_one_unreadable_scutil_does_not_abort_the_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
