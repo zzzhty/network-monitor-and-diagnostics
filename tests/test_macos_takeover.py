@@ -485,7 +485,7 @@ class TakeoverFlowTests(unittest.TestCase):
 
 class RollbackTests(unittest.TestCase):
     def write_snapshot(self, state, *, prefs=None, services=(("Wi-Fi", ["192.0.2.53"]),),
-                       exit_node_cli=None):
+                       exit_node_cli=None, resolvers=None):
         tail = {"prefs": prefs or {"status": "observed", "ExitNodeID": "nodekey:abc",
                                    "ExitNodeIP": None, "CorpDNS": True,
                                    "RouteAll": False,
@@ -493,10 +493,14 @@ class RollbackTests(unittest.TestCase):
                                    "WantRunning": True}}
         if exit_node_cli is not None:
             tail["exit_node_cli"] = exit_node_cli
+        dns = {"services": [{"service": name, "dnsservers": list(servers),
+                             "status": "observed"} for name, servers in services]}
+        if resolvers is not None:
+            dns["status"] = "observed"
+            dns["resolvers"] = resolvers
         snapshot = {"schema_version": 1, "kind": "macos_pre_start_snapshot", "phase": "A",
                     "tailscale": tail,
-                    "dns": {"services": [{"service": name, "dnsservers": list(servers),
-                                          "status": "observed"} for name, servers in services]}}
+                    "dns": dns}
         path = state / "pre-start-20261117T000000Z.json"
         path.write_text(json.dumps(snapshot), encoding="utf-8")
         return path
@@ -848,6 +852,83 @@ class RollbackTests(unittest.TestCase):
             self.assertEqual(result["result"], "rollback_incomplete")
             self.assertIn("Wi-Fi:failed", result["steps"])
             self.assertIn("Ethernet:restored", result["steps"])
+
+    def _rollback(self, state, table, runner=None):
+        return mod.rollback(state, runner=runner or table.runner, mutator=table.mutator,
+                            sleep=table.sleep, now=lambda: table.clock,
+                            tailscale_path=TS)
+
+    def test_matching_global_resolvers_pass(self):
+        live = ("resolver #1\n"
+                "  nameserver[0] : 100.100.100.100\n"
+                "  nameserver[1] : 192.0.2.53\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[
+                {"scope": "global", "nameservers": ["192.0.2.53", "100.100.100.100"]},
+            ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, live, None)
+            result = self._rollback(state, table)
+            self.assertEqual(result["result"], "rollback_restored")
+            self.assertIn("global_resolvers_match", result["steps"])
+            self.assertEqual(table.clock, 0)
+
+    def test_router_only_resolver_stays_incomplete(self):
+        router = "resolver #1\n  nameserver[0] : 192.168.1.1\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[
+                {"scope": "global", "nameservers": ["100.100.100.100"]},
+            ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, router, None)
+            result = self._rollback(state, table)
+            self.assertEqual(result["result"], "rollback_incomplete")
+            self.assertIn("global_resolvers:failed", result["steps"])
+            self.assertGreaterEqual(table.clock, mod.RESOLVER_MATCH_SECONDS)
+
+    def test_scoped_resolvers_do_not_break_a_global_match(self):
+        live = ("resolver #1\n"
+                "  nameserver[0] : 100.100.100.100\n"
+                "resolver #2\n"
+                "  nameserver[0] : 192.168.1.1\n"
+                "  if_index : 14 (en0)\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[
+                {"scope": "global", "nameservers": ["100.100.100.100"]},
+                {"scope": "scoped", "nameservers": ["10.0.0.1"], "if_index": 1},
+            ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, live, None)
+            result = self._rollback(state, table)
+            self.assertEqual(result["result"], "rollback_restored")
+            self.assertIn("global_resolvers_match", result["steps"])
+            self.assertEqual(table.clock, 0)
+
+    def test_unreadable_post_restore_scutil_stays_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[
+                {"scope": "global", "nameservers": ["100.100.100.100"]},
+            ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            calls = {"dns": 0}
+
+            def runner(argv, timeout):
+                if tuple(argv) == ("/usr/sbin/scutil", "--dns"):
+                    calls["dns"] += 1
+                    if calls["dns"] == 1:
+                        return 0, DNS_CLEAN, None
+                    return 1, "", "scutil_failed"
+                return table.runner(argv, timeout)
+
+            result = self._rollback(state, table, runner=runner)
+            self.assertEqual(result["result"], "rollback_incomplete")
+            self.assertIn("global_resolvers:failed", result["steps"])
+            self.assertGreater(calls["dns"], 1)
+            self.assertGreaterEqual(table.clock, mod.RESOLVER_MATCH_SECONDS)
 
     def test_one_unreadable_scutil_does_not_abort_the_restore(self):
         with tempfile.TemporaryDirectory() as tmp:

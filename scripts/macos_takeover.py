@@ -69,6 +69,7 @@ CRITICAL_THRESHOLD = 3  # 连续 3 次关键故障才回退。
 READY_TIMEOUT_SECONDS = 60
 READY_POLL_SECONDS = 2
 CLEANUP_TIMEOUT_SECONDS = 15
+RESOLVER_MATCH_SECONDS = 3
 COMMAND_TIMEOUT = 10
 
 MIHOMO_CANDIDATES = (
@@ -953,6 +954,72 @@ def scutil_has_no_198_18(runner=None, deadline_seconds=CLEANUP_TIMEOUT_SECONDS,
         sleep(1)
 
 
+def _global_nameserver_set(resolvers):
+    """Nameservers on ``scope == "global"`` rows. Scoped rows are ignored."""
+    found = set()
+    if not isinstance(resolvers, list):
+        return found
+    for row in resolvers:
+        if not isinstance(row, dict) or row.get("scope") != "global":
+            continue
+        servers = row.get("nameservers")
+        if not isinstance(servers, list):
+            continue
+        for item in servers:
+            if isinstance(item, str) and item:
+                found.add(item)
+    return found
+
+
+def _expected_global_nameservers(snapshot):
+    """Global nameservers the snapshot recorded, or None when it recorded none.
+
+    None means the caller must not fail the restore: the snapshot never
+    observed a global resolver list to compare against.
+    """
+    dns = snapshot.get("dns") if isinstance(snapshot, dict) else None
+    if not isinstance(dns, dict):
+        return None
+    found = _global_nameserver_set(dns.get("resolvers"))
+    return found or None
+
+
+def _read_global_nameservers(runner):
+    """The live global set, or None when ``scutil --dns`` cannot be read."""
+    try:
+        code, text = read_state(["/usr/sbin/scutil", "--dns"], runner=runner)
+    except TakeoverError:
+        return None
+    parsed = macos_prepare._parse_scutil_dns(code, text, None)
+    if parsed.get("status") != "observed":
+        return None
+    return _global_nameserver_set(parsed.get("resolvers"))
+
+
+def confirm_global_resolvers(snapshot, *, runner=None, sleep=None, now=None,
+                             deadline_seconds=RESOLVER_MATCH_SECONDS):
+    """``match``, ``unobserved``, or ``failed`` after the NIC DNS restore.
+
+    Scoped resolvers are not part of the comparison. A snapshot with no
+    global nameservers is ``unobserved`` and does not fail the rollback.
+    An unreadable listing, or a global set that still differs when the
+    short window ends, is ``failed``.
+    """
+    expected = _expected_global_nameservers(snapshot)
+    if expected is None:
+        return "unobserved"
+    sleep = sleep or time.sleep
+    now = now or time.monotonic
+    stop_at = now() + deadline_seconds
+    while True:
+        live = _read_global_nameservers(runner)
+        if live is not None and live == expected:
+            return "match"
+        if now() >= stop_at:
+            return "failed"
+        sleep(1)
+
+
 def _exit_set_argv(tailscale_path, value):
     flag = f"--exit-node={value or ''}"
     if not _safe_exit_value(flag):
@@ -1506,6 +1573,12 @@ def rollback(state_dir, *, runner=None, mutator=None, sleep=None, now=None,
         dns = snapshot.get("dns") if isinstance(snapshot.get("dns"), dict) else {}
         steps.extend(restore_service_dns(dns.get("services") or [],
                                          runner=runner, mutator=mutator))
+        confirmed = confirm_global_resolvers(
+            snapshot, runner=runner, sleep=sleep, now=now)
+        if confirmed == "match":
+            steps.append("global_resolvers_match")
+        elif confirmed == "failed":
+            steps.append("global_resolvers:failed")
     result = "rollback_incomplete" if _rollback_incomplete(steps) else "rollback_restored"
     payload = {"result": result, "steps": steps, "snapshot": chosen.name}
     if failures:
