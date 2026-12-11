@@ -298,6 +298,22 @@ class SnapshotTests(unittest.TestCase):
         default = snapshot["routes"]["inet"]["default"]
         self.assertEqual(default, [{"family": 4, "interface": "en0", "gateway": "192.0.2.1"}])
         self.assertEqual(snapshot["routes"]["inet"]["tailnet"], {"interface": "utun7", "status": "observed"})
+
+    def test_longer_prefix_listed_first_still_records_the_aggregate_interface(self):
+        text = (
+            "Routing tables\n\nInternet:\n"
+            "Destination        Gateway           Flags           Netif Expire\n"
+            "default            192.0.2.1         UGScg             en0\n"
+            "100.64.1/24        link#14           UCS             utun8\n"
+            "100.64/10          link#14           UCS             utun7\n"
+        )
+        table = fixtures()
+        table[("/usr/sbin/netstat", "-rn", "-f", "inet")] = (0, text, None)
+        snapshot = self.build(table)
+        discovered = mod.discover_tailnet_interface(fake_runner(table))
+        self.assertEqual(discovered, "utun7")
+        self.assertEqual(snapshot["routes"]["inet"]["tailnet"],
+                         {"interface": discovered, "status": "observed"})
         self.assertEqual(snapshot["processes"]["mihomo"], [{"pid": 456, "comm": "mihomo"}])
         self.assertFalse(snapshot["takeover_ready"]["mihomo_absent"])
         self.assertNotIn("ps_unavailable", snapshot["takeover_ready"]["notes"])

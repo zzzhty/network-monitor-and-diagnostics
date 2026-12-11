@@ -302,6 +302,15 @@ def read_state(argv, timeout=COMMAND_TIMEOUT, runner=None):
     return code, text
 
 
+def native_dns_is_ready(runner):
+    """True when scutil lists a nameserver in the native TUN range.
+
+    A missing or unreadable listing is not ready. Callers keep their own wait.
+    """
+    dns_code, dns_text = read_state(["/usr/sbin/scutil", "--dns"], runner=runner)
+    return macos_prepare._parse_scutil_dns(dns_code, dns_text, None)["has_198_18"] is True
+
+
 def validate_minutes(value):
     if type(value) is not int or isinstance(value, bool) \
             or not MIN_MINUTES <= value <= MAX_MINUTES:
@@ -2335,6 +2344,89 @@ def _write_heartbeat(path):
     macos_prepare._atomic_private_write(path.parent, path.name, stamp)
 
 
+class _RaisedValidation:
+    """Foreground ``mihomo -t`` rejected by the mutation gate."""
+
+    def __init__(self, code):
+        self.code = code
+
+
+class PinnedTakeover:
+    """Config, snapshot, and pin prepared before any network change.
+
+    ``code`` is None when the pin is written. Any other code means the caller
+    must stop. The filesystem work already done stays on the object so each
+    caller can keep its own result record.
+    """
+
+    def __init__(self):
+        self.code = None
+        self.detail = None
+        self.conflict = None
+        self.iface = None
+        self.config_dir = None
+        self.config_path = None
+        self.staged = []
+        self.missing = []
+        self.summary = None
+        self.snapshot_path = None
+        self.snapshot_name = None
+
+
+def prepare_pinned_takeover(*, runner, inputs, profile, state_dir, mihomo,
+                            geodata_dir, exists, geo_auto_update=True,
+                            strict_snapshot=False, validate=None):
+    """Discover the interface, write the config, validate, snapshot, and pin.
+
+    No route, DNS, proxy, or Tailscale change. ``validate`` is
+    ``(mihomo, config_path, work_dir) -> (ok, detail)`` and defaults to
+    ``run_mihomo_validate``. Geodata is staged before the config-file check.
+    """
+    plan = PinnedTakeover()
+    plan.iface = macos_prepare.discover_tailnet_interface(runner)
+    if not plan.iface:
+        plan.code = "no_interface"
+        return plan
+    text = macos_prepare.render_config(
+        profile, inputs, geo_auto_update=geo_auto_update,
+        tailscale_interface=plan.iface)
+    plan.config_dir = ensure_workdir(Path(state_dir) / "takeover")
+    plan.config_path = plan.config_dir / "config.yaml"
+    macos_prepare._atomic_private_write(plan.config_dir, "config.yaml", text.encode())
+    plan.staged, plan.missing = stage_geodata(plan.config_dir, geodata_dir)
+    if not config_is_direct_regular(plan.config_dir, plan.config_path):
+        plan.code = "config_not_confined"
+        return plan
+    check = validate or run_mihomo_validate
+    outcome = check(mihomo, plan.config_path, plan.config_dir)
+    if isinstance(outcome, _RaisedValidation):
+        plan.code = "validate_raised"
+        plan.detail = outcome.code
+        return plan
+    ok, detail = outcome
+    if not ok:
+        plan.code = "validate_failed"
+        plan.detail = detail
+        return plan
+    _snapshot, summary, snapshot_path = macos_prepare.collect_snapshot(
+        "macos", state_dir, runner=runner, exists=exists)
+    plan.summary = summary if isinstance(summary, dict) else {}
+    plan.snapshot_path = snapshot_path
+    plan.snapshot_name = Path(snapshot_path).name if snapshot_path else None
+    import macos_preflight
+    conflict = macos_preflight.snapshot_conflict(
+        plan.summary, snapshot_name=plan.snapshot_name, strict=bool(strict_snapshot))
+    if conflict is not None:
+        plan.code = "preflight"
+        plan.conflict = conflict
+        return plan
+    if not macos_preflight.observed_exit_snapshot(plan.summary):
+        plan.code = "prefs_unavailable"
+        return plan
+    write_pin(state_dir, plan.snapshot_name)
+    return plan
+
+
 def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
              mihomo_path=None, state_dir=None, runner=None, mutator=None,
              spawner=None, tcp=None, exists=None, sleep=None, now=None,
@@ -2411,59 +2503,54 @@ def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
     def step(name):
         record["steps"].append(name)
 
-    # 1. Discover the live tailnet interface, then generate config. Both are
-    # before any network change. A missing or ambiguous 100.64.0.0/10 route
-    # stops here: no pin, no exit-node clear, no mihomo.
-    iface = macos_prepare.discover_tailnet_interface(runner)
-    if not iface:
+    # 1. Discover, write, validate, snapshot, and pin. No network change.
+    # A missing interface stops here: no pin, no exit-node clear, no mihomo.
+    def validate_config(mihomo_path, config_path, config_dir):
+        if not injected_mutator:
+            return run_mihomo_validate(mihomo_path, config_path, config_dir)
+        try:
+            mutator(validate_argv(mihomo_path, config_dir, config_path))
+        except TakeoverError as exc:
+            return _RaisedValidation(str(exc))
+        return True, None
+
+    plan = prepare_pinned_takeover(
+        runner=runner, inputs=inputs, profile=profile, state_dir=state_dir,
+        mihomo=mihomo, geodata_dir=geodata_source, exists=exists,
+        geo_auto_update=geo_auto_update, strict_snapshot=bool(external_rollback),
+        validate=validate_config)
+    if plan.code == "no_interface":
         record["result"] = "tailnet_interface_unavailable"
         return record
-    record["tailnet_interface"] = iface
-    text = macos_prepare.render_config(
-        profile, inputs, geo_auto_update=geo_auto_update, tailscale_interface=iface)
-    config_dir = ensure_workdir(state_dir / "takeover")
-    config_path = config_dir / "config.yaml"
-    macos_prepare._atomic_private_write(config_dir, "config.yaml", text.encode())
-    staged, missing = stage_geodata(config_dir, geodata_source)
-    record["geodata_staged"] = staged
-    record["geodata_missing"] = missing
+    record["tailnet_interface"] = plan.iface
+    record["geodata_staged"] = plan.staged
+    record["geodata_missing"] = plan.missing
+    config_dir = plan.config_dir
+    config_path = plan.config_path
     step("config_written")
-    if not config_is_direct_regular(config_dir, config_path):
+    if plan.code == "config_not_confined":
         record["result"] = "config_invalid"
         record["detail"] = "config_not_confined"
         return record
-    check = validate_argv(mihomo, config_dir, config_path)
-    if injected_mutator:
-        try:
-            mutator(check)
-        except TakeoverError as exc:
-            record["result"] = f"config_invalid:{exc}"
-            return record
-    else:
-        ok, detail = run_mihomo_validate(mihomo, config_path, config_dir)
-        if not ok:
-            record["result"] = "config_invalid"
-            record["detail"] = detail
-            return record
+    if plan.code == "validate_raised":
+        record["result"] = f"config_invalid:{plan.detail}"
+        return record
+    if plan.code == "validate_failed":
+        record["result"] = "config_invalid"
+        record["detail"] = plan.detail
+        return record
     step("mihomo_t_passed")
 
-    # 2. Pre-start snapshot + preconditions. This file is the restore source.
-    _, summary, snapshot_path = macos_prepare.collect_snapshot(
-        "macos", state_dir, runner=runner, exists=exists)
-    ready = summary if isinstance(summary, dict) else {}
-    record["snapshot"] = str(snapshot_path) if snapshot_path else None
-    snapshot_name = Path(record["snapshot"]).name if record.get("snapshot") else None
-    import macos_preflight
-    conflict = macos_preflight.snapshot_conflict(
-        ready, snapshot_name=snapshot_name, strict=bool(external_rollback))
-    if conflict is not None:
-        record["result"] = conflict["result"]
-        record["preflight"] = conflict["preflight"]
+    # 2. The snapshot file is the restore source. Pinning happened inside prepare.
+    record["snapshot"] = str(plan.snapshot_path) if plan.snapshot_path else None
+    snapshot_name = plan.snapshot_name
+    if plan.code == "preflight":
+        record["result"] = plan.conflict["result"]
+        record["preflight"] = plan.conflict["preflight"]
         return record
-    if not macos_preflight.observed_exit_snapshot(ready):
+    if plan.code == "prefs_unavailable":
         record["result"] = "snapshot_prefs_unavailable"
         return record
-    write_pin(state_dir, snapshot_name)
     pin_holder[0] = snapshot_name
     step("snapshot_taken")
     deadline_unix = None
@@ -2605,9 +2692,7 @@ def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
             if external_rollback and _mutation_blocked(state_dir, snapshot_name):
                 record["result"] = _engaged_result(deadline_unix)
                 return record
-            dns_code, dns_text = read_state(["/usr/sbin/scutil", "--dns"], runner=runner)
-            parsed = macos_prepare._parse_scutil_dns(dns_code, dns_text, None)
-            if parsed["has_198_18"] is True:
+            if native_dns_is_ready(runner):
                 break
             if not process.alive():
                 record["result"] = "mihomo_exited_early"

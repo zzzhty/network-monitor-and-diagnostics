@@ -2,16 +2,17 @@
 
 Offline, deterministic generation of a mihomo-loadable YAML config from the
 experiment profile plus user inputs, and a read-only pre-start system-state
-snapshot for a future idempotent rollback. No sudo, no process start (except
-the read-only observation commands listed here), no route, DNS, proxy, or
-Tailscale mutation, and nothing auto-enabled. mihomo is never run from this
-module: config validation is structural plus the offline rule engine, and the
-real-machine ``mihomo -t`` check is a later phase's step.
+snapshot for idempotent rollback. No sudo, no process start (except the
+read-only observation commands listed here), no route, DNS, proxy, or
+Tailscale mutation, and nothing auto-enabled. Config validation here is
+structural plus the offline rule engine.
 
 The snapshot file keeps real values (exit node id, resolvers, gateways) and is
 private to the NMD state directory, the same trust domain as the egress source
 registry. Anything printed to stdout goes through ``summarize_snapshot`` and
 keeps the established redaction: counts, booleans, and fingerprints only.
+mihomo is never run from this module. The foreground takeover and the daemon
+run ``mihomo -t`` before starting the process.
 """
 
 from __future__ import annotations
@@ -64,7 +65,7 @@ GUARDRAIL_RULES = (
 _HEADER = (
     "# NMD macOS mihomo 实验配置 — Phase A 生成，勿手改\n"
     "# 203.0.113.20 是文档占位，不是实机地址\n"
-    "# 本配置未做实机验证；实机启动前先运行 mihomo -t（后续阶段步骤）。\n"
+    "# 接管在启动前运行 mihomo -t。生成这份文件时不执行该检查。\n"
 )
 
 # --- snapshot: read-only commands, allowlisted before any spawn -------------
@@ -460,22 +461,13 @@ def render_config(profile, inputs, *, geo_auto_update=True, tailscale_interface=
     return _HEADER + dump_yaml(document)
 
 
-def discover_tailnet_interface(runner):
-    """Return the interface that currently carries 100.64.0.0/10.
+def select_tailnet_interface(rows):
+    """The interface ``discover_tailnet_interface`` binds for these routes.
 
-    Read-only ``netstat``. A default route is not that interface, even when
-    it is the only route that could forward a tailnet address. Missing,
-    unreadable, or ambiguous results return None so the caller can stop
-    before any network change. The name is whatever the table says; it is
-    not chosen from a fixed list.
+    ``rows`` are ``(network, interface)`` from the read-only route parser.
+    One aggregate ``100.64.0.0/10`` wins over a longer prefix listed earlier.
+    Two aggregates, or longer prefixes on different interfaces, are no choice.
     """
-    try:
-        code, text, error = runner(["/usr/sbin/netstat", "-rn", "-f", "inet"], 2)
-    except (OSError, ValueError, TypeError):
-        return None
-    if error or code != 0 or not isinstance(text, str):
-        return None
-    rows = macos_readonly._parse_routes(text, 4)
     if not rows:
         return None
     tailnet = _TAILNET4
@@ -499,6 +491,24 @@ def discover_tailnet_interface(runner):
     if len(ifaces) != 1:
         return None
     return next(iter(ifaces))
+
+
+def discover_tailnet_interface(runner):
+    """Return the interface that currently carries 100.64.0.0/10.
+
+    Read-only ``netstat``. A default route is not that interface, even when
+    it is the only route that could forward a tailnet address. Missing,
+    unreadable, or ambiguous results return None so the caller can stop
+    before any network change. The name is whatever the table says; it is
+    not chosen from a fixed list.
+    """
+    try:
+        code, text, error = runner(["/usr/sbin/netstat", "-rn", "-f", "inet"], 2)
+    except (OSError, ValueError, TypeError):
+        return None
+    if error or code != 0 or not isinstance(text, str):
+        return None
+    return select_tailnet_interface(macos_readonly._parse_routes(text, 4) or [])
 
 
 def _inside_repository(path, repo_root):
@@ -1085,26 +1095,6 @@ def _parse_ps(code, text, error):
     return result, None
 
 
-def _expand_v4(destination):
-    """netstat prints compressed CIDRs like 100.64/10; expand for matching."""
-    parts = destination.split("/")
-    if len(parts) != 2:
-        return None
-    address, bits = parts
-    if bits.isdigit() and 0 <= int(bits) <= 32:
-        octets = address.split(".")
-        if 1 <= len(octets) <= 4 and all(part.isdigit() and 0 <= int(part) <= 255 for part in octets):
-            address = ".".join(octets + ["0"] * (4 - len(octets)))
-            try:
-                return ipaddress.ip_network(f"{address}/{bits}", strict=False)
-            except ValueError:
-                return None
-    try:
-        return ipaddress.ip_network(destination, strict=False)
-    except ValueError:
-        return None
-
-
 def _parse_routes(code, text, error, family):
     rows = {"status": "unavailable", "reason": error or "command_failed",
             "default": [], "tailnet": {"interface": None, "status": "unknown"}}
@@ -1131,15 +1121,18 @@ def _parse_routes(code, text, error, family):
             rows["default"].append({"family": family, "interface": interface,
                                     "gateway": gateway})
             continue
-        network = None
         if family == 4:
-            network = _expand_v4(destination)
-        else:
-            with contextlib.suppress(ValueError):
-                network = ipaddress.ip_network(destination, strict=False)
+            continue
+        network = None
+        with contextlib.suppress(ValueError):
+            network = ipaddress.ip_network(destination, strict=False)
         if network is not None and (network.overlaps(_TAILNET4) or network.overlaps(_TAILNET6)):
             if rows["tailnet"]["interface"] is None:
                 rows["tailnet"] = {"interface": interface, "status": "observed"}
+    if family == 4 and isinstance(text, str):
+        chosen = select_tailnet_interface(macos_readonly._parse_routes(text, 4) or [])
+        if chosen:
+            rows["tailnet"] = {"interface": chosen, "status": "observed"}
     rows["status"] = "observed"
     rows["reason"] = None
     return rows

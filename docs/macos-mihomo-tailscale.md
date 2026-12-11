@@ -140,7 +140,7 @@ Tailscale status 仍不可用：隔离采集把 `tailscale status --json` 的 st
 | 3 | 显式打开的 macOS 采样字段，默认关闭 | 已接入。`macos_readonly.enabled` 默认为 false |
 | 4 | 配置生成与启动前快照 | 已接入：`scripts/macos_prepare.py`（Phase A）。离线生成 + 只读快照；不启动进程、不改网络、不用 sudo |
 | 5 | 切网或回退控制器 | `scripts/macos_takeover.py`（Phase B）。sudo 前台、绝对截止、幂等回退。`accept` 实机观察见 [2026-11-18 记录](#2026-11-18-实机记录b83d27a) |
-| 6 | 常驻守护与开机自启 | 已接入：`scripts/nmd_daemon.py`（Phase C）。root 管理器 + 用户 daemon、无绝对截止、健康/panic 回退、面板归属 daemon；未实机运行 |
+| 6 | 常驻守护与开机自启 | 已接入：`scripts/nmd_daemon.py`（Phase C）。root 管理器 + 用户 daemon、无绝对截止、健康/panic 回退、面板归属 daemon。已在实机 Mac 上使用 |
 
 现有采集器 `scripts/nmd_monitor.py` 的 `_run` 在命令输出超过 65536 字节时返回 `output_too_large` 和空正文，不会把截断前缀解析成健康。Tailscale status 另有一条有界读取，上限是解析器的 1 MiB；超过上限或读到一半时丢掉正文，不解析前缀。仓库里没有先切 2000 字节再解析 Tailscale JSON 的实现。Linux 的 `local-setup.sh` 把完整 JSON 交给解析器，这次不改它。
 
@@ -249,13 +249,13 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 - `system_proxy` 同时带 `sources.scutil` 和 `sources.networksetup`。`disabled_saved_address_is_fault` 为 false。`bypass_reset`、`auto_disable`、`monitoring_prevents_reenable` 为 false。已关闭但保存的本机地址在 `disabled_saved`。失效的已启用代理是高优先级 `dead_proxy`，不能被 Tailscale 连通结果抵消。
 - `vps_tcp` 不保存主机地址，只保存端口、地址类别和指纹。未配置是 `not_configured`。单次 TCP 成功不等于业务稳定。
 
-原第二阶段清单至此全部落地：开机自启已由常驻 daemon 提供（`scripts/nmd_daemon.py`，默认关闭、显式 `nmd macos daemon install` 安装）；配置生成与启动前快照由 `scripts/macos_prepare.py` 提供（离线与只读），单次有界接管由 `scripts/macos_takeover.py` 提供（sudo 前台、绝对截止），常驻接管与面板归属由 daemon 提供（无绝对截止，健康驱动回退与 panic 恢复，策略见 `DAEMON_POLICY`）。daemon 代码同样没有在实机运行。
+原第二阶段清单至此全部落地：开机自启已由常驻 daemon 提供（`scripts/nmd_daemon.py`，默认关闭、显式 `nmd macos daemon install` 安装）；配置生成与启动前快照由 `scripts/macos_prepare.py` 提供（离线与只读），单次有界接管由 `scripts/macos_takeover.py` 提供（sudo 前台、绝对截止），常驻接管与面板归属由 daemon 提供（无绝对截止，健康驱动回退与 panic 恢复，策略见 `DAEMON_POLICY`）。常驻守护已在实机 Mac 上使用。
 
-Linux 的 `config.yaml`、默认采集命令和 `local-setup.sh` 不改。Windows 仍只做原来的检查，不把这套 macOS 命令搬过去。此次新代码没有在实机运行。过夜 23 秒窗口的根因未定。
+Linux 的 `config.yaml`、默认采集命令和 `local-setup.sh` 不改。Windows 仍只做原来的检查，不把这套 macOS 命令搬过去。过夜 23 秒窗口的根因未定。
 
 ## 配置生成（Phase A）
 
-`scripts/macos_prepare.py` 的 `config` 子命令从实验 profile 加用户输入离线生成一份 mihomo 可加载的 YAML。它不跑 `mihomo -t`（CI 没有 mihomo 二进制；实机 `-t` 是后续阶段步骤），校验全部离线完成：复用 `macos_coexist` 的 `validate_experiment_profile`、`validate_rule_order`、`insert_overseas_domain_rules`、`find_hardcoded_utun` 和 `mihomo_would_load`。
+`scripts/macos_prepare.py` 的 `config` 子命令从实验 profile 加用户输入离线生成一份 mihomo 可加载的 YAML。这个子命令不跑 `mihomo -t`（CI 没有 mihomo 二进制）。离线校验复用 `macos_coexist` 的 `validate_experiment_profile`、`validate_rule_order`、`insert_overseas_domain_rules`、`find_hardcoded_utun` 和 `mihomo_would_load`。前台接管和常驻守护在启动进程前运行 `mihomo -t`，失败则不改网络。
 
 - 输入：profile（默认 `examples/macos-mihomo-coexist.experiment.json`）+ inputs JSON（`server`/`port`，可选 `proxy_name`）。`server` 只接受 Tailnet 字面 IP（100.64.0.0/10 或 fd7a:115c:a1e0::/48）或恰好是文档占位 `203.0.113.20`；占位的锚点是服务器地址——用占位地址时端口须保持示例对 `1080`，真实 Tailnet 地址配任意合法端口（含标准 SOCKS `1080`）；端口 22 拒绝。
 - 相对 Linux `config.yaml` 的 macOS 适配（`validate_document` 逐条断言）：删 `iproute2-*`、`device`、`mixed-port`/`external-controller`、文档占位网段 DIRECT、`PROCESS-NAME,tailscaled` 与 Ubuntu 联网检测域名；TUN 加 `dns-mode: native`（mihomo ≥ 1.19.33，macOS 默认 disabled 故显式写明）。存档 profile 和未绑定的示例仍拒绝代理 `interface-name`、`dialer-interface`、`exclude-interface` 以及写死的 utun 名。接管启动时只读 `netstat`，找出当前承载 100.64.0.0/10 的接口，只把这个名字写进当次生成的运行配置：SOCKS 的 `interface-name`、直连代理 `Tailscale-Direct`、`tun.exclude-interface`，以及 MagicDNS `100.100.100.100#` 该接口。100.64.0.0/10 与 fd7a:115c:a1e0::/48 改走 `Tailscale-Direct`。名字不进 profile，也不进仓库里的示例。找不到或不止一个接口时，在清 exit node 之前停下。
@@ -273,7 +273,7 @@ PYTHONPATH=scripts python3 scripts/macos_prepare.py config \
 - 快照文件保留真实值（exit node id、解析器、网关、代理端点），写在默认 `~/.local/state/nmd-monitor/`（尊重绝对 XDG_STATE_HOME；与来源注册表同一私有信任域）的 `pre-start-<UTC时间戳>.json`，目录 0700、文件 0600 原子写；检查与写入都作用在解析后的真实路径上，符号链接无法把文件重定向进仓库。
 - stdout 只输出 `summarize_snapshot` 的脱敏视图：各段 status、计数、布尔和 exit node id 的 sha256 指纹，不回显任何地址。
 - `takeover_ready` 记录三个前置判断：scutil 无 198.18、无 mihomo 进程、是否选定 exit node；缺哪段读不到就进 notes，不猜。`ps -axo pid=,comm=` 看全部用户，`comm` 是完整路径，匹配时只取 basename。不用 `ucomm` 或 `-c`（短名 16 字节会截断，`-c` 也不是同一列），也不按当前 uid 过滤（会漏掉 root，进程再涨仍会顶到上限）。只读上限是 1MiB，也是共享有界读取器的上限。一台进程较多的 Darwin 27 主机上，默认环境和 `LANG=C LC_ALL=C PATH=/usr/bin:/bin` 各跑两次都是 rc 0、约 20ms、stderr 空、stdout 78965 字节 / 853 行、合法 UTF-8；旧的 64KiB 上限读到 65537 字节后丢掉正文，快照变成 unknown。超过 1MiB 时同样整段丢掉，不把前缀当成完整观察。超时、非零退出、超限或正文不是合法 UTF-8 时，`mihomo_absent` 仍是 null，notes 同时有 `ps_unavailable` 和 `ps_timeout` / `ps_command_failed` / `ps_output_too_large` / `ps_invalid_text` 中对应的一条。这些记号不带进程列表。null 不是「没有 mihomo」，不能当作 ready。stdout 摘要的 `mihomo_running` 这时也是 null，不会写成 false。只有 `ps` 成功且列表里没有 mihomo 时，`mihomo_absent` 才是 true。快照只保留命中的 pid 和 basename。
-- 后续阶段的回退只消费这份文件：复验 scutil 无 198.18 后恢复 exit node、allow-lan、accept-dns，按 services 恢复网卡 DNS（空列表即 Automatic）。回退确认的是 scutil DNS 里不再有 198.18，不删除可能残留的 198.18.0/30 路由。exit node 传给官方 CLI 的是对端 Tailscale IP，没有 IP 时用 MagicDNS 基名；不用 prefs 里的 StableNodeID，也不用 `auto:any`。快照另记 `exit_node_cli`，status 当时读不到时回退用这个值。stdout 摘要不回显它。系统代理与 bypass 始终只读不回写。同秒重复回退的幂等风险继续由回退约束承担。
+- 回退只消费这份文件：复验 scutil 无 198.18 后恢复 exit node、allow-lan、accept-dns，按 services 恢复网卡 DNS（空列表即 Automatic）。回退确认的是 scutil DNS 里不再有 198.18，不删除可能残留的 198.18.0/30 路由。exit node 传给官方 CLI 的是对端 Tailscale IP，没有 IP 时用 MagicDNS 基名；不用 prefs 里的 StableNodeID，也不用 `auto:any`。快照另记 `exit_node_cli`，status 当时读不到时回退用这个值。stdout 摘要不回显它。系统代理与 bypass 始终只读不回写。同秒重复回退的幂等风险继续由回退约束承担。
 - 非 macOS 平台返回 `not_applicable` 且零命令。只读快照已在 Darwin 上核对过这条 `ps` 的体积。两分钟 accept 已在实机跑过；当时回退把 StableNodeID 传给 `tailscale set --exit-node`，官方 CLI 拒绝，后面的恢复步骤没有继续。这次修正还没有在实机复跑。
 
 ```bash
