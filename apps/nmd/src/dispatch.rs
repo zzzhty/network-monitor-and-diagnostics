@@ -136,6 +136,14 @@ fn bare_config_path(path: &OsStr) -> Option<PathBuf> {
 }
 
 pub fn execute(args: &[OsString]) -> i32 {
+    // The launchers also scan this literal without running an old artifact.
+    if args.len() == 2 && args[0] == "version" && args[1] == "--build" {
+        return crate::output::print_line(concat!(
+            "NMD_BUILD_REVISION=",
+            env!("NMD_BUILD_REVISION"),
+            ";"
+        ));
+    }
     if let Some(code) = crate::macos::try_execute(args) {
         return code;
     }

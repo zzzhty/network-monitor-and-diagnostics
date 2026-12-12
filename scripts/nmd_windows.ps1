@@ -134,10 +134,24 @@ function Test-NmdAcceptableExecutable {
 
 function Find-NmdExecutable {
     param([Parameter(Mandatory)][string]$Root)
+    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue
+    if (-not $git) { return }
+    $result = Invoke-NmdQuiet -Program $git.Source -ArgumentList @('-C', $Root, 'rev-parse', '--verify', 'HEAD')
+    if (-not $result.Ok -or $result.Output -notmatch '^[0-9a-f]{40,64}$') { return }
+    $marker = 'NMD_BUILD_REVISION=' + $result.Output + ';'
+    $skipped = $false
     foreach ($relative in @(
             'apps\nmd\target\release\nmd.exe',
             'apps\nmd\target\debug\nmd.exe')) {
         $candidate = Join-Path $Root $relative
-        if (Test-NmdAcceptableExecutable $candidate) { return $candidate }
+        if (-not (Test-NmdAcceptableExecutable $candidate)) { continue }
+        try {
+            $data = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($candidate))
+            if ($data.Contains($marker)) { return $candidate }
+            $skipped = $true
+        } catch { continue }
+    }
+    if ($skipped) {
+        [Console]::Error.WriteLine('NMD: Rust 构建产物与当前检出版本不匹配；回退到 Python。请重新构建 Rust。')
     }
 }

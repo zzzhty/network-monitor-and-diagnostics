@@ -1017,6 +1017,77 @@ class DaemonInstallTests(unittest.TestCase):
         # Re-running install is an idempotent refresh.
         self.assertEqual(self.run_cli("install")[0], 0)
 
+    def test_failed_legacy_reinstall_leaves_agent_and_receipt_unchanged(self):
+        user = self.user_agents / f"{d.LABEL}.plist"
+        root = self.root_daemons / f"{d.LABEL}.plist"
+        config = self.config_dir / "daemon.json"
+        script = self.checkout / "scripts/nmd_daemon.py"
+        user.parent.mkdir(parents=True)
+        user.write_text(d._plist(d.LABEL, [sys.executable, str(script), "run-user",
+                                           "--config", str(config)]), encoding="utf-8")
+        root.write_text(d._plist(d.LABEL, [sys.executable, str(script), "supervise",
+                                           "--config", str(config), "--state-dir",
+                                           str(self.state_dir)]), encoding="utf-8")
+        before = {p: p.read_bytes() for p in (user, root)}
+        receipt = {"version": 1, "root": str(self.checkout),
+                   "paths": {"root_plist": str(root), "user_plist": str(user)},
+                   "files": {"root_plist": d._fingerprint(root), "user_plist": d._fingerprint(user)}}
+        d.save_daemon_receipt(self.checkout, receipt)
+
+        def helper(_argv):
+            with patch.object(d.os, "geteuid", return_value=0):
+                try:
+                    return d.install_root_plist(config, self.state_dir, self.checkout)
+                except d.DaemonError as exc:
+                    return {"error": str(exc)}
+
+        with patch.object(d, "_run_helper", side_effect=helper), \
+                patch.object(d, "stage_installed_binary") as stage:
+            self.assertEqual(self.run_cli("install")[0], 1)
+        stage.assert_not_called()
+        self.assertEqual({p: p.read_bytes() for p in (user, root)}, before)
+        self.assertEqual(d.daemon_receipt(self.checkout), receipt)
+        self.assertEqual(self.launchctl, [])
+        self.assertEqual(list(user.parent.iterdir()), [user])
+
+    def test_binary_update_only_when_stopped_and_restores_on_bootstrap_error(self):
+        old_binary = self.base / "installed"
+        candidate = self.base / "candidate"
+        old_binary.write_bytes(b"old")
+        candidate.write_bytes(b"new")
+        config = self.config_dir / "daemon.json"
+        calls = []
+        from types import SimpleNamespace
+
+        def fake_launchctl(argv, **_kwargs):
+            calls.append(argv[1])
+            return replies[argv[1]]
+
+        def fake_stage(_home, source):
+            old_binary.write_bytes(source.read_bytes())
+
+        with patch.object(d.os, "geteuid", return_value=0), \
+                patch.object(d.os, "chown"), \
+                patch.object(d, "INSTALLED_DAEMON_BINARY", old_binary), \
+                patch.object(d, "installed_binary_ready", return_value=True), \
+                patch.object(d, "_checkout_binary_for_install", return_value=candidate), \
+                patch.object(d, "stage_installed_binary", side_effect=fake_stage), \
+                patch.object(d.subprocess, "run", side_effect=fake_launchctl):
+            replies = {"print": SimpleNamespace(returncode=0, stderr="")}
+            with self.assertRaisesRegex(d.DaemonError, "update_requires_stop"):
+                d.install_root_plist(config, self.state_dir, self.checkout)
+            self.assertEqual(old_binary.read_bytes(), b"old")
+            self.assertEqual(calls, ["print"])
+            replies = {"print": SimpleNamespace(returncode=1, stderr="Could not find service"),
+                       "bootstrap": SimpleNamespace(returncode=1, stderr="failed")}
+            with self.assertRaisesRegex(d.DaemonError, "launchctl_bootstrap_failed"):
+                d.install_root_plist(config, self.state_dir, self.checkout)
+            self.assertEqual(old_binary.read_bytes(), b"old")
+            self.assertFalse((self.root_daemons / f"{d.LABEL}.plist").exists())
+            replies["bootstrap"] = SimpleNamespace(returncode=0, stderr="")
+            d.install_root_plist(config, self.state_dir, self.checkout)
+            self.assertEqual(old_binary.read_bytes(), b"new")
+
     def test_install_refuses_placeholder_inputs_and_missing_config(self):
         d.write_daemon_config(self.config_dir / "daemon.json", json.loads(json.dumps(
             dict(CONFIG, takeover=dict(CONFIG["takeover"], inputs={
@@ -1041,6 +1112,19 @@ class DaemonInstallTests(unittest.TestCase):
             call[:2] == ["/bin/launchctl", "bootout"] and call[2].startswith("gui/")
             for call in self.launchctl))
 
+    def test_uninstall_does_not_unload_either_job_when_rollback_incomplete(self):
+        self.assertEqual(self.run_cli("install")[0], 0)
+        receipt = d.daemon_receipt(self.checkout)
+        user = self.user_agents / f"{d.LABEL}.plist"
+        with patch.object(d, "DaemonIPCClient") as ipc, \
+                patch.object(d, "_run_helper") as helper:
+            ipc.return_value.stop_takeover.return_value = {"result": "rollback_incomplete"}
+            self.assertEqual(self.run_cli("uninstall")[0], 1)
+        helper.assert_not_called()
+        self.assertTrue(user.exists())
+        self.assertEqual(d.daemon_receipt(self.checkout), receipt)
+        self.assertEqual(self.launchctl, [])
+
     def test_foreign_user_plist_blocks_install(self):
         _mkdir_private(self.user_agents, self.base)
         (self.user_agents / f"{d.LABEL}.plist").write_text("foreign", encoding="utf-8")
@@ -1062,16 +1146,21 @@ class DaemonInstallTests(unittest.TestCase):
 
         with patch.object(d.os, "geteuid", return_value=0), \
                 patch.object(d.subprocess, "run", side_effect=fake_run), \
+                patch.object(d, "_checkout_binary_for_install", return_value=ROOT / "nmd"), \
+                patch.object(d, "INSTALLED_DAEMON_BINARY", self.checkout / "installed-nmd"), \
                 patch.object(d, "installed_binary_ready", return_value=True), \
                 patch.object(d, "stage_installed_binary",
                              side_effect=AssertionError("staged")):
+            import shutil
+            shutil.copyfile(ROOT / "nmd", d.INSTALLED_DAEMON_BINARY)
+            installed = str(d.INSTALLED_DAEMON_BINARY)
             reply = d.install_root_plist(self.config_dir / "daemon.json", self.state_dir)
         plist_path = self.root_daemons / f"{d.LABEL}.plist"
         self.assertEqual(reply["root_plist"], str(plist_path))
         self.assertEqual(reply["fingerprint"], d._fingerprint(plist_path))
         data = plistlib.loads(plist_path.read_bytes())
         args = data["ProgramArguments"]
-        self.assertEqual(args[0], str(d.INSTALLED_DAEMON_BINARY))
+        self.assertEqual(args[0], installed)
         self.assertEqual(args[1:4], ["macos", "daemon", "supervise"])
         self.assertEqual(args[4:6], ["--config",
                                      str((self.config_dir / "daemon.json").resolve())])
@@ -1275,6 +1364,7 @@ class DaemonInstallTests(unittest.TestCase):
     def test_missing_installed_binary_does_not_write_a_plist(self):
         with patch.object(d.os, "geteuid", return_value=0), \
                 patch.object(d, "installed_binary_ready", return_value=False), \
+                patch.object(d, "_checkout_binary_for_install", return_value=None), \
                 patch.object(d, "stage_installed_binary",
                              side_effect=d.DaemonError("installed_binary_missing")):
             with self.assertRaises(d.DaemonError) as caught:

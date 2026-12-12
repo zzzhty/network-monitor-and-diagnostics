@@ -365,6 +365,42 @@ class ScriptContractTests(unittest.TestCase):
         self.assertIn("param([switch]$Optional)", helper)
 
 
+@unittest.skipUnless(sys.platform == "win32", "requires native Windows PowerShell")
+class RustFrontDoorSelectionTests(unittest.TestCase):
+    def test_powershell_selects_current_debug_over_stale_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git = ["git", "-C", str(root)]
+            subprocess.run(git + ["init", "-q"], check=True, capture_output=True)
+            subprocess.run(git + ["-c", "user.name=fixture", "-c",
+                                  "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                                  "commit", "--allow-empty", "-qm", "fixture"],
+                           check=True, capture_output=True)
+            sha = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+            release = root / "apps/nmd/target/release/nmd.exe"
+            debug = root / "apps/nmd/target/debug/nmd.exe"
+            release.parent.mkdir(parents=True)
+            debug.parent.mkdir(parents=True)
+            release.write_bytes(b"old")
+            debug.write_bytes(b"prefix\x00" + f"NMD_BUILD_REVISION={sha};".encode("ascii") + b"\x00")
+            env = dict(os.environ, NMD_FIXTURE_HELPER=str(ROOT / "scripts/nmd_windows.ps1"),
+                       NMD_FIXTURE_ROOT=str(root))
+            command = ". $env:NMD_FIXTURE_HELPER; Find-NmdExecutable -Root $env:NMD_FIXTURE_ROOT"
+            for has_debug in (True, False):
+                with self.subTest(has_debug=has_debug):
+                    if not has_debug:
+                        debug.unlink()
+                    result = subprocess.run(
+                        ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+                         "Bypass", "-Command", command], env=env, capture_output=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    if has_debug:
+                        self.assertEqual(os.fsdecode(result.stdout).strip(), str(debug))
+                    else:
+                        self.assertEqual(result.stdout.strip(), b"")
+                        self.assertTrue(result.stderr.strip())
+
+
 class LayoutOnThisHostTests(unittest.TestCase):
     def test_paths_follow_the_running_os(self):
         if sys.platform == "win32":
