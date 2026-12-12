@@ -388,6 +388,172 @@ class ScopeServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(install_scope.ScopeError, "非 root"):
                 install_scope._reject_user_owned_front_door(root)
 
+    def _lstat_as_root(self, *paths):
+        """Model root ownership for selected paths without chown."""
+        real_lstat = Path.lstat
+        owned = set(paths)
+
+        def ownership(path):
+            info = real_lstat(path)
+            if path in owned:
+                values = list(info)
+                values[4] = 0
+                return os.stat_result(values)
+            return info
+
+        return patch.object(Path, "lstat", ownership)
+
+    def test_front_door_directory_without_a_binary_must_be_trusted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            root.chmod(0o755)
+            with self._lstat_as_root(root):
+                install_scope._require_front_door_directories(root)
+
+            apps = root / "apps"
+            apps.mkdir()
+            apps.chmod(0o700)
+            self.assertNotEqual(apps.stat().st_uid, 0)
+            self.assertFalse(stat.S_IMODE(apps.stat().st_mode) & 0o022)
+            with self._lstat_as_root(root):
+                with self.assertRaises(install_scope.ScopeError) as caught:
+                    install_scope._require_front_door_directories(root)
+            self.assertIn("前门目录", str(caught.exception))
+            self.assertIn(str(apps), str(caught.exception))
+            self.assertFalse((apps / "nmd").exists())
+
+            apps.chmod(0o775)
+            with self._lstat_as_root(root, apps):
+                with self.assertRaises(install_scope.ScopeError) as caught:
+                    install_scope._require_front_door_directories(root)
+            self.assertIn("不可由其他用户写入", str(caught.exception))
+            self.assertIn(str(apps), str(caught.exception))
+
+            release = root / "apps/nmd/target/release"
+            release.mkdir(parents=True)
+            chain = [root, root / "apps", root / "apps/nmd", root / "apps/nmd/target", release]
+            for path in chain:
+                path.chmod(0o755)
+            release.chmod(0o700)
+            with self._lstat_as_root(*chain[:-1]):
+                with self.assertRaises(install_scope.ScopeError) as caught:
+                    install_scope._require_front_door_directories(root)
+            self.assertIn(str(release), str(caught.exception))
+            self.assertFalse((release / "nmd").exists())
+
+            release.chmod(0o755)
+            debug_parent = root / "apps/nmd/target"
+            debug_parent.chmod(0o775)
+            with self._lstat_as_root(*chain):
+                with self.assertRaises(install_scope.ScopeError) as caught:
+                    install_scope._require_front_door_directories(root)
+            self.assertIn(str(debug_parent), str(caught.exception))
+            self.assertFalse((debug_parent / "debug").exists())
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            root.chmod(0o755)
+            blocked = root / "apps"
+            blocked.write_text("not a directory\n")
+            blocked.chmod(0o644)
+            with self._lstat_as_root(root, blocked):
+                with self.assertRaises(install_scope.ScopeError) as caught:
+                    install_scope._require_front_door_directories(root)
+            self.assertIn("真实目录", str(caught.exception))
+            self.assertIn(str(blocked), str(caught.exception))
+
+    def test_front_door_intermediate_symlink_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            root.chmod(0o755)
+            outside = root / "outside"
+            outside.mkdir()
+            outside.chmod(0o755)
+            link = root / "apps"
+            link.symlink_to(outside)
+            with self._lstat_as_root(root, link, outside):
+                with self.assertRaises(install_scope.ScopeError) as caught:
+                    install_scope._require_front_door_directories(root)
+            self.assertIn("符号链接", str(caught.exception))
+            self.assertIn(str(link), str(caught.exception))
+
+            link.unlink()
+            release = root / "apps/nmd/target/release"
+            release.mkdir(parents=True)
+            debug = root / "apps/nmd/target/debug"
+            debug.symlink_to(release)
+            chain = [root, root / "apps", root / "apps/nmd", root / "apps/nmd/target", release, debug]
+            for path in chain:
+                if not path.is_symlink():
+                    path.chmod(0o755)
+            with self._lstat_as_root(*chain):
+                with self.assertRaises(install_scope.ScopeError) as caught:
+                    install_scope._require_front_door_directories(root)
+            self.assertIn("符号链接", str(caught.exception))
+            self.assertIn(str(debug), str(caught.exception))
+            self.assertFalse((release / "nmd").exists())
+
+    def test_trusted_front_door_directories_keep_the_file_checks(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            release = root / "apps/nmd/target/release"
+            debug = root / "apps/nmd/target/debug"
+            release.mkdir(parents=True)
+            debug.mkdir()
+            chain = [root, root / "apps", root / "apps/nmd", root / "apps/nmd/target", release, debug]
+            for path in chain:
+                path.chmod(0o755)
+            binary = release / "nmd"
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o755)
+            with self._lstat_as_root(*chain):
+                install_scope._require_front_door_directories(root)
+                with self.assertRaisesRegex(install_scope.ScopeError, "非 root"):
+                    install_scope._reject_user_owned_front_door(root)
+            binary.unlink()
+            binary.symlink_to("/usr/bin/true")
+            with self._lstat_as_root(*chain):
+                install_scope._require_front_door_directories(root)
+                self.assertIsNone(install_scope._reject_user_owned_front_door(root))
+
+    def test_system_validation_rejects_user_owned_front_door_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            for name in ("observability.py", "nmd_monitor.py"):
+                script = scripts / name
+                script.write_text("# monitor\n")
+                script.chmod(0o644)
+            entry = root / "nmd"
+            entry.write_text("#!/bin/sh\n")
+            entry.chmod(0o755)
+            apps = root / "apps"
+            apps.mkdir()
+            apps.chmod(0o700)
+
+            def as_root(info):
+                values = list(info)
+                values[4] = 0
+                values[0] &= ~0o022
+                return os.stat_result(values)
+
+            def trusted_lstat(path):
+                info = os.lstat(path)
+                return as_root(info) if path == root else info
+
+            def trusted_stat(path, *args, **kwargs):
+                if kwargs.get("follow_symlinks", True) is False:
+                    return trusted_lstat(path)
+                return as_root(os.stat(path))
+
+            with patch.object(install_scope, "_plain_path", side_effect=lambda path: Path(path)), patch.object(
+                    Path, "lstat", trusted_lstat), patch.object(Path, "stat", trusted_stat):
+                with self.assertRaises(install_scope.ScopeError) as caught:
+                    install_scope._validate_system_code(root)
+            self.assertIn("前门目录", str(caught.exception))
+            self.assertIn(str(apps), str(caught.exception))
+
     def test_entrypoint_requires_root_owned_executable(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
