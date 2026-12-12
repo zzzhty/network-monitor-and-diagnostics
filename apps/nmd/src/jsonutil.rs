@@ -697,7 +697,7 @@ fn push_utf16(out: &mut String, pending: &mut Option<u16>, unit: u16) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{dumps, format_float, parse_json, Json};
+    use super::{dumps, format_float, parse_json, Json, ParseError};
 
     #[test]
     fn floats_match_python_repr_samples() {
@@ -744,6 +744,14 @@ mod tests {
             "{\n  \"a\": 3,\n  \"b\": 2\n}"
         );
         assert!(parse_json(r#"{"a": 1, "a": 2}"#, true).is_err());
+    }
+
+    #[test]
+    fn deeply_nested_arrays_return_recursion_error() {
+        let text = format!("{}{}", "[".repeat(30_000), "]".repeat(30_000));
+        assert_eq!(parse_json(&text, true), Err(ParseError::Recursion));
+        let shallow = format!("{}{}", "[".repeat(2_000), "]".repeat(2_000));
+        assert!(parse_json(&shallow, true).is_ok());
     }
 
     #[test]

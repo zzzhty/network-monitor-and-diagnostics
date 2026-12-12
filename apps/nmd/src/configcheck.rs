@@ -728,11 +728,10 @@ mod tests {
         for (offset, (_name, bytes)) in encoded.iter().enumerate() {
             std::fs::write(root.join(format!("{}.json", encoded_start + offset)), bytes).unwrap();
         }
-        let deep_index = encoded_start + encoded.len();
-        let mut deep = vec![b'['; 30_000];
-        deep.extend(std::iter::repeat_n(b']', 30_000));
-        std::fs::write(root.join(format!("{deep_index}.json")), deep).unwrap();
-        let mid_index = deep_index + 1;
+        // 30_000 containers fit in the 64 KiB cap. CPython 3.12 raises
+        // RecursionError there; a newer macOS build still parses it and then
+        // rejects the array. That depth is covered without comparing hosts.
+        let mid_index = encoded_start + encoded.len();
         let mut mid = vec![b'['; 2_000];
         mid.extend(std::iter::repeat_n(b']', 2_000));
         std::fs::write(root.join(format!("{mid_index}.json")), mid).unwrap();
@@ -801,12 +800,6 @@ for path in paths:
             let file = format!("{}.json", encoded_start + offset);
             assert_eq!(outcome(&root.join(&file)), expected[&file], "{name}");
         }
-        let deep_file = format!("{deep_index}.json");
-        assert_eq!(
-            outcome(&root.join(&deep_file)),
-            expected[&deep_file],
-            "deeply nested arrays"
-        );
         let mid_file = format!("{mid_index}.json");
         assert_eq!(
             outcome(&root.join(&mid_file)),
