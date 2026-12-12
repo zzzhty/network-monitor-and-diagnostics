@@ -103,14 +103,17 @@ fn ensure_managed(root: &Path, platform: &str) -> Result<(), Fail> {
     enforce_owner(root, &scope)
 }
 
+#[cfg(unix)]
 pub(crate) fn require_managed(root: &Path, platform: &str) -> Result<(), Fail> {
     ensure_managed(root, platform)
 }
 
+#[cfg(unix)]
 pub(crate) fn scope_name(root: &Path, platform: &str) -> Result<String, Fail> {
     scope_of(root, Channel::Version, platform)
 }
 
+#[cfg(unix)]
 pub(crate) fn recorded_home(root: &Path) -> Result<bool, Fail> {
     managed_home(root, Channel::Version)
 }

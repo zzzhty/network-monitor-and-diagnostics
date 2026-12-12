@@ -1443,8 +1443,15 @@ mod tests {
         .unwrap_err();
         match err {
             Fail::Message(message) => {
-                assert!(message.contains("前门目录"), "{message}");
-                assert!(message.contains(&display_path(&apps)), "{message}");
+                // The unit path is /etc/systemd/system, and Python checks it
+                // before system-code validation. On macOS /etc is a symlink.
+                if Path::new("/etc").is_symlink() {
+                    assert!(message.contains("安装路径不能含符号链接"), "{message}");
+                    assert!(message.contains("/etc"), "{message}");
+                } else {
+                    assert!(message.contains("前门目录"), "{message}");
+                    assert!(message.contains(&display_path(&apps)), "{message}");
+                }
             }
             other => panic!("{other:?}"),
         }
