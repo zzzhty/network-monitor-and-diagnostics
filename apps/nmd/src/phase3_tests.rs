@@ -148,7 +148,11 @@ fn python_read(dir: &Path, now: f64) -> String {
         "python read failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout).unwrap()
+    // Windows text-mode stdout turns the indent newlines into CRLF. The JSON
+    // bytes are compared after that translation is folded back to LF.
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .replace("\r\n", "\n")
 }
 
 fn rust_read(dir: &Path, now: f64) -> String {
@@ -285,14 +289,19 @@ fn loopback_panel_matches_capabilities_and_refuses_bad_requests() {
     let page = http(port, "GET", "/", "127.0.0.1", &[]);
     assert_eq!(page.status, 200, "{}", page.body);
     assert!(page.head.contains("text/html"));
-    // Linux with no sources directory reports sources unavailable before the body
-    // is read. Config writes stay closed because this panel has no config path.
+    // Linux with no sources directory reports sources unavailable before the
+    // body is read. macOS and Windows close egress posts as read-only.
     let sources = http(port, "POST", "/api/egress/select", "127.0.0.1", &[]);
-    assert_eq!(sources.status, 503);
-    assert_eq!(
-        sources.body,
-        "{\"schema_version\": 1, \"error\": \"sources_unavailable\"}"
-    );
+    if host_platform() == "linux" {
+        assert_eq!(sources.status, 503);
+        assert_eq!(
+            sources.body,
+            "{\"schema_version\": 1, \"error\": \"sources_unavailable\"}"
+        );
+    } else {
+        assert_eq!(sources.status, 405);
+        assert_eq!(sources.body, "{\"error\": \"read_only\"}");
+    }
     let config = http(port, "POST", "/api/config", "127.0.0.1", &[]);
     assert_eq!(config.status, 405);
     assert_eq!(config.body, "{\"error\": \"read_only\"}");
