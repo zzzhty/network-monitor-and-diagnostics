@@ -17,13 +17,19 @@ const WINDOWS_HELP: &str = include_str!("text/windows_help.txt");
 pub fn help_at(root: &Path) -> i32 {
     match host_platform() {
         "linux" => linux_help(root),
-        "windows" => write_stdout(WINDOWS_HELP),
-        _ => write_stdout(MACOS_HELP),
+        "windows" => write_stdout(&without_cr(WINDOWS_HELP)),
+        _ => write_stdout(&without_cr(MACOS_HELP)),
     }
 }
 
+fn without_cr(text: &str) -> String {
+    text.replace('\r', "")
+}
+
 fn linux_help(root: &Path) -> i32 {
-    if write_stdout(LINUX_PREFIX) != 0 {
+    // A Windows checkout may turn the embedded file into CRLF. write_stdout
+    // then adds the platform newline, so a leftover CR would become CR CR LF.
+    if write_stdout(&without_cr(LINUX_PREFIX)) != 0 {
         return 1;
     }
     let script = root.join("local-setup.sh");
@@ -52,10 +58,13 @@ mod tests {
 
     #[test]
     fn embedded_help_keeps_the_python_newlines() {
-        assert!(LINUX_PREFIX.ends_with("install-cli  修复已安装的命令链接\n\n"));
-        assert!(MACOS_HELP.ends_with('\n'));
-        assert!(WINDOWS_HELP.contains("详见 docs/windows.md。"));
-        assert!(WINDOWS_HELP.ends_with('\n'));
+        let linux = super::without_cr(LINUX_PREFIX);
+        let macos = super::without_cr(MACOS_HELP);
+        let windows = super::without_cr(WINDOWS_HELP);
+        assert!(linux.ends_with("install-cli  修复已安装的命令链接\n\n"));
+        assert!(macos.ends_with('\n'));
+        assert!(windows.contains("详见 docs/windows.md。"));
+        assert!(windows.ends_with('\n'));
         let _ = help_at;
     }
 }
