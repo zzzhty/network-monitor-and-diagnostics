@@ -36,9 +36,8 @@ pub fn load(path: &Path) -> Result<usize, Fail> {
     if read > LIMIT {
         return Err(Fail::value("config_too_large"));
     }
-    let text = std::str::from_utf8(&buf[..read])
-        .map_err(|_| Fail::diagnostic("UnicodeDecodeError", "utf-8"))?;
-    let value = match parse_json(text, true) {
+    let text = decode_config(&buf[..read])?;
+    let value = match parse_json(&text, true) {
         Ok(value) => value,
         Err(ParseError::Duplicate) => return Err(Fail::value("duplicate_config_key")),
         Err(ParseError::Syntax) => return Err(Fail::diagnostic("JSONDecodeError", "json")),
@@ -309,7 +308,7 @@ fn split_host_port(hostport: &str) -> Result<(String, Option<u16>), Fail> {
         let (host, rest) = inside
             .split_once(']')
             .ok_or_else(|| Fail::value("invalid_url"))?;
-        if host.is_empty() {
+        if host.is_empty() || !bracketed_host_ok(host) {
             return Err(Fail::value("invalid_url"));
         }
         let port = if let Some(port) = rest.strip_prefix(':') {
@@ -327,6 +326,143 @@ fn split_host_port(hostport: &str) -> Result<(String, Option<u16>), Fail> {
         }
     }
     Ok((hostport.to_ascii_lowercase(), None))
+}
+
+fn bracketed_host_ok(host: &str) -> bool {
+    // urlsplit accepts a bracketed IPv6 address, or an IPvFuture `v<hex>.<rest>`.
+    // A bare name, a bad address, and an IPv4 address in brackets are invalid_url.
+    if let Some(rest) = host.strip_prefix('v') {
+        let Some((hex, tail)) = rest.split_once('.') else {
+            return false;
+        };
+        return !hex.is_empty()
+            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && !tail.is_empty();
+    }
+    matches!(host.parse::<IpAddr>(), Ok(IpAddr::V6(_)))
+}
+
+fn decode_config(bytes: &[u8]) -> Result<String, Fail> {
+    // json.loads detects UTF-8, UTF-16, and UTF-32, including a BOM.
+    match detect_json_encoding(bytes) {
+        JsonEncoding::Utf8 => std::str::from_utf8(bytes)
+            .map(|text| text.to_string())
+            .map_err(|_| Fail::diagnostic("UnicodeDecodeError", "utf-8")),
+        JsonEncoding::Utf16 { little, skip_bom } => decode_utf16(bytes, little, skip_bom),
+        JsonEncoding::Utf32 { little, skip_bom } => decode_utf32(bytes, little, skip_bom),
+    }
+}
+
+enum JsonEncoding {
+    Utf8,
+    Utf16 { little: bool, skip_bom: bool },
+    Utf32 { little: bool, skip_bom: bool },
+}
+
+fn detect_json_encoding(bytes: &[u8]) -> JsonEncoding {
+    if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return JsonEncoding::Utf32 {
+            little: false,
+            skip_bom: true,
+        };
+    }
+    if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return JsonEncoding::Utf32 {
+            little: true,
+            skip_bom: true,
+        };
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return JsonEncoding::Utf16 {
+            little: false,
+            skip_bom: true,
+        };
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return JsonEncoding::Utf16 {
+            little: true,
+            skip_bom: true,
+        };
+    }
+    if bytes.len() >= 4 {
+        if bytes[0] == 0 {
+            return if bytes[1] == 0 {
+                JsonEncoding::Utf32 {
+                    little: false,
+                    skip_bom: false,
+                }
+            } else {
+                JsonEncoding::Utf16 {
+                    little: false,
+                    skip_bom: false,
+                }
+            };
+        }
+        if bytes[1] == 0 {
+            return if bytes[2] != 0 || bytes[3] != 0 {
+                JsonEncoding::Utf16 {
+                    little: true,
+                    skip_bom: false,
+                }
+            } else {
+                JsonEncoding::Utf32 {
+                    little: true,
+                    skip_bom: false,
+                }
+            };
+        }
+    } else if bytes.len() == 2 {
+        if bytes[0] == 0 {
+            return JsonEncoding::Utf16 {
+                little: false,
+                skip_bom: false,
+            };
+        }
+        if bytes[1] == 0 {
+            return JsonEncoding::Utf16 {
+                little: true,
+                skip_bom: false,
+            };
+        }
+    }
+    JsonEncoding::Utf8
+}
+
+fn decode_utf16(bytes: &[u8], little: bool, skip_bom: bool) -> Result<String, Fail> {
+    let bytes = if skip_bom { &bytes[2..] } else { bytes };
+    if bytes.len() % 2 != 0 {
+        return Err(Fail::diagnostic("UnicodeDecodeError", "utf-16"));
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|chunk| {
+            if little {
+                u16::from_le_bytes([chunk[0], chunk[1]])
+            } else {
+                u16::from_be_bytes([chunk[0], chunk[1]])
+            }
+        })
+        .collect();
+    String::from_utf16(&units).map_err(|_| Fail::diagnostic("UnicodeDecodeError", "utf-16"))
+}
+
+fn decode_utf32(bytes: &[u8], little: bool, skip_bom: bool) -> Result<String, Fail> {
+    let bytes = if skip_bom { &bytes[4..] } else { bytes };
+    if bytes.len() % 4 != 0 {
+        return Err(Fail::diagnostic("UnicodeDecodeError", "utf-32"));
+    }
+    let mut text = String::new();
+    for chunk in bytes.chunks_exact(4) {
+        let unit = if little {
+            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        } else {
+            u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+        };
+        let ch =
+            char::from_u32(unit).ok_or_else(|| Fail::diagnostic("UnicodeDecodeError", "utf-32"))?;
+        text.push(ch);
+    }
+    Ok(text)
 }
 
 fn parse_port(text: &str) -> Result<Option<u16>, Fail> {
@@ -496,6 +632,11 @@ mod tests {
             ("port-big", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:65536\"}]}"),
             ("percent", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://ex%61mple.com/\"}]}"),
             ("ipv6", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[::1]/\"}]}"),
+            ("ipv6-name", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[example.com]/\"}]}"),
+            ("ipv6-bad", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[::gg]/\"}]}"),
+            ("ipv6-v4", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[192.0.2.1]/\"}]}"),
+            ("ipv6-future", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[v1.example]/\"}]}"),
+            ("ipv6-future-bad", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[v.example]/\"}]}"),
             ("disabled", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com\",\"enabled\":false}]}"),
             ("macos-null", b"{\"macos_readonly\":null}"),
             ("macos-off", b"{\"macos_readonly\":{\"enabled\":false}}"),
@@ -509,6 +650,11 @@ mod tests {
         ];
         for (index, (_name, bytes)) in cases.iter().enumerate() {
             std::fs::write(root.join(format!("{index}.json")), bytes).unwrap();
+        }
+        let encoded = encoded_configs();
+        let encoded_start = cases.len();
+        for (offset, (_name, bytes)) in encoded.iter().enumerate() {
+            std::fs::write(root.join(format!("{}.json", encoded_start + offset)), bytes).unwrap();
         }
         let mut probes = String::from("{\"probes\":[");
         for index in 0..17 {
@@ -571,6 +717,10 @@ for path in paths:
             let file = format!("{index}.json");
             assert_eq!(outcome(&root.join(&file)), expected[&file], "{name}");
         }
+        for (offset, (name, _)) in encoded.iter().enumerate() {
+            let file = format!("{}.json", encoded_start + offset);
+            assert_eq!(outcome(&root.join(&file)), expected[&file], "{name}");
+        }
         assert_eq!(
             outcome(&root.join("17.json")),
             expected["17.json"],
@@ -588,6 +738,62 @@ for path in paths:
         );
         assert_eq!(outcome(&sub), expected["subdir"], "directory");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn encoded_configs() -> Vec<(&'static str, Vec<u8>)> {
+        let text = "{\"schema_version\":1}";
+        let mut odd = utf16(text, true, false);
+        odd.push(0);
+        let mut utf8_bom = b"\xef\xbb\xbf".to_vec();
+        utf8_bom.extend(text.as_bytes());
+        vec![
+            ("utf8-bom", utf8_bom),
+            ("utf16-le", utf16(text, true, false)),
+            ("utf16-be", utf16(text, false, false)),
+            ("utf16-bom", utf16(text, true, true)),
+            ("utf16-be-bom", utf16(text, false, true)),
+            ("utf32-le", utf32(text, true, false)),
+            ("utf32-be", utf32(text, false, false)),
+            ("utf32-bom", utf32(text, true, true)),
+            ("utf32-be-bom", utf32(text, false, true)),
+            ("utf16-odd", odd),
+            ("utf16-dup", utf16("{\"a\":1,\"a\":2}", true, true)),
+        ]
+    }
+
+    fn utf16(text: &str, little: bool, bom: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if bom {
+            out.extend_from_slice(if little { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
+        }
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&if little {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            });
+        }
+        out
+    }
+
+    fn utf32(text: &str, little: bool, bom: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if bom {
+            out.extend_from_slice(if little {
+                &[0xFF, 0xFE, 0x00, 0x00]
+            } else {
+                &[0x00, 0x00, 0xFE, 0xFF]
+            });
+        }
+        for ch in text.chars() {
+            let unit = ch as u32;
+            out.extend_from_slice(&if little {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            });
+        }
+        out
     }
 
     fn python_cmd() -> std::process::Command {
