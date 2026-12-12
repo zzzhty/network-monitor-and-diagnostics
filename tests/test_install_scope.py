@@ -370,21 +370,39 @@ class ScopeServiceTests(unittest.TestCase):
         with self.assertRaises(install_scope.ScopeError):
             install_scope._validate_system_code(Path("/home/somebody/nmd"))
 
-    def test_user_owned_front_door_is_rejected_and_skipped_files_are_not(self):
+    def test_user_owned_front_door_file_is_rejected_regardless_of_mode(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.assertIsNone(install_scope._reject_user_owned_front_door(root))
             binary = root / "apps/nmd/target/release/nmd"
             binary.parent.mkdir(parents=True)
-            binary.symlink_to("/usr/bin/true")
+            owned = root / "owned-target"
+            owned.write_text("#!/bin/sh\n")
+            owned.chmod(0o755)
+            binary.symlink_to(owned)
+            self.assertTrue(binary.is_symlink())
+            self.assertNotEqual(owned.stat().st_uid, 0)
             self.assertIsNone(install_scope._reject_user_owned_front_door(root))
             binary.unlink()
             binary.write_text("#!/bin/sh\n")
-            binary.chmod(0o775)
-            self.assertIsNone(install_scope._reject_user_owned_front_door(root))
+            self.assertNotEqual(binary.stat().st_uid, 0)
+            parent_mode = stat.S_IMODE(binary.parent.stat().st_mode)
+            for mode in (0o644, 0o600, 0o666, 0o775, 0o000):
+                binary.chmod(mode)
+                self.assertEqual(stat.S_IMODE(binary.stat().st_mode), mode)
+                with self.assertRaisesRegex(install_scope.ScopeError, "非 root"):
+                    install_scope._reject_user_owned_front_door(root)
+            # The owner can chmod this inode executable without directory write.
             binary.chmod(0o644)
-            self.assertIsNone(install_scope._reject_user_owned_front_door(root))
             binary.chmod(0o755)
+            self.assertEqual(stat.S_IMODE(binary.parent.stat().st_mode), parent_mode)
+            self.assertEqual(stat.S_IMODE(binary.stat().st_mode), 0o755)
+            with self.assertRaisesRegex(install_scope.ScopeError, "非 root"):
+                install_scope._reject_user_owned_front_door(root)
+            other = root / "apps/nmd/target/debug/nmd.exe"
+            other.parent.mkdir(parents=True)
+            other.write_text("")
+            other.chmod(0o600)
             with self.assertRaisesRegex(install_scope.ScopeError, "非 root"):
                 install_scope._reject_user_owned_front_door(root)
 
@@ -505,13 +523,28 @@ class ScopeServiceTests(unittest.TestCase):
                 path.chmod(0o755)
             binary = release / "nmd"
             binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o644)
+            with self._lstat_as_root(*chain):
+                install_scope._require_front_door_directories(root)
+                with self.assertRaisesRegex(install_scope.ScopeError, "非 root"):
+                    install_scope._reject_user_owned_front_door(root)
             binary.chmod(0o755)
             with self._lstat_as_root(*chain):
                 install_scope._require_front_door_directories(root)
                 with self.assertRaisesRegex(install_scope.ScopeError, "非 root"):
                     install_scope._reject_user_owned_front_door(root)
+            binary.chmod(0o644)
+            with self._lstat_as_root(*chain, binary):
+                install_scope._require_front_door_directories(root)
+                self.assertIsNone(install_scope._reject_user_owned_front_door(root))
+            binary.chmod(0o755)
+            with self._lstat_as_root(*chain, binary):
+                self.assertIsNone(install_scope._reject_user_owned_front_door(root))
             binary.unlink()
-            binary.symlink_to("/usr/bin/true")
+            owned = root / "owned-target"
+            owned.write_text("#!/bin/sh\n")
+            owned.chmod(0o755)
+            binary.symlink_to(owned)
             with self._lstat_as_root(*chain):
                 install_scope._require_front_door_directories(root)
                 self.assertIsNone(install_scope._reject_user_owned_front_door(root))

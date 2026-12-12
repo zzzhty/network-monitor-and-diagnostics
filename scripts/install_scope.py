@@ -205,11 +205,11 @@ def _validate_system_code(root):
 
 
 # Same order as nmd_choose_front_door. The service user is not root, so the
-# shell will exec the first acceptable file. A user-owned mode 755 candidate
-# would run as nmd-monitor; a missing, symlink, or group/other-writable file
-# is skipped and must not fail install. Directories from the install root
-# down to those files are not skipped: the shell follows them, and write
-# access there can plant or replace a binary after install.
+# shell will exec the first acceptable file. It does not check ownership, and
+# the owner of a regular file can chmod that inode executable without write
+# access on the parent. A missing path or a symlink is still accepted.
+# Directories from the install root down to those files are not skipped: the
+# shell follows them, and write access there can plant or replace a binary.
 _FRONT_DOORS = (
     Path("apps/nmd/target/release/nmd"),
     Path("apps/nmd/target/release/nmd.exe"),
@@ -218,28 +218,25 @@ _FRONT_DOORS = (
 )
 
 
-def _shell_would_execute(path):
-    """True when `nmd` would exec this file for the non-root service account."""
-    try:
-        if path.is_symlink() or not path.is_file():
-            return False
-        info = path.stat()
-    except OSError:
-        return False
-    mode = stat.S_IMODE(info.st_mode)
-    if mode & 0o022:
-        return False
-    # Root-owned files are executable by nmd-monitor only via the other bit.
-    # A non-root owner may be that account, so any execute bit counts.
-    if info.st_uid == 0:
-        return bool(mode & stat.S_IXOTH)
-    return bool(mode & 0o111)
-
-
 def _reject_user_owned_front_door(root):
+    """Reject a non-root regular file even when the shell would skip it today.
+
+    Mode bits are not a barrier: the owner can chmod the same inode to be
+    executable without write access on the parent directory. A missing path
+    stays absent, and a symlink is skipped by the shell; replacing either
+    requires write access on a directory that must already be root-owned.
+    """
     for relative in _FRONT_DOORS:
         path = root / relative
-        if _shell_would_execute(path) and path.stat().st_uid != 0:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ScopeError(f"system 前门文件无法检查: {path}") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            continue
+        if info.st_uid != 0:
             raise ScopeError(f"system 服务会执行非 root 拥有的二进制: {path}")
 
 
