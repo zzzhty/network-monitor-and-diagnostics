@@ -7,6 +7,7 @@
 use crate::capabilities::host_platform;
 use crate::checkout::canonical;
 use crate::output::{display_path, spawn_error, Channel, Fail};
+#[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

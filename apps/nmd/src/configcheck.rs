@@ -14,9 +14,14 @@ use std::path::Path;
 const LIMIT: usize = 65536;
 
 pub fn load(path: &Path) -> Result<usize, Fail> {
-    let meta = std::fs::metadata(path).map_err(|err| io_fail(&err))?;
-    if meta.is_dir() {
-        return Err(Fail::diagnostic("IsADirectoryError", "Is a directory"));
+    // Unix can open a directory, and Python's open() then raises IsADirectoryError.
+    // Windows open() raises PermissionError, so the OS error is the class to keep.
+    #[cfg(unix)]
+    {
+        let meta = std::fs::metadata(path).map_err(|err| io_fail(&err))?;
+        if meta.is_dir() {
+            return Err(Fail::diagnostic("IsADirectoryError", "Is a directory"));
+        }
     }
     let mut file = File::open(path).map_err(|err| io_fail(&err))?;
     let mut buf = vec![0_u8; LIMIT + 1];
