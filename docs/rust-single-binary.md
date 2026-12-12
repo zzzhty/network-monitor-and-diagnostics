@@ -16,7 +16,7 @@
 | --- | --- | --- |
 | 源码 CLI | 用户执行 `nmd` | Bash → `python3` → `scripts/manager.py` |
 | Windows CLI | `nmd.cmd` → `nmd.ps1` | `Find-NmdPython` 选中的 `python.exe` + `scripts/manager.py` |
-| Linux 采集器 | systemd 用户或系统单元 | `/usr/bin/python3` + `scripts/observability.py monitor run`（`scripts/install_scope.py` 写入 `ExecStart`） |
+| Linux 采集器 | systemd 用户或系统单元 | 安装根目录的 `nmd` shell 前门 + `monitor run`（`scripts/install_scope.py` 写入 `ExecStart`）。非 root 时前门 exec 合格产物，否则仍 exec Python。 |
 | macOS root supervisor | launchd `KeepAlive`，`/Library/LaunchDaemons` | 安装时的 `sys.executable` + `scripts/nmd_daemon.py supervise` |
 | macOS 用户采集器 | 用户 LaunchAgent | 同一个 Python + `scripts/nmd_daemon.py run-user` |
 | 本地面板 | `nmd gui`，或上面的 daemon 持有的回环 HTTP | `scripts/observability.py` 提供 `web/` |
