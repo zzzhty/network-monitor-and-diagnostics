@@ -2,7 +2,8 @@
 //!
 //! This is `scripts/nmd_platform.py` `capabilities()`, not the dashboard
 //! object's extra fields. `native_desktop` stays false: the Tauri shell is a
-//! separate binary, and the dashboard server is still Python.
+//! separate binary. Phase 3 serves the loopback panel from this process, and
+//! that does not make the desktop shell native.
 
 /// OS names `nmd_platform.name()` can return. Any other Rust `consts::OS`
 /// collapses to `unsupported`, matching that function.

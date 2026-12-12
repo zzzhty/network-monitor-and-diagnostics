@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "NMD product binary. Phase 2 answers read-only commands and execs the Python manager for every other command."
+description = "NMD product binary. Phase 3 serves gui and monitor run; other commands still exec the Python manager."
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }

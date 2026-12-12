@@ -2,8 +2,9 @@
 //!
 //! Native commands are exact argv only: `machine capabilities`, `version`,
 //! `help` / `--help` / `-h` / no args, `monitor status`, `monitor status --dry-run`,
-//! `monitor config-check --config FILE`, and `machine status`. Root, writes,
-//! install, apply, and macos stay on Python.
+//! `monitor config-check --config FILE`, `machine status`, and well-formed
+//! `monitor run` / `gui`. Root, writes, install, apply, and macos daemon stay
+//! on Python. `monitor run` and `gui` defer back here when argparse would.
 
 use crate::capabilities::{capabilities_json, host_platform};
 use crate::checkout::{canonical, find_checkout};
@@ -30,6 +31,7 @@ pub enum Route {
     MonitorDryRun,
     ConfigCheck(PathBuf),
     MachineStatus,
+    Service,
     Delegate,
 }
 
@@ -57,6 +59,11 @@ pub fn route(args: &[OsString], euid: Option<u32>) -> Route {
     }
     if let Some(path) = config_path(args) {
         return Route::ConfigCheck(path);
+    }
+    if args.first().is_some_and(|arg| arg == "gui")
+        || (args.len() >= 2 && args[0] == "monitor" && args[1] == "run")
+    {
+        return Route::Service;
     }
     Route::Delegate
 }
@@ -100,7 +107,22 @@ pub fn execute(args: &[OsString]) -> i32 {
         Route::ConfigCheck(path) => {
             with_checkout(|root| crate::diagnostics::config_check(root, &path))
         }
+        Route::Service => service_or_delegate(args),
         Route::Delegate => delegate(args),
+    }
+}
+
+fn service_or_delegate(args: &[OsString]) -> i32 {
+    let executable = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(_) => return error_line("无法定位 nmd 二进制，不能把命令交给 Python。"),
+    };
+    let Some(checkout) = find_checkout(&executable) else {
+        return error_line("找不到这份检出，不能把命令交给 Python。");
+    };
+    match crate::service::run(&canonical(&checkout), args) {
+        crate::service::ServiceResult::Exit(code) => code,
+        crate::service::ServiceResult::Defer => delegate(args),
     }
 }
 
@@ -241,6 +263,18 @@ mod tests {
             ),
             Route::ConfigCheck(std::path::PathBuf::from("examples/monitor-local.json"))
         );
+        assert_eq!(
+            route(&owned(&["monitor", "run"]), Some(1000)),
+            Route::Service
+        );
+        assert_eq!(
+            route(&owned(&["gui", "--port", "8765"]), Some(1000)),
+            Route::Service
+        );
+        assert_eq!(
+            route(&owned(&["gui", "--dry-run"]), Some(1000)),
+            Route::Service
+        );
     }
 
     #[test]
@@ -254,9 +288,6 @@ mod tests {
             &["apply"],
             &["refresh"],
             &["start"],
-            &["monitor", "run"],
-            &["gui", "--port", "8765"],
-            &["gui", "--dry-run"],
             &["machine", "status", "--state-dir", "/tmp/nmd-state"],
             &["machine", "status", "--help"],
             &["machine", "status", "--dry-run"],
@@ -284,6 +315,9 @@ mod tests {
             &["version"][..],
             &["help"],
             &["monitor", "status"],
+            &["monitor", "run"],
+            &["gui", "--port", "8765"],
+            &["gui", "--dry-run"],
             &["machine", "capabilities"],
             &[],
         ] {
