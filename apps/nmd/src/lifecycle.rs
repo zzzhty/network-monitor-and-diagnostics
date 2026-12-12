@@ -6,6 +6,7 @@
 
 use crate::output::{display_path, errno_text, shlex_quote, spawn_error, Channel, Fail};
 use crate::scope_install::{self, paths};
+use std::collections::HashMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -884,30 +885,171 @@ fn named_home(name: &[u8]) -> Option<PathBuf> {
 }
 
 fn python_resolve(path: &Path) -> PathBuf {
-    let path = absolute_lexical(&expand_user(path));
-    let mut pending: Vec<OsString> = path
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(part) => Some(part.to_os_string()),
-            _ => None,
-        })
-        .collect();
-    let mut base = PathBuf::from("/");
-    while !pending.is_empty() {
-        let next = base.join(&pending[0]);
-        if fs::symlink_metadata(&next).is_err() {
-            break;
+    use std::os::unix::ffi::OsStrExt;
+    // Same order as pathlib.Path.expanduser().resolve(): follow each symlink
+    // before applying `..`, and keep a missing tail. Lexical collapse first
+    // would turn `alias/../nmd` into the wrong directory.
+    let path = expand_user(path);
+    let mut seen = HashMap::new();
+    let (resolved, _) = join_realpath(b"", path.as_os_str().as_bytes(), &mut seen);
+    PathBuf::from(OsStr::from_bytes(&py_abspath(&resolved)))
+}
+
+fn join_realpath(
+    path: &[u8],
+    rest_in: &[u8],
+    seen: &mut HashMap<Vec<u8>, Option<Vec<u8>>>,
+) -> (Vec<u8>, bool) {
+    use std::os::unix::ffi::OsStrExt;
+    let mut path = path.to_vec();
+    let mut rest = rest_in.to_vec();
+    if rest.starts_with(b"/") {
+        rest.remove(0);
+        path = b"/".to_vec();
+    }
+    while !rest.is_empty() {
+        let name = if let Some(index) = rest.iter().position(|byte| *byte == b'/') {
+            let name = rest[..index].to_vec();
+            rest.drain(..=index);
+            name
+        } else {
+            std::mem::take(&mut rest)
+        };
+        if name.is_empty() || name == b"." {
+            continue;
         }
-        base = next;
-        pending.remove(0);
+        if name == b".." {
+            if path.is_empty() {
+                path = b"..".to_vec();
+            } else {
+                let (head, tail) = py_split(&path);
+                path = if tail == b".." {
+                    py_join(&[&head, b"..", b".."])
+                } else {
+                    head
+                };
+            }
+            continue;
+        }
+        let newpath = py_join(&[&path, &name]);
+        let linked = fs::symlink_metadata(OsStr::from_bytes(&newpath))
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !linked {
+            path = newpath;
+            continue;
+        }
+        if let Some(cached) = seen.get(&newpath).cloned() {
+            match cached {
+                Some(resolved) => {
+                    path = resolved;
+                    continue;
+                }
+                None => return (py_join(&[&newpath, &rest]), false),
+            }
+        }
+        seen.insert(newpath.clone(), None);
+        let Ok(target) = fs::read_link(OsStr::from_bytes(&newpath)) else {
+            path = newpath;
+            continue;
+        };
+        let (resolved, ok) = join_realpath(&path, target.as_os_str().as_bytes(), seen);
+        if !ok {
+            return (py_join(&[&resolved, &rest]), false);
+        }
+        seen.insert(newpath, Some(resolved.clone()));
+        path = resolved;
     }
-    if let Ok(canon) = base.canonicalize() {
-        base = canon;
+    (path, true)
+}
+
+fn py_join(parts: &[&[u8]]) -> Vec<u8> {
+    let mut path = parts.first().copied().unwrap_or_default().to_vec();
+    for part in parts.iter().skip(1) {
+        if part.starts_with(b"/") {
+            path = part.to_vec();
+        } else if path.is_empty() || path.ends_with(b"/") {
+            path.extend_from_slice(part);
+        } else {
+            path.push(b'/');
+            path.extend_from_slice(part);
+        }
     }
-    for part in pending {
-        base.push(part);
+    path
+}
+
+fn py_split(path: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let index = path
+        .iter()
+        .rposition(|byte| *byte == b'/')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let mut head = path[..index].to_vec();
+    let tail = path[index..].to_vec();
+    if !head.is_empty() && head.iter().any(|byte| *byte != b'/') {
+        while head.ends_with(b"/") {
+            head.pop();
+        }
     }
-    base
+    (head, tail)
+}
+
+fn py_abspath(path: &[u8]) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let absolute = if path.starts_with(b"/") {
+        path.to_vec()
+    } else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        py_join(&[cwd.as_os_str().as_bytes(), path])
+    };
+    py_normpath(&absolute)
+}
+
+fn py_normpath(path: &[u8]) -> Vec<u8> {
+    if path.is_empty() {
+        return b".".to_vec();
+    }
+    let (initial, tail) = py_splitroot(path);
+    let mut comps: Vec<&[u8]> = Vec::new();
+    for comp in tail.split(|byte| *byte == b'/') {
+        if comp.is_empty() || comp == b"." {
+            continue;
+        }
+        let dotdot = comp == b"..";
+        if !dotdot
+            || (initial.is_empty() && comps.is_empty())
+            || comps.last().is_some_and(|item| *item == b"..")
+        {
+            comps.push(comp);
+        } else if !comps.is_empty() {
+            comps.pop();
+        }
+    }
+    let mut out = initial;
+    if !out.is_empty() && !out.ends_with(b"/") && !comps.is_empty() {
+        out.push(b'/');
+    }
+    for (index, comp) in comps.iter().enumerate() {
+        if index > 0 {
+            out.push(b'/');
+        }
+        out.extend_from_slice(comp);
+    }
+    if out.is_empty() {
+        b".".to_vec()
+    } else {
+        out
+    }
+}
+
+fn py_splitroot(path: &[u8]) -> (Vec<u8>, &[u8]) {
+    if !path.starts_with(b"/") {
+        (Vec::new(), path)
+    } else if path.get(1) != Some(&b'/') || path.get(2) == Some(&b'/') {
+        (b"/".to_vec(), &path[1..])
+    } else {
+        (b"//".to_vec(), &path[2..])
+    }
 }
 
 fn absolute_lexical(path: &Path) -> PathBuf {
@@ -1190,18 +1332,57 @@ mod tests {
     }
 
     #[test]
-    fn resolve_matches_python_for_a_missing_tail() {
+    fn resolve_matches_python_through_symlinks_before_dotdot() {
+        use std::os::unix::fs::symlink;
         let temp = Temp::new();
-        let missing = temp.0.join("no-such/child");
-        let output = Command::new("python3")
-            .arg("-c")
-            .arg("import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve())")
-            .arg(&missing)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let expected = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        assert_eq!(display_path(&python_resolve(&missing)), expected);
+        let child = temp.0.join("store/child");
+        fs::create_dir_all(&child).unwrap();
+        symlink(&child, temp.0.join("alias")).unwrap();
+        symlink("store/child", temp.0.join("rel")).unwrap();
+        symlink(
+            temp.0.join("missing").join("..").join("child"),
+            temp.0.join("absdot"),
+        )
+        .unwrap();
+        symlink("store/child/../../store", temp.0.join("weird")).unwrap();
+        symlink(temp.0.join("alias"), temp.0.join("mid")).unwrap();
+        symlink(temp.0.join("nope"), temp.0.join("broken")).unwrap();
+        let cases = [
+            temp.0.join("no-such/child"),
+            temp.0.join("alias/../nmd"),
+            temp.0.join("alias/no-such/../kept"),
+            temp.0.join("alias/../no-such"),
+            temp.0.join("alias/./../nmd"),
+            temp.0.join("rel/../nmd"),
+            temp.0.join("absdot/z"),
+            temp.0.join("weird/child"),
+            temp.0.join("mid/../nmd"),
+            temp.0.join("broken"),
+            temp.0.join("broken/child"),
+            temp.0.join("."),
+            PathBuf::from(".."),
+        ];
+        for case in cases {
+            let output = Command::new("python3")
+                .arg("-c")
+                .arg("import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())")
+                .arg(&case)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}: {}",
+                display_path(&case),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let expected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            assert_eq!(
+                display_path(&python_resolve(&case)),
+                expected,
+                "{}",
+                display_path(&case)
+            );
+        }
     }
 
     #[test]
