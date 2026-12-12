@@ -1,7 +1,129 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Resolve the checkout through symlinks using the same Python required by the CLI.
-# BSD readlink has no portable -f; preserve stdin and arguments as separate values.
-exec python3 -c 'import os, sys
+# Phase 1 front door. See docs/rust-single-binary.md.
+# A non-root caller execs a regular, non-symlink Rust binary in this checkout
+# when that file is not writable by group or others. Root keeps the Python
+# trampoline so sudo takeover and rollback never run target/.
+# BSD readlink has no portable -f. Preserve stdin and arguments as separate values.
+
+# Stop after this many symlink hops. A cycle must return, not spin.
+_NMD_MAX_SYMLINK_HOPS=40
+
+nmd_resolve_dir() {
+  local source=$1
+  local dir
+  local hops=0
+  while [ -L "$source" ]; do
+    hops=$((hops + 1))
+    if [ "$hops" -gt "$_NMD_MAX_SYMLINK_HOPS" ]; then
+      return 1
+    fi
+    if ! dir=$(cd -P "$(dirname "$source")" && pwd); then
+      return 1
+    fi
+    if ! source=$(readlink "$source"); then
+      return 1
+    fi
+    case $source in
+      /*) ;;
+      *) source=$dir/$source ;;
+    esac
+  done
+  if ! dir=$(cd -P "$(dirname "$source")" && pwd); then
+    return 1
+  fi
+  printf '%s\n' "$dir"
+}
+
+nmd_perm_octal() {
+  local mode
+  if mode=$(stat -c '%a' "$1" 2>/dev/null); then
+    printf '%s\n' "$mode"
+    return 0
+  fi
+  if mode=$(stat -f '%Lp' "$1" 2>/dev/null); then
+    printf '%s\n' "$mode"
+    return 0
+  fi
+  return 1
+}
+
+# Return 0 when the mode is empty, not octal, or writable by group or others.
+nmd_mode_is_shared_writable() {
+  local mode=$1
+  local digit
+  case $mode in
+    ''|*[!0-7]*) return 0 ;;
+  esac
+  digit=$(( (10#$mode / 10) % 10 ))
+  case $digit in
+    2|3|6|7) return 0 ;;
+  esac
+  digit=$(( 10#$mode % 10 ))
+  case $digit in
+    2|3|6|7) return 0 ;;
+  esac
+  return 1
+}
+
+nmd_acceptable_front_door() {
+  local path=$1
+  local mode
+  if [ -z "$path" ] || [ -L "$path" ] || [ ! -f "$path" ] || [ ! -x "$path" ]; then
+    return 1
+  fi
+  if ! mode=$(nmd_perm_octal "$path"); then
+    return 1
+  fi
+  if nmd_mode_is_shared_writable "$mode"; then
+    return 1
+  fi
+  return 0
+}
+
+# Print the first acceptable binary, or nothing when Python must run.
+# uid 0 and an unknown uid stay on Python.
+nmd_choose_front_door() {
+  local root=$1
+  local uid=$2
+  local candidate
+  if [ -z "$uid" ] || [ "$uid" = "0" ]; then
+    return 0
+  fi
+  for candidate in \
+    "$root/apps/nmd/target/release/nmd" \
+    "$root/apps/nmd/target/release/nmd.exe" \
+    "$root/apps/nmd/target/debug/nmd" \
+    "$root/apps/nmd/target/debug/nmd.exe"
+  do
+    if nmd_acceptable_front_door "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 0
+}
+
+nmd_main() {
+  local entry root uid choice
+  entry=${_NMD_BASH_SOURCE}
+  root=$(nmd_resolve_dir "$entry" || true)
+  # Absolute id, so a PATH entry named id cannot pretend this process is root
+  # or pretend that it is not.
+  uid=$(/usr/bin/id -u 2>/dev/null || true)
+  choice=
+  if [ -n "$root" ]; then
+    choice=$(nmd_choose_front_door "$root" "$uid")
+  fi
+  if [ -n "$choice" ]; then
+    exec "$choice" "$@"
+  fi
+  exec python3 -c 'import os, sys
 script = os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])), "scripts", "manager.py")
-os.execv(sys.executable, [sys.executable, script, *sys.argv[2:]])' "${BASH_SOURCE[0]}" "$@"
+os.execv(sys.executable, [sys.executable, script, *sys.argv[2:]])' "$entry" "$@"
+}
+
+_NMD_BASH_SOURCE=${BASH_SOURCE[0]}
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  nmd_main "$@"
+fi

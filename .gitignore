@@ -9,8 +9,9 @@ node_modules/
 *.sqlite3
 *.sqlite3-*
 
-# Desktop shell build artifacts
+# Desktop shell and product front door build artifacts
 apps/desktop/src-tauri/target/
+apps/nmd/target/
 
 # Per-host legacy endpoints stay outside Git.
 nmd-local.env

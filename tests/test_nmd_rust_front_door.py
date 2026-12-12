@@ -1,0 +1,244 @@
+"""Phase 1 shell front door. The Rust binary's own tests live in apps/nmd."""
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+NMD = ROOT / "nmd"
+
+
+def _run(args, **kwargs):
+    return subprocess.run(args, capture_output=True, text=True, timeout=10, **kwargs)
+
+
+def _bash(script, *args):
+    return _run(["bash", "-c", script, "bash", *args])
+
+
+class ShimPolicyTests(unittest.TestCase):
+    def setUp(self):
+        if os.name == "nt" or (not Path("/bin/bash").is_file() and _which("bash") is None):
+            self.skipTest("phase 1 shim tests run under bash")
+
+    def assert_non_root(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root keeps the Python trampoline")
+
+    def choose(self, root, uid):
+        result = _bash(
+            'source "$1"; nmd_choose_front_door "$2" "$3"',
+            str(NMD), str(root), str(uid))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def test_sourcing_does_not_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "python3"
+            _write(fake, "#!/bin/sh\necho dispatched > \"$NMD_TEST_CAPTURE\"\nexit 9\n")
+            capture = Path(tmp) / "capture"
+            env = os.environ.copy()
+            env["PATH"] = tmp + os.pathsep + env.get("PATH", "")
+            env["NMD_TEST_CAPTURE"] = str(capture)
+            result = _run(
+                ["bash", "-c", 'source "$1"; printf "%s" ok', "bash", str(NMD)],
+                env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "ok")
+            self.assertFalse(capture.exists())
+
+    def test_root_and_unknown_uid_stay_on_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = _executable(root / "apps/nmd/target/release/nmd")
+            self.assertEqual(self.choose(root, "0"), "")
+            self.assertEqual(self.choose(root, ""), "")
+            self.assertEqual(self.choose(root, "1000"), str(binary))
+
+    def test_release_beats_debug_and_unsafe_files_are_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            release = root / "apps/nmd/target/release/nmd"
+            debug = root / "apps/nmd/target/debug/nmd"
+            _executable(debug)
+            _executable(release)
+            self.assertEqual(self.choose(root, "1000"), str(release))
+
+            release.chmod(0o775)
+            self.assertEqual(self.choose(root, "1000"), str(debug))
+
+            debug.chmod(0o707)
+            self.assertEqual(self.choose(root, "1000"), "")
+
+            debug.chmod(0o755)
+            release.unlink()
+            link = release
+            link.symlink_to(debug)
+            self.assertEqual(self.choose(root, "1000"), str(debug))
+
+            link.unlink()
+            _executable(release, mode=0o644)
+            self.assertEqual(self.choose(root, "1000"), str(debug))
+
+    def test_windows_binary_name_is_after_the_unsuffixed_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = _executable(root / "apps/nmd/target/release/nmd.exe")
+            self.assertEqual(self.choose(root, "1000"), str(exe))
+            unsuffixed = _executable(root / "apps/nmd/target/release/nmd")
+            self.assertEqual(self.choose(root, "1000"), str(unsuffixed))
+
+    def test_symlink_cycle_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a").symlink_to("b")
+            (root / "b").symlink_to("a")
+            result = _bash('source "$1"; nmd_resolve_dir "$2"', str(NMD), str(root / "a"))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+
+    def test_invoked_symlink_uses_the_real_checkout(self):
+        self.assert_non_root()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real = base / "real"
+            linkdir = base / "link"
+            real.mkdir()
+            linkdir.mkdir()
+            script = NMD.read_text(encoding="utf-8")
+            real_entry = real / "nmd"
+            real_entry.write_text(script, encoding="utf-8")
+            real_entry.chmod(0o755)
+            capture = base / "which"
+            pwd_path = base / "pwd"
+            binary = real / "apps/nmd/target/debug/nmd"
+            _write(binary, "#!/bin/sh\necho real > \"$NMD_TEST_CAPTURE\"\npwd > \"$NMD_TEST_PWD\"\nexit 3\n")
+            decoy = linkdir / "apps/nmd/target/debug/nmd"
+            _write(decoy, "#!/bin/sh\necho decoy > \"$NMD_TEST_CAPTURE\"\nexit 4\n")
+            invoked = linkdir / "nmd"
+            invoked.symlink_to("../real/nmd")
+            env = os.environ.copy()
+            env["NMD_TEST_CAPTURE"] = str(capture)
+            env["NMD_TEST_PWD"] = str(pwd_path)
+            result = _run([str(invoked), "monitor", "status"], env=env, cwd=base)
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertEqual(capture.read_text(encoding="utf-8").strip(), "real")
+            self.assertEqual(pwd_path.read_text(encoding="utf-8").strip(), str(base))
+
+    def test_group_writable_binary_falls_back_to_python_trampoline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            script = base / "nmd"
+            script.write_text(NMD.read_text(encoding="utf-8"), encoding="utf-8")
+            script.chmod(0o755)
+            binary = _executable(base / "apps/nmd/target/release/nmd", mode=0o777)
+            capture = base / "argv"
+            python = base / "bin/python3"
+            _write(python, "#!/bin/sh\nprintf '%s\\036' \"$@\" > \"$NMD_TEST_CAPTURE\"\nexit 9\n")
+            env = os.environ.copy()
+            env["PATH"] = str(python.parent) + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
+            env["NMD_TEST_CAPTURE"] = str(capture)
+            result = _run([str(script), "macos", "rollback"], env=env, cwd=base)
+            self.assertEqual(result.returncode, 9, result.stderr)
+            parts = _fields(capture)
+            self.assertEqual(parts[0], "-c")
+            self.assertIn("os.execv(sys.executable", parts[1])
+            self.assertIn('scripts", "manager.py"', parts[1])
+            self.assertTrue(parts[2].endswith("/nmd"))
+            self.assertEqual(parts[3:], ["macos", "rollback"])
+            self.assertTrue(binary.exists())
+
+    def test_path_id_cannot_hide_a_non_root_caller(self):
+        self.assert_non_root()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            script = base / "nmd"
+            script.write_text(NMD.read_text(encoding="utf-8"), encoding="utf-8")
+            script.chmod(0o755)
+            capture = base / "which"
+            _write(
+                base / "apps/nmd/target/debug/nmd",
+                "#!/bin/sh\necho front-door > \"$NMD_TEST_CAPTURE\"\nexit 3\n")
+            fake_id = base / "bin/id"
+            _write(fake_id, "#!/bin/sh\necho 0\n")
+            env = os.environ.copy()
+            env["PATH"] = str(fake_id.parent) + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
+            env["NMD_TEST_CAPTURE"] = str(capture)
+            result = _run([str(script), "status"], env=env)
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertEqual(capture.read_text(encoding="utf-8").strip(), "front-door")
+
+    def test_built_front_door_answers_capabilities_without_python(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root keeps the Python trampoline")
+        binary = ROOT / "apps/nmd/target/debug/nmd"
+        release = ROOT / "apps/nmd/target/release/nmd"
+        if not binary.is_file() or binary.is_symlink():
+            self.skipTest("debug front door is not built")
+        if binary.stat().st_mode & 0o022:
+            self.fail("built front door is writable by group or others")
+        if release.exists() and (release.is_symlink() or release.stat().st_mode & 0o022):
+            self.fail("release front door is present but not an acceptable binary")
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "called"
+            python = Path(tmp) / "python3"
+            _write(python, "#!/bin/sh\necho called > \"$NMD_TEST_CAPTURE\"\nexit 42\n")
+            env = os.environ.copy()
+            env["PATH"] = tmp + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
+            env["NMD_TEST_CAPTURE"] = str(capture)
+            result = _run([str(NMD), "machine", "capabilities"], env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertFalse(capture.exists())
+        code = (
+            "import json,sys; sys.path.insert(0, sys.argv[1]); import nmd_platform; "
+            "print(json.dumps(nmd_platform.capabilities(), ensure_ascii=False, indent=2, allow_nan=False))"
+        )
+        expected = _run([sys.executable, "-c", code, str(ROOT / "scripts")])
+        self.assertEqual(expected.returncode, 0, expected.stderr)
+        self.assertEqual(result.stdout, expected.stdout)
+
+
+def _which(name):
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(directory) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _write(path, text, mode=0o755):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def _executable(path, mode=0o755):
+    return _write(path, "#!/bin/sh\nexit 0\n", mode)
+
+
+def _fields(path):
+    text = path.read_text(encoding="utf-8")
+    parts = text.split("\x1e")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return parts
+
+
+class ShimSyntaxTests(unittest.TestCase):
+    def test_wrapper_still_parses_as_bash(self):
+        result = _run(["bash", "-n", str(NMD)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = NMD.read_text(encoding="utf-8")
+        self.assertIn("/usr/bin/id -u", text)
+        self.assertIn("os.execv(sys.executable", text)
+        mode = NMD.stat().st_mode
+        self.assertTrue(mode & stat.S_IXUSR)
+
+
+if __name__ == "__main__":
+    unittest.main()
