@@ -26,6 +26,24 @@ fn is_checkout(dir: &Path) -> bool {
     dir.join("nmd").is_file() && dir.join("scripts").join("manager.py").is_file()
 }
 
+pub fn canonical(path: &Path) -> PathBuf {
+    match path.canonicalize() {
+        Ok(path) => strip_verbatim(&path),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+fn strip_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 #[cfg(test)]
 mod tests {
     use super::find_checkout;

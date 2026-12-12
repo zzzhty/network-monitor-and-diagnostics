@@ -4,7 +4,18 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "NMD product front door. Phase 1 answers machine capabilities and execs the Python manager for every other command."
+description = "NMD product binary. Phase 2 answers read-only commands and execs the Python manager for every other command."
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+ryu = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lib]
+name = "nmd"
+path = "src/lib.rs"
 
 [[bin]]
 name = "nmd"

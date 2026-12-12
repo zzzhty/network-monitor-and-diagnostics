@@ -203,6 +203,45 @@ class ShimPolicyTests(unittest.TestCase):
         self.assertEqual(expected.returncode, 0, expected.stderr)
         self.assertEqual(result.stdout, expected.stdout)
 
+    def test_built_front_door_answers_readonly_commands_without_python(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root keeps the Python trampoline")
+        binary = ROOT / "apps/nmd/target/debug/nmd"
+        release = ROOT / "apps/nmd/target/release/nmd"
+        if not binary.is_file() or binary.is_symlink():
+            self.skipTest("debug front door is not built")
+        if binary.stat().st_mode & 0o022:
+            self.fail("built front door is writable by group or others")
+        if release.exists() and (release.is_symlink() or release.stat().st_mode & 0o022):
+            self.fail("release front door is present but not an acceptable binary")
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "called"
+            python = Path(tmp) / "python3"
+            _write(python, "#!/bin/sh\necho called > \"$NMD_TEST_CAPTURE\"\nexit 42\n")
+            env = os.environ.copy()
+            env["PATH"] = tmp + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
+            env["NMD_TEST_CAPTURE"] = str(capture)
+            env["XDG_STATE_HOME"] = tmp
+            native = [
+                (["version"], 1 if sys.platform.startswith("linux") else 0),
+                (["monitor", "status", "--dry-run"], 0),
+                (["monitor", "config-check", "--config", str(ROOT / "examples/monitor-local.json")], 0),
+                (["machine", "status"], 0),
+            ]
+            for args, code in native:
+                capture.unlink(missing_ok=True)
+                result = _run([str(NMD), *args], env=env)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertFalse(capture.exists(), args)
+            result = _run([str(NMD), "version", "nope"], env=env)
+            self.assertEqual(result.returncode, 42, result.stderr)
+            self.assertEqual(capture.read_text(encoding="utf-8").strip(), "called")
+            real = _run([sys.executable, str(ROOT / "scripts/manager.py"), "version", "nope"])
+            delegated = _run([str(NMD), "version", "nope"])
+            self.assertEqual(delegated.returncode, real.returncode)
+            self.assertEqual(delegated.stdout, real.stdout)
+            self.assertEqual(delegated.stderr, real.stderr)
+
 
 def _which(name):
     for directory in os.environ.get("PATH", "").split(os.pathsep):

@@ -1,0 +1,15 @@
+NMD Windows：本机采集与诊断（不接管流量）
+  monitor config-check --config FILE
+  monitor run --config FILE [--state-dir DIR] [--once]  前台采集
+  monitor status [--state-dir DIR] [--dry-run]  --dry-run 只打印合成快照
+  monitor install    登记当前用户的计划任务，不启动、不设登录触发
+  monitor enable     登录时启动；不立即采集
+  monitor disable    取消登录触发；不停止正在运行的采集
+  monitor start|stop|restart|service-status|logs|uninstall
+  gui [--port PORT] [--dry-run]  面板可编辑监控配置；--dry-run 只用合成数据
+  machine capabilities | machine status
+  bootstrap          当前用户安装（不要加 --system）
+  update [--check]   快进更新代码，不部署网络、不重启任务
+  install / uninstall
+Linux 的 mihomo、Tailscale、VPS 与 systemd 在 Windows 不支持。
+计划任务在登录后运行，不等同于开机即采集。详见 docs/windows.md。
