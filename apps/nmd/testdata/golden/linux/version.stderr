@@ -1,0 +1,1 @@
+ERROR: 当前是源码仓库。请先运行 ./install.sh，再通过 PATH 中的 nmd 管理安装。

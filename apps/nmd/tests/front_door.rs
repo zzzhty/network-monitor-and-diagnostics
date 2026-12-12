@@ -117,7 +117,7 @@ fn capabilities_does_not_need_python_on_path() {
 fn missing_python_on_a_delegated_command_exits_127() {
     let temp = Temp::new("no-python");
     let output = Command::new(bin())
-        .args(["version"])
+        .args(["apply"])
         .env("PATH", temp.path())
         .output()
         .unwrap();

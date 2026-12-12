@@ -1,0 +1,65 @@
+NMD macOS：默认只做监控和诊断，不接管流量
+
+与 Linux 共享的动词留在顶层，包括 apply / refresh。macOS 的 apply 仍可能 bootstrap 未加载的 root job，并回退正在进行的接管。nmd macos 是 Darwin 实验面，不是只有这里会改网络。
+
+监控和诊断
+  monitor config-check --config FILE
+  monitor run --config FILE --state-dir DIR [--once]
+  monitor status [--state-dir DIR] [--dry-run]
+                                       --dry-run 打印合成快照后退出，不读本机、不建状态目录
+  gui [--state-dir DIR] [--config FILE] [--port PORT] [--dry-run]
+                                       面板可在「设置与帮助」编辑监控配置。
+                                       --dry-run 用合成数据打开面板，不采集本机、不读来源配置
+  machine capabilities | machine status --state-dir DIR
+  desktop install|uninstall|status|autostart on|off
+                                       用户级桌面壳，见 docs/desktop.md
+  nmd status                           只读目录：修订是否已记录、root 套接字是否应答、
+                                       是否正在接管。不是采集快照
+
+安装、更新、应用
+  bootstrap --manager-only             建立管理安装。macOS 必须带 --manager-only
+  update [--check]                     快进代码。不部署网络，不重载守护，不更换 mihomo
+  apply / refresh                      记录当前版本。已安装守护时先补齐缺少的地理数据，
+                                       再做只读预检，通过后才 daemon restart。
+                                       restart 等于先 stop 再 start。下载或预检失败不 stop。
+                                       不部署 Linux 网络，不改 on_boot，不调用 takeover-start。
+                                       用户 LaunchAgent 不在这次重载里。
+                                       进行中的接管会被 stop 回退。
+                                       on_boot 为 true 时，新的一次开机可能开始接管
+
+实验性常驻守护（按下面的顺序；不是与外部客户端一起用时的默认路径）
+  这一节才是 nmd macos。顶层的 apply 不在这里，但 macOS 上它仍可能 bootstrap 并回退接管。
+  onboard                              交互终端逐项填写。确认前不下载、不写配置
+  onboard --server ADDR --port PORT
+  onboard --inputs FILE                非交互。不安装 Tailscale。mihomo 不在时才放到
+                                       当前用户可写目录。不加载守护，不把 on_boot 改成 true，
+                                       不执行 apply。不要 sudo
+  macos geodata ensure [--geodata-dir DIR] [--inputs FILE]
+                                       下载缺少的 geosite.dat / geoip.metadb。不要 sudo。
+                                       预检、help、status 和面板不会跑这一步
+  macos preflight [--tier readonly|daemon|takeover] [--json|--summary]
+                                       只读预检。终端逐项显示并在末尾给中文摘要；
+                                       非终端默认仍是完整 JSON。--json 只要 JSON。
+                                       --summary 在非终端也给摘要。默认 readonly。不会下载
+  macos daemon init --inputs FILE [--mihomo PATH]
+                                       写入 daemon.json。on_boot 固定为 JSON false。
+                                       拒绝占位地址 203.0.113.20。不覆盖已有文件。不要 sudo
+  macos daemon on-boot [on|off|status]
+                                       只读写 takeover.on_boot。不加载守护，也不开始接管。
+                                       不要 sudo。之后的 start 或 apply 只有在被当成新的一次开机时
+                                       才可能马上接管。
+                                       on-boot、init、onboard 成功 JSON 里的 loaded_daemon: false
+                                       表示这条命令没有去加载守护，不表示守护处于未加载
+  macos daemon install|uninstall|start|stop|restart|status|takeover-start [--rollback-after DURATION]|takeover-stop
+                                       root supervisor 与用户 daemon。这些动作不改 on_boot。
+                                       takeover-start --rollback-after 5m 只给这一次接管定时，
+                                       到期走同一回退，原因是 rollback_after。不写入 on_boot。
+                                       restart 等于先 stop 再 start。stop 失败不 start。
+                                       未加载的 root job 会在 start 里 bootstrap 已安装的 plist。
+                                       用户 LaunchAgent 不在这次 restart 里。预检失败则不 stop。
+                                       进行中的接管会被这次 stop 回退
+  macos accept                         2 分钟验收：独立 root 回退进程就绪后才改网络
+  macos takeover|rollback              实验性 sudo 前台接管。见 docs/macos-mihomo-tailscale.md
+
+Linux 的网络部署与 systemd 生命周期在 macOS 不支持。mihomo-update 与 geo-update 也只在 Linux。Darwin 核心仍是仓库里的固定版本。
+子命令一览：nmd macos

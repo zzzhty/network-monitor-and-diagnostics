@@ -1,0 +1,37 @@
+通道管理：nmd channel --help（兼容 nmd source；私有配置、显式刷新和选择）
+独立诊断：nmd monitor --help | nmd gui --help | nmd machine capabilities
+合成数据：nmd monitor status --dry-run | nmd gui --dry-run
+
+  onboard                 交互终端逐项填写。端口直接回车为 1080。确认前不下载、不写配置。
+                         非终端请用 onboard --server ADDR --port 1080 或 --inputs FILE。
+                         Tailscale 缺失则停止（仓库没有安装器）。
+                         mihomo 缺失时只跑 fetch-assets.sh 下载 deb，不 dpkg、不 setup、不 apply。
+                         /usr/bin/mihomo 仍不可执行则不写端点文件。不要 sudo
+
+NMD 生命周期：
+  install      安装当前 scope 的 monitor 单元（不自动启动）
+
+更新（mihomo-update 结束时会再跑 geo-update）：
+  update [--check]  只快进这份管理安装里的代码。--check 只查看，不切换版本。
+                    不部署配置，不更换 /usr/bin/mihomo，不重启服务。
+                    “待应用”只表示网络配置还没按当前代码部署。
+  apply / refresh   部署当前来源、配置和 DNS，并重启正在运行的 mihomo。不拉取远端。
+                    已有 /usr/bin/mihomo 时不替换它。checkout 里缺资产时会先下载，
+                    再把其中的地理数据装进 /etc/mihomo。出口或配置有改动时用这一条。
+  mihomo-update     只升级本机核心。先核对发布页 SHA-256，通过后才停服务、
+                    更换 /usr/bin/mihomo、再启动，然后自动执行 geo-update。
+                    不改配置，不改 sources.json。默认 GitHub latest。
+                    一次要固定标签时设置 NMD_MIHOMO_VERSION=vX.Y.Z。
+  geo-update        只升级地理数据。先核对 .sha256sum，通过后才停服务、更换
+                    geoip.metadb 与 GeoSite.dat、再启动。不更换 mihomo。
+                    要单独更新地理数据时用这一条，不必 apply。
+  VPS               家里的 nmd 不登录 VPS。vps-setup 在那台机器装上同名命令：
+                    nmd mihomo-update 与 nmd geo-update。sudo vps-setup 仍是完整安装。
+  monitor install/start/stop/restart/enable/disable/logs/service-status/uninstall
+               管理已记录 scope 的采集器（独立于 mihomo）
+  uninstall    卸载采集器和命令链接；保留配置、历史与代码
+  desktop install/uninstall/status/autostart on|off
+               用户级桌面壳（Linux/macOS，构建需 Rust；见 docs/desktop.md）
+  version      查看管理安装版本
+  install-cli  修复已安装的命令链接
+
