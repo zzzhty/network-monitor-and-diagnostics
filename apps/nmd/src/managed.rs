@@ -31,6 +31,52 @@ pub fn version_for(root: &Path, platform: &str) -> Result<String, Fail> {
     git_rev_parse_head(&root)
 }
 
+pub fn home_matches(root: &Path) -> Result<bool, Fail> {
+    managed_home(&canonical(root), Channel::Diag)
+}
+
+pub fn linux_scope(root: &Path) -> Result<String, Fail> {
+    scope_of(&canonical(root), Channel::Diag, "linux")
+}
+
+pub fn require_monitor_uid() -> Result<(), Fail> {
+    linux_monitor_uid()
+}
+
+pub fn read_setting(root: &Path, key: &str) -> Result<String, Fail> {
+    git_config_get(&canonical(root), key, Channel::Diag)
+}
+
+pub fn checkout_owner_is_caller(root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(meta) = fs::metadata(root) else {
+            return false;
+        };
+        use std::os::unix::fs::MetadataExt;
+        crate::output::current_euid() == Some(meta.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        false
+    }
+}
+
+pub fn pkexec_ready() -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(path) = std::ffi::CString::new("/usr/bin/pkexec") else {
+            return false;
+        };
+        unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 pub fn prepare_state_dir(root: &Path) -> Result<PathBuf, Fail> {
     let root = canonical(root);
     let platform = host_platform();
