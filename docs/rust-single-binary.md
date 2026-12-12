@@ -17,8 +17,8 @@
 | 源码 CLI | 用户执行 `nmd` | Bash → `python3` → `scripts/manager.py` |
 | Windows CLI | `nmd.cmd` → `nmd.ps1` | `Find-NmdPython` 选中的 `python.exe` + `scripts/manager.py` |
 | Linux 采集器 | systemd 用户或系统单元 | 安装根目录的 `nmd` shell 前门 + `monitor run`（`scripts/install_scope.py` 写入 `ExecStart`）。非 root 时前门 exec 合格产物，否则仍 exec Python。 |
-| macOS root supervisor | launchd `KeepAlive`，`/Library/LaunchDaemons` | 安装时的 `sys.executable` + `scripts/nmd_daemon.py supervise` |
-| macOS 用户采集器 | 用户 LaunchAgent | 同一个 Python + `scripts/nmd_daemon.py run-user` |
+| macOS root supervisor | launchd `KeepAlive`，`/Library/LaunchDaemons` | 新安装的 `ProgramArguments` 指向 root 拥有的 `/Library/Application Support/nmd/nmd`，参数是 `macos daemon supervise`。不指向检出里的 `target/debug` 或 `target/release`。`--home` 仍是安装树。旧 plist 在重新 `daemon install` 之前仍是当时的解释器 + `scripts/nmd_daemon.py`。 |
+| macOS 用户采集器 | 用户 LaunchAgent | 同一个已安装二进制 + `macos daemon run-user`。预检仍接受旧的五参数 Python 形状。 |
 | 本地面板 | `nmd gui`，或上面的 daemon 持有的回环 HTTP | `scripts/observability.py` 提供 `web/` |
 | 桌面壳 | 可选的 Tauri 程序 `nmd-desktop` | 只打开窗口并 spawn `nmd gui --port <port>`。逻辑仍在 Python |
 | VPS 上的 `nmd` | `vps-setup.sh` 复制到 `/usr/local/bin/nmd` | 独立的 shell，只有 `mihomo-update` 和 `geo-update`。家里的 `nmd` 不调用它 |
@@ -62,7 +62,7 @@ macOS 单次接管是 `sudo nmd macos takeover|rollback|accept`。非 root 时 `
 
 二进制只原生回答恰好两个参数的 `machine capabilities`。其余参数，包括 `machine capabilities --help` 和 `--state-dir`，以及全部 `macos`、`apply`、`monitor`、`gui`，都用和今天相同的 `python3 -c` 小程序 exec 回 `scripts/manager.py`。
 
-euid 0 不走构建产物。`sudo nmd …` 仍是原来的 Python 小程序。二进制自己若发现 euid 是 0，也不走原生分支，直接委托。root supervisor 的 plist 仍指向 Python 和 `nmd_daemon.py`。
+euid 0 不走构建产物。`sudo nmd …` 仍是原来的 Python 小程序。检出里的二进制自己若发现 euid 是 0，也不走原生分支，直接委托。阶段 1 不改 plist。当时 root supervisor 的 plist 仍指向 Python 和 `nmd_daemon.py`。阶段 5 才把新安装的 `ProgramArguments` 改到已安装二进制。
 
 没有构建产物时，入口和今天一样。`install.sh` 和 `nmd update` 不编译 Rust，所以还没在这棵检出里 cargo build 的机器行为不变。
 
@@ -88,6 +88,12 @@ Windows 的 `nmd.ps1` 不改。VPS 的 shell `nmd` 不改。桌面壳不改。
 - 新 plist 指向 root 拥有的已安装二进制，不指向检出里的 `target/debug` 或 `target/release`。
 - 切换 plist 的那一版仍带 Python 实现。Rust 回滚若不能把网络装回去，操作步骤仍是文档里的 Python `nmd macos rollback`。Python 至少再留一个发布周期，不在切换的同一个变更里删除。
 - 不在本仓库的 CI 里对真实网卡、Tailscale 或 launchd 系统域做实验。睡眠唤醒和同秒重复回退仍按 `docs/macos-mihomo-tailscale.md` 的未核实项处理，不把它们写成已经通过。
+
+阶段 5 本变更切换新安装的 plist，并保留 Python。已安装二进制只在它自己的路径是 `/Library/Application Support/nmd/nmd`、且属主为 root、不是符号链接、组和他人不可写时走原生路径。检出里的 `target/debug` 或 `target/release` 仍委托 Python；root 不执行那份文件，安装时只把它复制到已安装路径。`supervise` 和 `run-user` 留在这个进程里，这样 launchd 看到的参数和 plist 一致。非 root 的提权是 `exec` `/usr/bin/sudo -- <可信解释器> <脚本>`，不留下一个跳过 Python 回滚的 Rust 父进程。
+
+已安装 supervisor 不开始新的接管。`takeover.start` 在 `direct` 阶段返回 `prepare_unavailable`，不清除 exit node。`active`、`starting`、`needs_rollback` 先走这份二进制里的回滚，回滚不是 `rollback_restored` 就留在 `needs_rollback`，并拒绝下一次 `takeover.start`。198.18 还在则 `rollback_blocked_dirty_dns`，不改 exit node。全局解析器集合对不上则 `rollback_incomplete`。`guarantees_restore_if_watchdog_dies` 和 `guarantees_restore_if_watchdog_and_sampler_die` 仍是 false。这份回滚不凭 pid 向 mihomo 发信号。完整的切网顺序仍是 `sudo nmd macos takeover`：shell 在 euid 0 时不执行检出产物，所以这条仍进入 Python。Rust 回滚若不能把网络装回去，文档里的操作步骤仍是 `sudo nmd macos rollback`。Python 至少再留一个发布周期，这个变更不删除它，也不改 `nmd.ps1`。
+
+睡眠唤醒和同秒重复回退仍未核实。单元测试里的第二次回退不是真机上的同秒竞态。
 
 ### 阶段 6 — 去掉默认的 Python 路径
 
@@ -119,7 +125,7 @@ pid 和信号。前台接管的回滚在进程的 `finally` 里。桌面壳只�
 
 root 和构建目录。`target/` 在用户可写的检出里，不是安装时审过的根属主文件。`sudo nmd` 若 exec 这份产物，就等于 root 运行用户目录里的二进制。阶段 1 用 `/usr/bin/id -u` 判断，不用 `PATH` 里的 `id`。只有非 0 uid 才 exec 产物。二进制内部再次拒绝 euid 0 的原生分支，避免有人直接运行产物时把 `macos takeover` 当成已实现的命令。这不能防住「被人换掉的二进制故意不理这个判断」，所以 shell 入口在 root 下根本不 exec 它。
 
-plist 是安装时的快照。`root_plist_text` / `user_plist_text` 把解释器、`nmd_daemon.py`、`--config` 和 `--state-dir` 写进 `ProgramArguments`。预检把正在运行的参数和这份 plist 对照。阶段 1 不改这些字符串，不 `bootout`，不 `kickstart`。以后改 plist 必须和预检的比较一起改，否则健康检查会把新二进制看成别的程序。
+plist 是安装时的快照。阶段 1 不改这些字符串，不 `bootout`，不 `kickstart`：当时 `root_plist_text` / `user_plist_text` 把解释器、`nmd_daemon.py`、`--config` 和 `--state-dir` 写进 `ProgramArguments`。阶段 5 把新安装改成已安装二进制，并同时改预检：旧的五参数 Python 形状仍然算本采集器，新的八参数形状只有在第一项正好是 `/Library/Application Support/nmd/nmd` 时才算。`target/debug` 和 `target/release` 是 `wrong_instance`。正在运行的参数仍要和这份 plist 的 `ProgramArguments` 逐项相等。
 
 回滚的失败模式不能在半次移植里变松。`198.18` 还在就不改 exit node。快照里的解析器集合对不上则 `rollback_incomplete`，daemon 留在 `needs_rollback` 并拒绝下一次 `takeover.start`。watchdog 和 sentinel 同时死亡时，`guarantees_restore_if_watchdog_dies` 与 `guarantees_restore_if_watchdog_and_sampler_die` 仍是 false。阶段 5 之前不要用 Rust 重写这条状态机，也不要在 Rust 里「先停掉 Python supervisor 再试」。
 

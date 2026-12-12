@@ -7,7 +7,8 @@
 //! (`apply`, `refresh`, `install`, `monitor install`, `update`, `adopt`,
 //! `bootstrap`). Anything else, including extra flags, stays on Python so
 //! argparse's error text is unchanged. Root still delegates every command
-//! except that Linux lifecycle. `monitor run` and `gui` defer back here
+//! except that Linux lifecycle, unless this process is the installed
+//! macOS daemon binary. `monitor run` and `gui` defer back here
 //! when argparse would.
 
 use crate::capabilities::{capabilities_json, host_platform};
@@ -132,6 +133,9 @@ fn bare_config_path(path: &OsStr) -> Option<PathBuf> {
 }
 
 pub fn execute(args: &[OsString]) -> i32 {
+    if let Some(code) = crate::macos::try_execute(args) {
+        return code;
+    }
     match route(args, current_euid()) {
         Route::Capabilities => write_stdout(&capabilities_json(host_platform())),
         Route::Version => with_checkout(crate::managed::version_at),

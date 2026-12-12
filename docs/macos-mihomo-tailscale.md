@@ -140,7 +140,7 @@ Tailscale status 仍不可用：隔离采集把 `tailscale status --json` 的 st
 | 3 | 显式打开的 macOS 采样字段，默认关闭 | 已接入。`macos_readonly.enabled` 默认为 false |
 | 4 | 配置生成与启动前快照 | 已接入：`scripts/macos_prepare.py`（Phase A）。离线生成 + 只读快照；不启动进程、不改网络、不用 sudo |
 | 5 | 切网或回退控制器 | `scripts/macos_takeover.py`（Phase B）。sudo 前台、绝对截止、幂等回退。`accept` 实机观察见 [2026-11-18 记录](#2026-11-18-实机记录b83d27a) |
-| 6 | 常驻守护与开机自启 | 已接入：`scripts/nmd_daemon.py`（Phase C）。root 管理器 + 用户 daemon、无绝对截止、健康/panic 回退、面板归属 daemon。常驻守护已在实机 Mac 上使用；睡眠唤醒和正式常驻验收仍未核实 |
+| 6 | 常驻守护与开机自启 | 已接入：`scripts/nmd_daemon.py`（Phase C）仍在。新安装的 plist 指向 root 拥有的 `/Library/Application Support/nmd/nmd`，不指向检出的 `target/debug` 或 `target/release`。这次切换没有在真机网卡、Tailscale 或 launchd 系统域上验收。睡眠唤醒和正式常驻验收仍未核实 |
 
 现有采集器 `scripts/nmd_monitor.py` 的 `_run` 在命令输出超过 65536 字节时返回 `output_too_large` 和空正文，不会把截断前缀解析成健康。Tailscale status 另有一条有界读取，上限是解析器的 1 MiB；超过上限或读到一半时丢掉正文，不解析前缀。仓库里没有先切 2000 字节再解析 Tailscale JSON 的实现。Linux 的 `local-setup.sh` 把完整 JSON 交给解析器，这次不改它。
 
@@ -249,7 +249,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 - `system_proxy` 同时带 `sources.scutil` 和 `sources.networksetup`。`disabled_saved_address_is_fault` 为 false。`bypass_reset`、`auto_disable`、`monitoring_prevents_reenable` 为 false。已关闭但保存的本机地址在 `disabled_saved`。失效的已启用代理是高优先级 `dead_proxy`，不能被 Tailscale 连通结果抵消。
 - `vps_tcp` 不保存主机地址，只保存端口、地址类别和指纹。未配置是 `not_configured`。单次 TCP 成功不等于业务稳定。
 
-原第二阶段清单至此全部落地：开机自启已由常驻 daemon 提供（`scripts/nmd_daemon.py`，默认关闭、显式 `nmd macos daemon install` 安装）；配置生成与启动前快照由 `scripts/macos_prepare.py` 提供（离线与只读），单次有界接管由 `scripts/macos_takeover.py` 提供（sudo 前台、绝对截止），常驻接管与面板归属由 daemon 提供（无绝对截止，健康驱动回退与 panic 恢复，策略见 `DAEMON_POLICY`）。常驻守护已在实机 Mac 上使用；睡眠唤醒和正式常驻验收仍未核实。
+原第二阶段清单至此全部落地：开机自启已由常驻 daemon 提供（`scripts/nmd_daemon.py`，默认关闭、显式 `nmd macos daemon install` 安装）；配置生成与启动前快照由 `scripts/macos_prepare.py` 提供（离线与只读），单次有界接管由 `scripts/macos_takeover.py` 提供（sudo 前台、绝对截止），常驻接管与面板归属由 daemon 提供（无绝对截止，健康驱动回退与 panic 恢复，策略见 `DAEMON_POLICY`）。常驻守护已在实机 Mac 上使用。阶段 5 把新安装的 plist 指到已安装二进制，这次切换没有在真机上验收。睡眠唤醒和正式常驻验收仍未核实。同秒重复回退仍未核实。
 
 Linux 的 `config.yaml`、默认采集命令和 `local-setup.sh` 不改。Windows 仍只做原来的检查，不把这套 macOS 命令搬过去。过夜 23 秒窗口的根因未定。
 
@@ -310,6 +310,8 @@ launchctl；这些动作不改 `on_boot`。面板可以停接管，也可以把�
 `bootout` 系统任务，`start` 在 `kickstart` 发现任务未加载时用已安装的 plist
 重新 `bootstrap` 再 `kickstart`。卸载同时 `bootout` 当前用户的 LaunchAgent。
 示例配置 `examples/macos-daemon.json`（占位地址 `203.0.113.20`，`init` / `install` / `start` 都拒绝占位，不会拿它生成一份可用配置）。
+
+阶段 5 新安装的 LaunchDaemon 和 LaunchAgent 把 `ProgramArguments` 指到 `/Library/Application Support/nmd/nmd`。Python 模块留在树上。这份已安装二进制在 `direct` 阶段拒绝 `takeover.start`（`prepare_unavailable`），不清除 exit node。`active`、`starting`、`needs_rollback` 的恢复走这份二进制里的回滚：198.18 还在则 `rollback_blocked_dirty_dns`，并且不改 exit node；全局解析器对不上则 `rollback_incomplete`，阶段留在 `needs_rollback`，并拒绝下一次 `takeover.start`。它不凭 pid 向 mihomo 发信号。身份核对后的发信号，以及 Rust 回滚不能恢复时的操作步骤，仍是 Python `sudo nmd macos rollback`。`sudo nmd macos takeover` 仍走 Python，因为 root 不执行检出里的构建产物。睡眠唤醒和同秒重复回退仍未核实。单元测试里的第二次回退不是真机上的同秒竞态。
 **`nmd update` 只更新磁盘代码，不重载进程。** 已安装守护时，`nmd apply`
 （`refresh` 同义）若这次重载需要地理数据，先补齐缺少的文件，再做只读预检，通过后才执行 `nmd macos daemon restart`。
 它不跑 Linux 的网络部署，不调用 `takeover-start`，也不改 `on_boot`。

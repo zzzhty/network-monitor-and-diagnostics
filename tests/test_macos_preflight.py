@@ -1024,6 +1024,29 @@ class CollectTests(_Tree):
             "\tpid = " + pid + "\n"
             "}\n")
 
+    def test_installed_binary_matches_and_a_checkout_build_does_not(self):
+        config = self.config_dir / "daemon.json"
+        config.write_text("{}\n", encoding="utf-8")
+        home = self.checkout
+        installed = [
+            "/Library/Application Support/nmd/nmd",
+            "macos", "daemon", "run-user",
+            "--config", str(config),
+            "--home", str(home),
+        ]
+        self.assertEqual(pf._program_target(installed, config), "match")
+        for binary in (
+                str(self.checkout / "apps/nmd/target/release/nmd"),
+                str(self.checkout / "apps/nmd/target/debug/nmd"),
+                "/tmp/nmd"):
+            forged = [binary, *installed[1:]]
+            self.assertEqual(pf._program_target(forged, config), "wrong_instance", binary)
+        script = self.base / "scripts" / "nmd_daemon.py"
+        script.parent.mkdir()
+        script.write_text("# nmd\n", encoding="utf-8")
+        legacy = ["/usr/bin/python3", str(script), "run-user", "--config", str(config)]
+        self.assertEqual(pf._program_target(legacy, config), "match")
+
     def test_running_collector_matches_only_with_the_job_and_the_socket(self):
         self.write_config(mihomo_path=str(self.base / "missing-mihomo"), port=8765)
         script = self.base / "scripts" / "nmd_daemon.py"
