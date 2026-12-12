@@ -2,8 +2,9 @@
 //!
 //! The store, probes, and cycle live here. Egress auto-evaluation and an
 //! enabled macOS readonly collect stay in Python, one short process per call.
-//! Socket and HTTP probes still spawn curl or `python3 -I`, the same way the
-//! Python collector does, and those children are not the serving process.
+//! Socket probes spawn the absolute interpreter found on PATH, then the probe
+//! runner replaces PATH. HTTP probes still spawn curl. Those children are not
+//! the serving process.
 
 use crate::bridge::{self, BridgeError};
 use crate::capabilities::host_platform;
@@ -758,7 +759,7 @@ fn probe_argv(probe: &Json, kind: &str, timeout: &str) -> Result<Vec<String>, Fa
     let (host, port) = tcp_endpoint(target)?;
     let port = port.map(|value| value.to_string()).unwrap_or_default();
     Ok(vec![
-        python_name().into(),
+        probe_interpreter(),
         "-I".into(),
         "-c".into(),
         SOCKET_CODE.into(),
@@ -862,6 +863,85 @@ fn python_name() -> &'static str {
     } else {
         "python3"
     }
+}
+
+/// Absolute interpreter from the collector's PATH. `runner` then installs
+/// `/usr/bin:/bin` (or `System32` on Windows), so a bare `python3` would miss
+/// an interpreter that lives outside that replacement PATH. The Python
+/// collector passed `sys.executable`, which is already absolute.
+fn probe_interpreter() -> String {
+    interpreter_from_path(python_name(), std::env::var_os("PATH").as_deref())
+        .and_then(|path| path.to_str().map(str::to_string))
+        .unwrap_or_else(|| python_name().to_string())
+}
+
+fn interpreter_from_path(name: &str, path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return None;
+    }
+    let path = path?;
+    for dir in std::env::split_paths(path) {
+        let dir = if dir.as_os_str().is_empty() {
+            std::path::PathBuf::from(".")
+        } else {
+            dir
+        };
+        for candidate in interpreter_candidates(&dir, name) {
+            if is_runnable(&candidate) {
+                return absolute_program(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn interpreter_candidates(dir: &Path, name: &str) -> Vec<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut found = vec![dir.join(name)];
+        if !name.contains('.') {
+            let exts =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for ext in exts.split(';').filter(|ext| !ext.is_empty()) {
+                let ext = if ext.starts_with('.') {
+                    ext.to_string()
+                } else {
+                    format!(".{ext}")
+                };
+                found.push(dir.join(format!("{name}{ext}")));
+            }
+        }
+        found
+    }
+    #[cfg(not(windows))]
+    {
+        vec![dir.join(name)]
+    }
+}
+
+fn absolute_program(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(unix)]
+fn is_runnable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_runnable(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
 }
 
 fn number_text(value: &Json) -> String {
@@ -994,4 +1074,92 @@ fn sql_fail(err: rusqlite::Error) -> Fail {
         "OperationalError"
     };
     Fail::diagnostic(class, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{interpreter_from_path, probe_argv, python_name};
+    use crate::jsonutil::Json;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "nmd-py-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn place(dir: &Path, name: &str, runnable: bool) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if runnable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let _ = runnable;
+        path
+    }
+
+    #[test]
+    fn socket_probe_uses_an_interpreter_outside_the_scrubbed_path() {
+        let outside = scratch("outside");
+        let ignored = scratch("ignored");
+        let filename = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python3"
+        };
+        let program = place(&outside, filename, true);
+        let _ = place(&ignored, filename, true);
+        let path = std::env::join_paths([&outside, &ignored]).unwrap();
+        let found = interpreter_from_path(python_name(), Some(path.as_os_str()))
+            .expect("interpreter on the collector PATH");
+        assert!(found.is_absolute(), "{}", found.display());
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            program.canonicalize().unwrap()
+        );
+        assert_ne!(
+            found.parent().and_then(|parent| parent.canonicalize().ok()),
+            ignored.canonicalize().ok()
+        );
+        let _ = std::fs::remove_dir_all(outside);
+        let _ = std::fs::remove_dir_all(ignored);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_probe_skips_an_unexecutable_interpreter() {
+        let blocked = scratch("blocked");
+        let usable = scratch("usable");
+        let _ = place(&blocked, "python3", false);
+        let program = place(&usable, "python3", true);
+        let path = std::env::join_paths([&blocked, &usable]).unwrap();
+        let found = interpreter_from_path(python_name(), Some(path.as_os_str())).unwrap();
+        assert_eq!(found, program);
+        let _ = std::fs::remove_dir_all(blocked);
+        let _ = std::fs::remove_dir_all(usable);
+    }
+
+    #[test]
+    fn socket_probe_argv_is_absolute_when_python_is_on_path() {
+        let probe = Json::object([("target", Json::String("example.invalid:53".into()))]);
+        let argv = probe_argv(&probe, "dns", "1").unwrap();
+        let expected = interpreter_from_path(python_name(), std::env::var_os("PATH").as_deref())
+            .and_then(|path| path.to_str().map(str::to_string));
+        if let Some(expected) = expected {
+            assert_eq!(argv[0], expected);
+            assert!(Path::new(&argv[0]).is_absolute(), "{}", argv[0]);
+        }
+        assert_eq!(argv[1], "-I");
+        assert_eq!(argv[4], "dns");
+    }
 }

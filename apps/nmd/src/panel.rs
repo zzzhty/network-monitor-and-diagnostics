@@ -18,6 +18,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const MAX_BODY_BYTES: usize = 4096;
+const MAX_CONFIG_BODY_BYTES: usize = 16384;
 
 pub struct Panel {
     pub state_dir: PathBuf,
@@ -264,26 +266,51 @@ fn handle(mut stream: TcpStream, panel: Arc<Panel>) {
         let _ = dispatch_get(&mut stream, &panel, &path);
         return;
     }
-    let body = stream_body(&mut stream, &mut rest, &headers);
+    let Some(body) = stream_body(&mut stream, &mut rest, &headers, &path) else {
+        return;
+    };
     dispatch_post(&mut stream, &panel, &path, &host, &headers, &body);
+}
+
+fn body_limit(path: &str) -> usize {
+    if path == "/api/config" {
+        MAX_CONFIG_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    }
 }
 
 fn stream_body(
     stream: &mut TcpStream,
     rest: &mut Vec<u8>,
     headers: &[(String, String)],
-) -> Vec<u8> {
-    let length = header_get(headers, "content-length")
-        .and_then(|text| text.parse::<usize>().ok())
-        .unwrap_or(0);
+    path: &str,
+) -> Option<Vec<u8>> {
+    let max = body_limit(path);
+    let Some(length) =
+        header_get(headers, "content-length").and_then(|text| text.parse::<usize>().ok())
+    else {
+        return Some(std::mem::take(rest));
+    };
+    // Unknown and read-only routes included: a declared length past the route
+    // limit is refused before any further body bytes are read.
+    if length > max {
+        let _ = write_json(
+            stream,
+            400,
+            &obj(&[("error", Json::String("invalid_body".into()))]),
+        );
+        return None;
+    }
     while rest.len() < length {
         let mut buf = [0_u8; 1024];
-        match stream.read(&mut buf) {
+        let want = (length - rest.len()).min(buf.len());
+        match stream.read(&mut buf[..want]) {
             Ok(0) | Err(_) => break,
             Ok(n) => rest.extend_from_slice(&buf[..n]),
         }
     }
-    rest.clone()
+    Some(std::mem::take(rest))
 }
 
 fn dispatch_get(stream: &mut TcpStream, panel: &Panel, path: &str) -> std::io::Result<()> {
@@ -508,7 +535,7 @@ fn dispatch_post(
         );
         return;
     }
-    let max = if path == "/api/config" { 16384 } else { 4096 };
+    let max = body_limit(path);
     let Some(body) = read_json(headers, body_bytes, max, stream) else {
         return;
     };
@@ -808,7 +835,7 @@ fn deployment_post(
         );
         return;
     }
-    let Some(body) = read_json(headers, body_bytes, 4096, stream) else {
+    let Some(body) = read_json(headers, body_bytes, MAX_BODY_BYTES, stream) else {
         return;
     };
     let node = object_get(&body, "node")

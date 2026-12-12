@@ -312,17 +312,94 @@ fn loopback_panel_matches_capabilities_and_refuses_bad_requests() {
     let _ = std::fs::remove_dir_all(state.parent().unwrap());
 }
 
+#[test]
+fn post_rejects_oversized_content_length_before_reading() {
+    let state = private_dir("body").join("missing");
+    let panel = Panel::new(state.clone(), None, None, None, scripts(), repo_web());
+    let running = panel::spawn(panel, 0).unwrap();
+    let port = running.port;
+    let timeout = std::time::Duration::from_secs(1);
+    for (path, length) in [
+        ("/api/not-a-route", "4097"),
+        ("/api/daemon/takeover/stop", "4097"),
+        ("/api/egress/select", "4097"),
+        ("/api/egress/apply", "4097"),
+        ("/api/config", "16385"),
+    ] {
+        let response = exchange(port, path, length, &[], timeout);
+        assert_eq!(response.status, 400, "{path} {}", response.body);
+        assert_eq!(response.body, "{\"error\": \"invalid_body\"}");
+    }
+    let unknown = exchange(port, "/api/not-a-route", "2", b"{}", timeout);
+    assert_eq!(unknown.status, 405, "{}", unknown.body);
+    assert_eq!(unknown.body, "{\"error\": \"method_not_allowed\"}");
+    let config = exchange(port, "/api/config", "4097", &vec![b'x'; 4097], timeout);
+    assert_eq!(config.status, 405, "{}", config.body);
+    assert_eq!(config.body, "{\"error\": \"read_only\"}");
+    let egress = exchange(
+        port,
+        "/api/egress/select",
+        "4096",
+        &vec![b'x'; 4096],
+        timeout,
+    );
+    if host_platform() == "linux" {
+        assert_eq!(egress.status, 503, "{}", egress.body);
+    } else {
+        assert_eq!(egress.status, 405, "{}", egress.body);
+    }
+    drop(running);
+    let _ = std::fs::remove_dir_all(state.parent().unwrap());
+}
+
 struct Http {
     status: u16,
     head: String,
     body: String,
 }
 
+fn exchange(
+    port: u16,
+    path: &str,
+    length: &str,
+    body: &[u8],
+    timeout: std::time::Duration,
+) -> Http {
+    let extra = [
+        format!("Content-Length: {length}"),
+        "Content-Type: application/json".to_string(),
+    ];
+    let lines: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let mut response = http_with(port, "POST", path, "127.0.0.1", &lines, body, timeout);
+    if response.body.is_empty() && response.status == 0 {
+        response.body = format!("no response within {timeout:?}");
+    }
+    response
+}
+
 fn http(port: u16, method: &str, path: &str, host: &str, extra: &[&str]) -> Http {
+    http_with(
+        port,
+        method,
+        path,
+        host,
+        extra,
+        &[],
+        std::time::Duration::from_secs(3),
+    )
+}
+
+fn http_with(
+    port: u16,
+    method: &str,
+    path: &str,
+    host: &str,
+    extra: &[&str],
+    body: &[u8],
+    timeout: std::time::Duration,
+) -> Http {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-        .unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
     let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n");
     for line in extra {
         request.push_str(line);
@@ -330,6 +407,9 @@ fn http(port: u16, method: &str, path: &str, host: &str, extra: &[&str]) -> Http
     }
     request.push_str("Connection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).unwrap();
+    }
     let mut bytes = Vec::new();
     let _ = stream.read_to_end(&mut bytes);
     let text = String::from_utf8_lossy(&bytes);

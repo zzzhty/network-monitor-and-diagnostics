@@ -13,11 +13,32 @@ pub enum BridgeError {
 }
 
 const BRIDGE: &str = r#"
-import json, sys
+import json, os, sys
 from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-op = sys.argv[2]
-payload = json.load(sys.stdin)
+
+def _claim_stdout():
+    # Children inherit fd 1. A dashboard apply runs local-setup.sh, which
+    # prints deployment and PASS lines on that fd. Point it at the null
+    # device and keep the original pipe for the one JSON object below.
+    sys.stdout.flush()
+    saved = os.dup(sys.stdout.fileno())
+    sink = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(sink, sys.stdout.fileno())
+    finally:
+        os.close(sink)
+    return saved
+
+_JSON_FD = _claim_stdout()
+
+def _emit(obj):
+    data = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    view = memoryview(data)
+    while view:
+        written = os.write(_JSON_FD, view)
+        if written <= 0:
+            break
+        view = view[written:]
 
 def finish(ok, value=None, source_error=None):
     if source_error is not None:
@@ -26,7 +47,11 @@ def finish(ok, value=None, source_error=None):
         obj = {"ok": True, "value": value}
     else:
         obj = {"ok": False}
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False, allow_nan=False))
+    _emit(obj)
+
+sys.path.insert(0, sys.argv[1])
+op = sys.argv[2]
+payload = json.load(sys.stdin)
 
 def source_error(exc):
     return type(exc).__name__ == "SourceError"
@@ -160,5 +185,53 @@ fn alternate_python() -> Option<&'static str> {
         Some("python3")
     } else {
         Some("python")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::call;
+    use crate::jsonutil::{object_get, Json};
+
+    const NOISY_MANAGER: &str = r#"
+import os, subprocess, sys
+
+def apply_from_dashboard(root, node):
+    os.write(1, b"PASS from-parent\n")
+    subprocess.run(
+        [sys.executable, "-c", "import os; os.write(1, b'PASS from-child\\n')"],
+        check=False,
+    )
+    return {"status": "succeeded", "applied": True}
+"#;
+
+    #[test]
+    fn apply_stdout_noise_stays_out_of_the_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "nmd-bridge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manager.py"), NOISY_MANAGER).unwrap();
+        let payload = Json::object([("root", Json::String(dir.display().to_string()))]);
+        let value = match call(&dir, "apply", &payload) {
+            Ok(value) => value,
+            Err(crate::bridge::BridgeError::Source(error)) => {
+                panic!("bridge source error: {error}")
+            }
+            Err(crate::bridge::BridgeError::Unavailable) => {
+                panic!("bridge response was not JSON")
+            }
+        };
+        assert_eq!(
+            object_get(&value, "status").and_then(Json::as_str),
+            Some("succeeded")
+        );
+        assert_eq!(object_get(&value, "applied"), Some(&Json::Bool(true)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
