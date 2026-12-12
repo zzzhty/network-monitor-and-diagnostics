@@ -1,0 +1,972 @@
+//! Restore a pinned snapshot, or refuse to touch the exit node.
+//!
+//! `198.18` still present means `rollback_blocked_dirty_dns` and no
+//! mutation. A global resolver set that does not match stays
+//! `rollback_incomplete`. This does not claim that a same-second restore
+//! on a real Mac, or sleep/wake, has been verified.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::net::IpAddr;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+
+use crate::jsonutil::{object_get, parse_json, Json};
+
+use super::allow::{cli_exit_token_allowed, mutating_allowlisted, service_name_ok};
+use super::dns::{
+    global_nameserver_set, parse_dnsservers, parse_scutil_dns, DnsParse, SCOPE_CLASSIFICATION,
+};
+use super::trust::{assert_private_ancestors, default_aliases, RealFs, TakeoverError};
+
+const CLEANUP_TIMEOUT_SECONDS: f64 = 15.0;
+const RESOLVER_MATCH_SECONDS: f64 = 15.0;
+const PIN_FILE: &str = "rollback-pin.json";
+const ENGAGED_FILE: &str = "rollback-engaged";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackFailure {
+    pub step: String,
+    pub error: String,
+    pub expected: Option<Vec<String>>,
+    pub observed: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackReport {
+    pub result: String,
+    pub steps: Vec<String>,
+    pub snapshot: String,
+    pub failures: Vec<RollbackFailure>,
+}
+
+pub trait Host {
+    fn run(&mut self, argv: &[String]) -> Result<(i32, String), TakeoverError>;
+    fn mutate(&mut self, argv: &[String]) -> Result<(), TakeoverError>;
+    fn sleep(&mut self, seconds: f64);
+    fn now(&self) -> f64;
+}
+
+struct LockGuard {
+    file: File,
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn lock_state(state: &Path) -> Result<LockGuard, TakeoverError> {
+    let path = state.join("rollback.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|_| TakeoverError::new("path_unusable"))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(TakeoverError::new("path_unusable"));
+    }
+    Ok(LockGuard { file })
+}
+
+fn snapshot_name_ok(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("pre-start-") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix("Z.json") else {
+        return false;
+    };
+    let Some((date, time)) = rest.split_once('T') else {
+        return false;
+    };
+    date.len() == 8
+        && time.len() == 6
+        && date.bytes().all(|byte| byte.is_ascii_digit())
+        && time.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn read_limited(path: &Path, limit: usize) -> Result<String, TakeoverError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| TakeoverError::new("snapshot_unreadable"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(TakeoverError::new("snapshot_unreadable"));
+    }
+    if meta.len() > limit as u64 {
+        return Err(TakeoverError::new("snapshot_unreadable"));
+    }
+    let mut file = File::open(path).map_err(|_| TakeoverError::new("snapshot_unreadable"))?;
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)
+        .map_err(|_| TakeoverError::new("snapshot_unreadable"))?;
+    Ok(buf)
+}
+
+fn read_pin(state: &Path) -> Result<Option<String>, TakeoverError> {
+    let path = state.join(PIN_FILE);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(TakeoverError::new("pin_unreadable")),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(TakeoverError::new("pin_untrusted"));
+    }
+    let text = read_limited(&path, 4096).map_err(|_| TakeoverError::new("pin_untrusted"))?;
+    let document = parse_json(&text, false).map_err(|_| TakeoverError::new("pin_untrusted"))?;
+    let name = object_get(&document, "snapshot")
+        .and_then(Json::as_str)
+        .ok_or_else(|| TakeoverError::new("pin_untrusted"))?;
+    if !snapshot_name_ok(name) {
+        return Err(TakeoverError::new("pin_untrusted"));
+    }
+    Ok(Some(name.to_string()))
+}
+
+fn regular_snapshots(state: &Path) -> Result<Vec<PathBuf>, TakeoverError> {
+    let entries = fs::read_dir(state).map_err(|_| TakeoverError::new("path_unusable"))?;
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| TakeoverError::new("path_unusable"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !snapshot_name_ok(name) {
+            continue;
+        }
+        let meta =
+            fs::symlink_metadata(entry.path()).map_err(|_| TakeoverError::new("path_unusable"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        found.push(entry.path());
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn select_snapshot(state: &Path, snapshot_name: Option<&str>) -> Result<PathBuf, TakeoverError> {
+    let found = regular_snapshots(state)?;
+    if let Some(name) = snapshot_name {
+        if !snapshot_name_ok(name) {
+            return Err(TakeoverError::new("invalid_snapshot_name"));
+        }
+        return found
+            .into_iter()
+            .find(|path| path.file_name().and_then(|item| item.to_str()) == Some(name))
+            .ok_or_else(|| TakeoverError::new("snapshot_missing"));
+    }
+    found
+        .into_iter()
+        .next_back()
+        .ok_or_else(|| TakeoverError::new("no_snapshot"))
+}
+
+fn load_snapshot(path: &Path) -> Result<Json, TakeoverError> {
+    let text = read_limited(path, 1_048_576)?;
+    let document =
+        parse_json(&text, false).map_err(|_| TakeoverError::new("snapshot_unreadable"))?;
+    let tailscale = object_get(&document, "tailscale")
+        .ok_or_else(|| TakeoverError::new("snapshot_unreadable"))?;
+    let dns =
+        object_get(&document, "dns").ok_or_else(|| TakeoverError::new("snapshot_unreadable"))?;
+    if tailscale.as_object().is_none() || dns.as_object().is_none() {
+        return Err(TakeoverError::new("snapshot_unreadable"));
+    }
+    if object_get(dns, "services")
+        .and_then(Json::as_array)
+        .is_none()
+    {
+        return Err(TakeoverError::new("snapshot_unreadable"));
+    }
+    Ok(document)
+}
+
+fn stop_owned_mihomo(state: &Path, host: &mut dyn Host) -> String {
+    let path = state.join("owned-mihomo.json");
+    match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => "no_owner".to_string(),
+        Err(_) => "owner_untrusted".to_string(),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            "owner_untrusted".to_string()
+        }
+        Ok(_) => {
+            // A pid is not an identity. Do not signal a process we have not
+            // proved by start time, full argv, and work directory. The Python
+            // rollback remains the path that performs that check.
+            let _ = host;
+            "owner_unconfirmed".to_string()
+        }
+    }
+}
+
+fn scutil_has_no_198_18(host: &mut dyn Host) -> bool {
+    let stop_at = host.now() + CLEANUP_TIMEOUT_SECONDS;
+    loop {
+        let confirmed = match host.run(&["/usr/sbin/scutil".into(), "--dns".into()]) {
+            Ok((code, text)) => parse_scutil_dns(code, &text).has_198_18,
+            Err(_) => None,
+        };
+        if confirmed == Some(false) {
+            return true;
+        }
+        if host.now() >= stop_at {
+            return false;
+        }
+        host.sleep(1.0);
+    }
+}
+
+fn json_bool(value: &Json) -> Option<bool> {
+    match value {
+        Json::Bool(item) => Some(*item),
+        _ => None,
+    }
+}
+
+fn nonempty(value: Option<&Json>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+fn ip_text(value: Option<&Json>) -> Option<String> {
+    let text = nonempty(value)?;
+    text.parse::<IpAddr>().ok().map(|addr| addr.to_string())
+}
+
+fn exit_identity(prefs: &Json) -> (Option<String>, Option<String>) {
+    if prefs.as_object().is_none() {
+        return (None, None);
+    }
+    (
+        nonempty(object_get(prefs, "ExitNodeID")),
+        ip_text(object_get(prefs, "ExitNodeIP")),
+    )
+}
+
+fn exits_match(want: &Json, have: &Json) -> bool {
+    let (want_id, want_ip) = exit_identity(want);
+    let (have_id, have_ip) = exit_identity(have);
+    if want_id.is_some() && have_id.is_some() {
+        return want_id == have_id;
+    }
+    if want_ip.is_some() && have_ip.is_some() {
+        return want_ip == have_ip;
+    }
+    want_id.is_none() && want_ip.is_none() && have_id.is_none() && have_ip.is_none()
+}
+
+fn parse_prefs(code: i32, text: &str) -> Json {
+    if code != 0 {
+        return Json::object([
+            ("status", Json::String("unavailable".into())),
+            ("reason", Json::String("command_failed".into())),
+        ]);
+    }
+    let Ok(document) = parse_json(text, false) else {
+        return Json::object([
+            ("status", Json::String("unavailable".into())),
+            ("reason", Json::String("invalid_json".into())),
+        ]);
+    };
+    if document.as_object().is_none() {
+        return Json::object([
+            ("status", Json::String("unavailable".into())),
+            ("reason", Json::String("invalid_json".into())),
+        ]);
+    }
+    if object_get(&document, "ExitNodeID").is_none()
+        && object_get(&document, "ExitNodeIP").is_none()
+    {
+        return Json::object([
+            ("status", Json::String("unavailable".into())),
+            ("reason", Json::String("missing_exit_node_fields".into())),
+        ]);
+    }
+    let mut pairs = vec![
+        ("status".to_string(), Json::String("observed".into())),
+        ("reason".to_string(), Json::Null),
+    ];
+    for key in [
+        "ExitNodeID",
+        "ExitNodeIP",
+        "CorpDNS",
+        "RouteAll",
+        "ExitNodeAllowLANAccess",
+        "WantRunning",
+    ] {
+        if let Some(value) = object_get(&document, key) {
+            pairs.push((key.to_string(), value.clone()));
+        }
+    }
+    Json::Object(pairs)
+}
+
+fn exit_set_argv(tailscale: &str, value: &str) -> Option<Vec<String>> {
+    let flag = format!("--exit-node={value}");
+    let argv = vec![tailscale.to_string(), "set".into(), flag];
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    if mutating_allowlisted(&refs, None) {
+        Some(argv)
+    } else {
+        None
+    }
+}
+
+fn apply_mutation(
+    host: &mut dyn Host,
+    argv: &[String],
+    steps: &mut Vec<String>,
+    failures: &mut Vec<RollbackFailure>,
+    ok_step: &str,
+    fail_step: &str,
+) {
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    if !mutating_allowlisted(&refs, None) {
+        steps.push(fail_step.to_string());
+        failures.push(RollbackFailure {
+            step: fail_step.to_string(),
+            error: "mutation_not_allowlisted".into(),
+            expected: None,
+            observed: None,
+        });
+        return;
+    }
+    match host.mutate(argv) {
+        Ok(()) => steps.push(ok_step.to_string()),
+        Err(err) => {
+            steps.push(fail_step.to_string());
+            failures.push(RollbackFailure {
+                step: fail_step.to_string(),
+                error: err.code,
+                expected: None,
+                observed: None,
+            });
+        }
+    }
+}
+
+fn restore_tailscale(
+    prefs: &Json,
+    tailscale: &str,
+    host: &mut dyn Host,
+    exit_node_cli: Option<&str>,
+) -> (Vec<String>, Vec<RollbackFailure>) {
+    let mut steps = Vec::new();
+    let mut failures = Vec::new();
+    if prefs.as_object().is_none()
+        || object_get(prefs, "status").and_then(Json::as_str) != Some("observed")
+    {
+        return (vec!["prefs_unavailable_in_snapshot".into()], failures);
+    }
+    let current = match host.run(&[tailscale.to_string(), "debug".into(), "prefs".into()]) {
+        Err(err) => {
+            return (
+                vec!["prefs_unreadable".into()],
+                vec![RollbackFailure {
+                    step: "prefs".into(),
+                    error: err.code,
+                    expected: None,
+                    observed: None,
+                }],
+            );
+        }
+        Ok((code, text)) => parse_prefs(code, &text),
+    };
+    if object_get(&current, "status").and_then(Json::as_str) != Some("observed") {
+        let reason = object_get(&current, "reason")
+            .and_then(Json::as_str)
+            .unwrap_or("prefs_unreadable");
+        return (
+            vec!["prefs_unreadable".into()],
+            vec![RollbackFailure {
+                step: "prefs".into(),
+                error: reason.to_string(),
+                expected: None,
+                observed: None,
+            }],
+        );
+    }
+    if exits_match(prefs, &current) {
+        let (want_id, want_ip) = exit_identity(prefs);
+        steps.push(
+            if want_id.is_some() || want_ip.is_some() {
+                "exit_node_already_set"
+            } else {
+                "exit_node_was_empty"
+            }
+            .to_string(),
+        );
+    } else {
+        let (want_id, want_ip) = exit_identity(prefs);
+        let argv = if want_id.is_none() && want_ip.is_none() {
+            exit_set_argv(tailscale, "")
+        } else if let Some(ip) = want_ip.clone() {
+            if cli_exit_token_allowed(&ip) {
+                exit_set_argv(tailscale, &ip)
+            } else {
+                None
+            }
+        } else if let Some(cli) = exit_node_cli {
+            if cli_exit_token_allowed(cli) && Some(cli) != want_id.as_deref() {
+                exit_set_argv(tailscale, cli)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(argv) = argv {
+            apply_mutation(
+                host,
+                &argv,
+                &mut steps,
+                &mut failures,
+                "exit_node_restored",
+                "exit_node:failed",
+            );
+        } else {
+            steps.push("exit_node_unrestorable".into());
+        }
+    }
+    let want_dns = object_get(prefs, "CorpDNS").and_then(json_bool);
+    let have_dns = object_get(&current, "CorpDNS").and_then(json_bool);
+    if let Some(want_dns) = want_dns {
+        if Some(want_dns) != have_dns {
+            let flag = if want_dns {
+                "--accept-dns=true"
+            } else {
+                "--accept-dns=false"
+            };
+            apply_mutation(
+                host,
+                &[tailscale.to_string(), "set".into(), flag.into()],
+                &mut steps,
+                &mut failures,
+                "accept_dns_restored",
+                "accept_dns:failed",
+            );
+        } else {
+            steps.push("accept_dns_unchanged".into());
+        }
+    } else {
+        steps.push("accept_dns_unchanged".into());
+    }
+    let want_lan = object_get(prefs, "ExitNodeAllowLANAccess").and_then(json_bool);
+    let have_lan = object_get(&current, "ExitNodeAllowLANAccess").and_then(json_bool);
+    if let Some(want_lan) = want_lan {
+        if Some(want_lan) != have_lan {
+            let flag = if want_lan {
+                "--exit-node-allow-lan-access=true"
+            } else {
+                "--exit-node-allow-lan-access=false"
+            };
+            apply_mutation(
+                host,
+                &[tailscale.to_string(), "set".into(), flag.into()],
+                &mut steps,
+                &mut failures,
+                "allow_lan_restored",
+                "allow_lan:failed",
+            );
+        } else {
+            steps.push("allow_lan_unchanged".into());
+        }
+    } else {
+        steps.push("allow_lan_unchanged".into());
+    }
+    (steps, failures)
+}
+
+fn json_string_list(value: &Json) -> Option<Vec<String>> {
+    let items = value.as_array()?;
+    let mut out = Vec::new();
+    for item in items {
+        out.push(item.as_str()?.to_string());
+    }
+    Some(out)
+}
+
+fn restore_service_dns(services: &[Json], host: &mut dyn Host) -> Vec<String> {
+    let mut steps = Vec::new();
+    for row in services {
+        let Some(name) = object_get(row, "service").and_then(Json::as_str) else {
+            continue;
+        };
+        let Some(wanted) = object_get(row, "dnsservers").and_then(json_string_list) else {
+            continue;
+        };
+        if !service_name_ok(name) {
+            continue;
+        }
+        let current = match host.run(&[
+            "/usr/sbin/networksetup".into(),
+            "-getdnsservers".into(),
+            name.to_string(),
+        ]) {
+            Err(_) => {
+                steps.push(format!("{name}:failed"));
+                continue;
+            }
+            Ok((code, text)) => {
+                if code != 0 {
+                    None
+                } else {
+                    parse_dnsservers(&text)
+                }
+            }
+        };
+        if current.as_ref() == Some(&wanted) {
+            steps.push(format!("{name}:unchanged"));
+            continue;
+        }
+        let mut argv = vec![
+            "/usr/sbin/networksetup".to_string(),
+            "-setdnsservers".into(),
+            name.to_string(),
+        ];
+        if wanted.is_empty() {
+            argv.push("Empty".into());
+        } else {
+            argv.extend(wanted);
+        }
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if !mutating_allowlisted(&refs, None) {
+            steps.push(format!("{name}:failed"));
+            continue;
+        }
+        if host.mutate(&argv).is_err() {
+            steps.push(format!("{name}:failed"));
+        } else {
+            steps.push(format!("{name}:restored"));
+        }
+    }
+    steps
+}
+
+fn resolvers_from_json(rows: &[Json]) -> Vec<super::dns::Resolver> {
+    let mut out = Vec::new();
+    for row in rows {
+        let scope = object_get(row, "scope")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string();
+        let nameservers = object_get(row, "nameservers")
+            .and_then(json_string_list)
+            .unwrap_or_default();
+        out.push(super::dns::Resolver {
+            scope,
+            nameservers,
+            if_index: None,
+        });
+    }
+    out
+}
+
+fn expected_global(snapshot: &Json) -> Option<BTreeSet<String>> {
+    let dns = object_get(snapshot, "dns")?;
+    if object_get(dns, "status").and_then(Json::as_str) != Some("observed") {
+        return None;
+    }
+    if object_get(dns, "scope_classification").and_then(Json::as_str) != Some(SCOPE_CLASSIFICATION)
+    {
+        return None;
+    }
+    let resolvers = object_get(dns, "resolvers")?.as_array()?;
+    Some(global_nameserver_set(&resolvers_from_json(resolvers)))
+}
+
+fn read_global(host: &mut dyn Host) -> Option<BTreeSet<String>> {
+    let (code, text) = host
+        .run(&["/usr/sbin/scutil".into(), "--dns".into()])
+        .ok()?;
+    let parsed: DnsParse = parse_scutil_dns(code, &text);
+    if parsed.status != "observed" {
+        return None;
+    }
+    Some(global_nameserver_set(&parsed.resolvers))
+}
+
+fn publish(values: &BTreeSet<String>) -> Vec<String> {
+    values.iter().cloned().collect()
+}
+
+fn confirm_global(
+    snapshot: &Json,
+    host: &mut dyn Host,
+) -> (&'static str, Option<Vec<String>>, Option<Vec<String>>) {
+    let Some(expected) = expected_global(snapshot) else {
+        return ("unobserved", None, None);
+    };
+    let stop_at = host.now() + RESOLVER_MATCH_SECONDS;
+    loop {
+        let live = read_global(host);
+        if live.as_ref() == Some(&expected) {
+            return (
+                "match",
+                Some(publish(&expected)),
+                live.as_ref().map(publish),
+            );
+        }
+        if host.now() >= stop_at {
+            return (
+                "failed",
+                Some(publish(&expected)),
+                live.as_ref().map(publish),
+            );
+        }
+        host.sleep(1.0);
+    }
+}
+
+fn incomplete(steps: &[String]) -> bool {
+    if steps.iter().any(|step| {
+        step == "prefs_unreadable"
+            || step == "prefs_unavailable_in_snapshot"
+            || step == "exit_node_unrestorable"
+    }) {
+        return true;
+    }
+    steps.iter().any(|step| step.ends_with(":failed"))
+}
+
+pub fn rollback(
+    state_dir: &Path,
+    host: &mut dyn Host,
+    tailscale: &str,
+) -> Result<RollbackReport, TakeoverError> {
+    let state = if state_dir.is_absolute() {
+        state_dir.to_path_buf()
+    } else {
+        return Err(TakeoverError::new("unsafe_path_component"));
+    };
+    let meta = fs::symlink_metadata(&state).map_err(|_| TakeoverError::new("path_unusable"))?;
+    if meta.file_type().is_symlink() {
+        return Err(TakeoverError::new("state_dir_symlink"));
+    }
+    assert_private_ancestors(&state, &RealFs, default_aliases())?;
+    let pinned = read_pin(&state)?;
+    let chosen = select_snapshot(&state, pinned.as_deref())?;
+    let snapshot = load_snapshot(&chosen)?;
+    let snapshot_name = chosen
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_string();
+    let _lock = lock_state(&state)?;
+    let _ = fs::write(state.join(ENGAGED_FILE), format!("{snapshot_name}\n"));
+    let mut steps = vec![stop_owned_mihomo(&state, host)];
+    let clean = scutil_has_no_198_18(host);
+    steps.push(
+        if clean {
+            "scutil_198_18_clear"
+        } else {
+            "scutil_198_18_leftover"
+        }
+        .to_string(),
+    );
+    if !clean {
+        return Ok(RollbackReport {
+            result: "rollback_blocked_dirty_dns".into(),
+            steps,
+            snapshot: snapshot_name,
+            failures: Vec::new(),
+        });
+    }
+    let tail = object_get(&snapshot, "tailscale")
+        .cloned()
+        .unwrap_or(Json::Object(Vec::new()));
+    let prefs = object_get(&tail, "prefs").cloned().unwrap_or(Json::Null);
+    let exit_node_cli = object_get(&tail, "exit_node_cli").and_then(Json::as_str);
+    let (restored, mut failures) = restore_tailscale(&prefs, tailscale, host, exit_node_cli);
+    steps.extend(restored);
+    let services = object_get(&snapshot, "dns")
+        .and_then(|dns| object_get(dns, "services"))
+        .and_then(Json::as_array)
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    steps.extend(restore_service_dns(&services, host));
+    let (confirmed, expected, observed) = confirm_global(&snapshot, host);
+    if confirmed == "match" {
+        steps.push("global_resolvers_match".into());
+    } else if confirmed == "failed" {
+        steps.push("global_resolvers:failed".into());
+        let error = if observed.is_none() {
+            "global_resolvers_unreadable"
+        } else {
+            "global_resolvers_mismatch"
+        };
+        failures.push(RollbackFailure {
+            step: "global_resolvers".into(),
+            error: error.into(),
+            expected,
+            observed,
+        });
+    }
+    let result = if incomplete(&steps) {
+        "rollback_incomplete"
+    } else {
+        "rollback_restored"
+    };
+    Ok(RollbackReport {
+        result: result.into(),
+        steps,
+        snapshot: snapshot_name,
+        failures,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macos::phase::{Supervisor, PHASE_ACTIVE, PHASE_NEEDS_ROLLBACK};
+
+    struct Table {
+        clock: f64,
+        dns: String,
+        prefs: String,
+        servers: String,
+        mutations: Vec<Vec<String>>,
+        signals: Vec<i32>,
+    }
+
+    impl Host for Table {
+        fn run(&mut self, argv: &[String]) -> Result<(i32, String), TakeoverError> {
+            match argv {
+                [cmd, flag] if cmd == "/usr/sbin/scutil" && flag == "--dns" => {
+                    Ok((0, self.dns.clone()))
+                }
+                [cmd, verb, noun]
+                    if verb == "debug" && noun == "prefs" && cmd.ends_with("/tailscale") =>
+                {
+                    Ok((0, self.prefs.clone()))
+                }
+                [cmd, flag, _] if cmd == "/usr/sbin/networksetup" && flag == "-getdnsservers" => {
+                    Ok((0, self.servers.clone()))
+                }
+                _ => Err(TakeoverError::new("tool_missing")),
+            }
+        }
+
+        fn mutate(&mut self, argv: &[String]) -> Result<(), TakeoverError> {
+            self.mutations.push(argv.to_vec());
+            Ok(())
+        }
+
+        fn sleep(&mut self, seconds: f64) {
+            self.clock += seconds;
+        }
+
+        fn now(&self) -> f64 {
+            self.clock
+        }
+    }
+
+    fn write_snapshot(state: &Path, body: &str) {
+        fs::write(state.join("pre-start-20261117T000000Z.json"), body).unwrap();
+    }
+
+    const DIRTY: &str = "resolver #1\n  nameserver[0] : 198.18.0.2\n";
+    const TS: &str = "/usr/local/bin/tailscale";
+
+    #[test]
+    fn dirty_dns_blocks_exit_node_changes_and_the_next_start() {
+        let dir = std::env::temp_dir().join(format!(
+            "nmd-rollback-dirty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+        fs::set_permissions(&dir, perms).unwrap();
+        write_snapshot(
+            &dir,
+            r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"nodekey:abc","ExitNodeIP":"100.64.0.2","CorpDNS":false,"ExitNodeAllowLANAccess":true}},"dns":{"services":[{"service":"Wi-Fi","dnsservers":["192.0.2.53"]}]}}"#,
+        );
+        let mut table = Table {
+            clock: 0.0,
+            dns: DIRTY.into(),
+            prefs:
+                r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true,"ExitNodeAllowLANAccess":false}"#
+                    .into(),
+            servers: "There aren't any DNS Servers set on Wi-Fi.\n".into(),
+            mutations: Vec::new(),
+            signals: Vec::new(),
+        };
+        let report = rollback(&dir, &mut table, TS).unwrap();
+        assert_eq!(report.result, "rollback_blocked_dirty_dns");
+        assert!(table.mutations.is_empty());
+        assert!(table.signals.is_empty());
+        assert!(report
+            .steps
+            .iter()
+            .any(|step| step == "scutil_198_18_leftover"));
+        let mut supervisor = Supervisor::new(PHASE_ACTIVE);
+        supervisor.finish("critical_failures", &report.result);
+        assert_eq!(supervisor.phase, PHASE_NEEDS_ROLLBACK);
+        let mut mutated = false;
+        assert_eq!(
+            supervisor.start(&mut || mutated = true).unwrap_err(),
+            "rollback_pending"
+        );
+        assert!(!mutated);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolver_mismatch_stays_incomplete_and_blocks_the_next_start() {
+        let dir = std::env::temp_dir().join(format!(
+            "nmd-rollback-resolvers-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+        fs::set_permissions(&dir, perms).unwrap();
+        write_snapshot(
+            &dir,
+            r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"","CorpDNS":true,"ExitNodeAllowLANAccess":false}},"dns":{"status":"observed","scope_classification":"section_and_flag","services":[{"service":"Wi-Fi","dnsservers":["192.0.2.53"]}],"resolvers":[{"scope":"global","nameservers":["100.100.100.100"],"if_index":14}]}}"#,
+        );
+        let live = "\
+DNS configuration\n\
+resolver #1\n\
+  nameserver[0] : 192.168.1.1\n\
+  if_index : 11 (en0)\n\
+";
+        let mut table = Table {
+            clock: 0.0,
+            dns: live.into(),
+            prefs: r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true,"ExitNodeAllowLANAccess":false,"RouteAll":false,"WantRunning":true}"#.into(),
+            servers: "192.0.2.53\n".into(),
+            mutations: Vec::new(),
+            signals: Vec::new(),
+        };
+        let report = rollback(&dir, &mut table, TS).unwrap();
+        assert_eq!(report.result, "rollback_incomplete");
+        assert!(report
+            .steps
+            .iter()
+            .any(|step| step == "global_resolvers:failed"));
+        assert!(table.mutations.is_empty(), "{:?}", table.mutations);
+        let failure = report
+            .failures
+            .iter()
+            .find(|item| item.step == "global_resolvers")
+            .unwrap();
+        assert_eq!(failure.error, "global_resolvers_mismatch");
+        assert_eq!(
+            failure.expected.as_deref(),
+            Some(["100.100.100.100".to_string()].as_slice())
+        );
+        assert_eq!(
+            failure.observed.as_deref(),
+            Some(["192.168.1.1".to_string()].as_slice())
+        );
+        let mut supervisor = Supervisor::new(PHASE_ACTIVE);
+        supervisor.finish("critical_failures", &report.result);
+        assert_eq!(supervisor.phase, PHASE_NEEDS_ROLLBACK);
+        let mut mutated = false;
+        assert_eq!(
+            supervisor.start(&mut || mutated = true).unwrap_err(),
+            "rollback_pending"
+        );
+        assert!(!mutated);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_prefs_do_not_clear_the_live_exit_node() {
+        let dir = std::env::temp_dir().join(format!(
+            "nmd-rollback-prefs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+        fs::set_permissions(&dir, perms).unwrap();
+        write_snapshot(
+            &dir,
+            r#"{"schema_version":1,"tailscale":{"prefs":{"status":"unavailable","reason":"invalid_json"}},"dns":{"services":[{"service":"Wi-Fi","dnsservers":["192.0.2.53"]}]}}"#,
+        );
+        let mut table = Table {
+            clock: 0.0,
+            dns: "resolver #1\n  nameserver[0] : 192.0.2.53\n".into(),
+            prefs: r#"{"ExitNodeID":"nodekey:abc","ExitNodeIP":"100.64.0.2"}"#.into(),
+            servers: "There aren't any DNS Servers set on Wi-Fi.\n".into(),
+            mutations: Vec::new(),
+            signals: Vec::new(),
+        };
+        let report = rollback(&dir, &mut table, TS).unwrap();
+        assert_eq!(report.result, "rollback_incomplete");
+        assert!(report
+            .steps
+            .iter()
+            .any(|step| step == "prefs_unavailable_in_snapshot"));
+        assert!(table
+            .mutations
+            .iter()
+            .all(|argv| argv.first().map(String::as_str) != Some(TS)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nodekey_is_not_written_when_no_cli_token_exists() {
+        let dir = std::env::temp_dir().join(format!(
+            "nmd-rollback-nodekey-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+        fs::set_permissions(&dir, perms).unwrap();
+        write_snapshot(
+            &dir,
+            r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"nodekey:abc","ExitNodeIP":null,"CorpDNS":true,"ExitNodeAllowLANAccess":false},"exit_node_cli":"nodekey:abc"},"dns":{"services":[]}}"#,
+        );
+        let mut table = Table {
+            clock: 0.0,
+            dns: "resolver #1\n  nameserver[0] : 192.0.2.53\n".into(),
+            prefs:
+                r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true,"ExitNodeAllowLANAccess":false}"#
+                    .into(),
+            servers: "".into(),
+            mutations: Vec::new(),
+            signals: Vec::new(),
+        };
+        let report = rollback(&dir, &mut table, TS).unwrap();
+        assert!(report
+            .steps
+            .iter()
+            .any(|step| step == "exit_node_unrestorable"));
+        assert!(table.mutations.iter().all(|argv| {
+            !argv
+                .iter()
+                .any(|item| item.contains("nodekey:") || item.contains("auto:any"))
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
