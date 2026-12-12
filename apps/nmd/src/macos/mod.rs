@@ -6,6 +6,16 @@
 //! operator step when this rollback cannot restore the network.
 
 mod allow;
+
+/// A macOS path is absolute when it starts with `/`.
+///
+/// `Path::is_absolute` follows the host: on Windows a leading slash is only
+/// a root, so the same plist and allowlist strings would be rejected in CI.
+pub(crate) fn mac_absolute(path: &std::path::Path) -> bool {
+    path.as_os_str()
+        .to_str()
+        .is_some_and(|text| text.starts_with('/'))
+}
 mod dns;
 #[cfg(unix)]
 mod installed;

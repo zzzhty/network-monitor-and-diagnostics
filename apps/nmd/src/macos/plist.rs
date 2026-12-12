@@ -81,7 +81,7 @@ fn require_launch_target(binary: &Path) -> Result<(), &'static str> {
 }
 
 fn require_home(home: &Path) -> Result<(), &'static str> {
-    if !home.is_absolute() || is_checkout_build(home) {
+    if !super::mac_absolute(home) || is_checkout_build(home) {
         return Err(if is_checkout_build(home) {
             "checkout_binary_refused"
         } else {
@@ -92,7 +92,7 @@ fn require_home(home: &Path) -> Result<(), &'static str> {
 }
 
 fn require_absolute(path: &Path) -> Result<(), &'static str> {
-    if path.is_absolute() && !is_checkout_build(path) {
+    if super::mac_absolute(path) && !is_checkout_build(path) {
         Ok(())
     } else if is_checkout_build(path) {
         Err("checkout_binary_refused")

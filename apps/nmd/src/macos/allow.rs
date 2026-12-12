@@ -120,7 +120,7 @@ fn config_inside_workdir(work: &str, flag: &str, config: &str) -> bool {
     }
     let work = std::path::Path::new(work);
     let config = std::path::Path::new(config);
-    if !work.is_absolute() || !config.is_absolute() {
+    if !super::mac_absolute(work) || !super::mac_absolute(config) {
         return false;
     }
     let has_dot = |path: &std::path::Path| {
