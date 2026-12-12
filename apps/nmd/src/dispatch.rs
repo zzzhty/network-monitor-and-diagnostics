@@ -12,6 +12,7 @@
 //! when argparse would. Unix delegation is the `python3 -c` trampoline.
 //! Windows delegation from `nmd.ps1` uses `NMD_PYTHON` when
 //! `NMD_REQUIRE_SAFE_PYTHON=1` and does not search `PATH`.
+//! Socket probes and the Python bridge use that same choice.
 
 use crate::capabilities::{capabilities_json, host_platform};
 use crate::checkout::{canonical, find_checkout};
@@ -327,6 +328,47 @@ fn choose_windows_python(nmd_python: Option<&OsStr>, require_safe: bool) -> Wind
     WindowsPython::Program(value.to_os_string())
 }
 
+/// Interpreter selection shared by Windows delegation, socket probes, and the
+/// Python bridge.
+///
+/// `Selected` is an absolute `NMD_PYTHON` that passed the block list.
+/// `Default` means the variable is unset and safe mode is off, so callers
+/// keep their historical PATH lookup. `Refuse` means safe mode is on without
+/// an acceptable interpreter, or `NMD_PYTHON` was set but blocked or relative:
+/// do not search PATH. A PATH search can start at a uv launcher Smart App
+/// Control blocks, or miss an interpreter `Find-NmdPython` found outside PATH.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WindowsPythonChoice {
+    Selected(OsString),
+    Default,
+    Refuse,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_python_choice(
+    nmd_python: Option<&OsStr>,
+    require_safe: bool,
+) -> WindowsPythonChoice {
+    match choose_windows_python(nmd_python, require_safe) {
+        WindowsPython::Program(program) if windows_absolute(&program) => {
+            WindowsPythonChoice::Selected(program)
+        }
+        WindowsPython::Program(_) => WindowsPythonChoice::Default,
+        WindowsPython::Missing | WindowsPython::Blocked | WindowsPython::Relative => {
+            WindowsPythonChoice::Refuse
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn current_windows_python_choice() -> WindowsPythonChoice {
+    let require_safe =
+        std::env::var_os("NMD_REQUIRE_SAFE_PYTHON").is_some_and(|value| value == OsStr::new("1"));
+    let configured = std::env::var_os("NMD_PYTHON");
+    windows_python_choice(configured.as_deref(), require_safe)
+}
+
 #[cfg(any(windows, test))]
 fn windows_absolute(path: &OsStr) -> bool {
     let text = path.to_string_lossy();
@@ -347,7 +389,7 @@ fn windows_absolute(path: &OsStr) -> bool {
 /// Separators are both `\` and `/` so a Windows path is judged the same on
 /// the Linux and macOS test hosts.
 #[cfg(any(windows, test))]
-fn blocked_python_reason(path: &OsStr) -> Option<&'static str> {
+pub(crate) fn blocked_python_reason(path: &OsStr) -> Option<&'static str> {
     let text = path.to_string_lossy();
     if text.contains('\0') {
         return Some("unsafe_path");
@@ -996,6 +1038,48 @@ mod tests {
         }
         assert!(
             blocked_python_reason(OsStr::new(r"D:\repo\apps\nmd\target\release\nmd.exe")).is_none()
+        );
+    }
+
+    #[test]
+    fn windows_python_choice_matches_delegation_rules() {
+        use super::{windows_python_choice, WindowsPythonChoice};
+        assert_eq!(
+            windows_python_choice(None, false),
+            WindowsPythonChoice::Default
+        );
+        assert_eq!(
+            windows_python_choice(None, true),
+            WindowsPythonChoice::Refuse
+        );
+        assert_eq!(
+            windows_python_choice(Some(OsStr::new("")), true),
+            WindowsPythonChoice::Refuse
+        );
+        assert_eq!(
+            windows_python_choice(Some(OsStr::new(r"C:\Users\a\.local\bin\python.exe")), true),
+            WindowsPythonChoice::Refuse
+        );
+        assert_eq!(
+            windows_python_choice(
+                Some(OsStr::new(
+                    r"C:\Users\a\AppData\Local\Microsoft\WindowsApps\python.exe"
+                )),
+                false
+            ),
+            WindowsPythonChoice::Refuse
+        );
+        assert_eq!(
+            windows_python_choice(Some(OsStr::new(r"python.exe")), false),
+            WindowsPythonChoice::Refuse
+        );
+        assert_eq!(
+            windows_python_choice(Some(OsStr::new(r"C:\Python\python.exe")), true),
+            WindowsPythonChoice::Selected(OsString::from(r"C:\Python\python.exe"))
+        );
+        assert_eq!(
+            windows_python_choice(Some(OsStr::new(r"\\server\share\python.exe")), false),
+            WindowsPythonChoice::Selected(OsString::from(r"\\server\share\python.exe"))
         );
     }
 

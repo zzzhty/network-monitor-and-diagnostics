@@ -10,7 +10,7 @@
 
 `sudo nmd …` 的 euid 是 0。shell 不执行 `apps/nmd/target/{debug,release}/nmd`，因此也不会以 root 执行用户拥有、组可写、他人可写或符号链接的检出二进制。非 root 仍执行自己构建的、模式合格的那四个文件。系统安装对这四个路径的 root 属主、父目录可写性和符号链接检查仍在 `scripts/install_scope.py` 与 `apps/nmd/src/scope_install.rs`，本阶段不放宽。
 
-Windows 源码入口是 `nmd.cmd` → `nmd.ps1`。合格的 `apps\nmd\target\release\nmd.exe`（否则 debug）存在时启动那份文件，并设置 `NMD_REQUIRE_SAFE_PYTHON=1`。合格指普通文件、不是重解析点，且不落在 `Find-NmdPython` 已经拒绝的 `.local\bin`、`WindowsApps` 或 uv venv 跳板路径。能找到安全解释器时把它的 `sys.executable` 写入 `NMD_PYTHON`。二进制在 Windows 上委托时只用这个绝对路径，不再从 `PATH` 拿 `python3`。没有安全解释器时，委托直接失败，不启动被拦的跳板；不需要 Python 的原生命令仍然运行。没有合格 `nmd.exe` 时，入口仍是 `Find-NmdPython` 加 `scripts\manager.py`。
+Windows 源码入口是 `nmd.cmd` → `nmd.ps1`。合格的 `apps\nmd\target\release\nmd.exe`（否则 debug）存在时启动那份文件，并设置 `NMD_REQUIRE_SAFE_PYTHON=1`。合格指普通文件、不是重解析点，且不落在 `Find-NmdPython` 已经拒绝的 `.local\bin`、`WindowsApps` 或 uv venv 跳板路径。能找到安全解释器时把它的 `sys.executable` 写入 `NMD_PYTHON`。二进制在 Windows 上委托、DNS/TCP 探测和面板桥接都只用这个选择：合格的绝对路径就用它。`NMD_REQUIRE_SAFE_PYTHON=1` 且没有合格解释器时，这三处都不搜索 `PATH`。没有打开安全模式时，探测和桥接的 `PATH` 查找仍会跳过 `.local\bin`、`WindowsApps` 和 uv venv 的 `Scripts\python.exe`。没有安全解释器时，委托直接失败，不启动被拦的跳板；不需要 Python 的原生命令仍然运行。没有合格 `nmd.exe` 时，入口仍是 `Find-NmdPython` 加 `scripts\manager.py`。
 
 `scripts/manager.py` 仍是委托后的分发。Linux 上二进制对 `apply` 仍执行 `local-setup.sh`，由它做 mihomo、DNS 和 systemd 的变更。采集循环和回环面板由二进制提供；对应的 Python 模块留在树上。
 
@@ -108,7 +108,7 @@ Windows 的 `nmd.ps1` 不改。VPS 的 shell `nmd` 不改。桌面壳不改。
 已经切换的默认路径：
 
 - Unix `nmd` 的默认动作是一行 `exec`。`nmd_may_exec_checkout_binary` 在 `exec` 前要求 euid 不是 0，并且路径正好是上面四个检出产物之一，同时通过原来的普通文件、可执行、非符号链接、组和其他人不可写检查。root、未知 uid 和不安全文件仍走 `python3 -c` 小程序。系统安装的属主、可写性和符号链接检查没有放宽，前门名单也没有加长。
-- `nmd.ps1` 先找 `apps\nmd\target\release\nmd.exe`，再找 debug。拒绝重解析点，并套用与 `Find-NmdPython` 相同的 `.local\bin`、`WindowsApps`、uv venv 拒绝。找到二进制时设置 `NMD_REQUIRE_SAFE_PYTHON=1`，并把可选的安全解释器写入 `NMD_PYTHON`。Windows 上的委托只用这个绝对路径；没有安全解释器时委托退出，不从 `PATH` 启动解释器。没有合格 `nmd.exe` 时，仍调用 `Find-NmdPython` 和 `scripts\manager.py`。
+- `nmd.ps1` 先找 `apps\nmd\target\release\nmd.exe`，再找 debug。拒绝重解析点，并套用与 `Find-NmdPython` 相同的 `.local\bin`、`WindowsApps`、uv venv 拒绝。找到二进制时设置 `NMD_REQUIRE_SAFE_PYTHON=1`，并把可选的安全解释器写入 `NMD_PYTHON`。Windows 上的委托、`monitor run` 的 DNS/TCP 探测和 `gui` 的 Python 桥接共用这个选择。合格的绝对路径就用它。没有合格解释器时这三处都退出或返回不可用，不从 `PATH` 启动解释器。直接运行 `nmd.exe` 且没有这两个变量时，探测和桥接仍会查 `PATH`，但跳过 `.local\bin`、`WindowsApps` 和 uv venv 的 `Scripts\python.exe`。没有合格 `nmd.exe` 时，仍调用 `Find-NmdPython` 和 `scripts\manager.py`。
 - Unix 委托仍是原来的 `python3 -c` 然后 `os.execv(sys.executable, …)`。不改成直接 `exec python3 scripts/manager.py`，以免 uv 的符号链接和接管重入不一致。二进制在 Windows 上仍等待子进程并传回退出码。Windows 文本输出仍是 CRLF，Unix 仍是 LF。
 
 仍由 Python 执行，所以这些文件留着：
