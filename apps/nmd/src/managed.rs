@@ -31,6 +31,52 @@ pub fn version_for(root: &Path, platform: &str) -> Result<String, Fail> {
     git_rev_parse_head(&root)
 }
 
+pub fn home_matches(root: &Path) -> Result<bool, Fail> {
+    managed_home(&canonical(root), Channel::Diag)
+}
+
+pub fn linux_scope(root: &Path) -> Result<String, Fail> {
+    scope_of(&canonical(root), Channel::Diag, "linux")
+}
+
+pub fn require_monitor_uid() -> Result<(), Fail> {
+    linux_monitor_uid()
+}
+
+pub fn read_setting(root: &Path, key: &str) -> Result<String, Fail> {
+    git_config_get(&canonical(root), key, Channel::Diag)
+}
+
+pub fn checkout_owner_is_caller(root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(meta) = fs::metadata(root) else {
+            return false;
+        };
+        use std::os::unix::fs::MetadataExt;
+        crate::output::current_euid() == Some(meta.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        false
+    }
+}
+
+pub fn pkexec_ready() -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(path) = std::ffi::CString::new("/usr/bin/pkexec") else {
+            return false;
+        };
+        unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 pub fn prepare_state_dir(root: &Path) -> Result<PathBuf, Fail> {
     let root = canonical(root);
     let platform = host_platform();
@@ -55,6 +101,21 @@ fn ensure_managed(root: &Path, platform: &str) -> Result<(), Fail> {
     }
     let scope = scope_of(root, Channel::Version, platform)?;
     enforce_owner(root, &scope)
+}
+
+#[cfg(unix)]
+pub(crate) fn require_managed(root: &Path, platform: &str) -> Result<(), Fail> {
+    ensure_managed(root, platform)
+}
+
+#[cfg(unix)]
+pub(crate) fn scope_name(root: &Path, platform: &str) -> Result<String, Fail> {
+    scope_of(root, Channel::Version, platform)
+}
+
+#[cfg(unix)]
+pub(crate) fn recorded_home(root: &Path) -> Result<bool, Fail> {
+    managed_home(root, Channel::Version)
 }
 
 #[cfg(unix)]
@@ -176,11 +237,20 @@ fn file_uid(path: &Path) -> Result<u32, Fail> {
 
 #[cfg(unix)]
 fn trusted_system_checkout(root: &Path) -> Result<(), Fail> {
+    trusted_system_tree(root, true)
+}
+
+/// `ancestors` is false for an update candidate. The worktree lives under a
+/// temporary directory the caller may not own; Python checks only that tree.
+#[cfg(unix)]
+pub(crate) fn trusted_system_tree(root: &Path, ancestors: bool) -> Result<(), Fail> {
     let mut paths = vec![root.to_path_buf()];
-    let mut parent = root.parent();
-    while let Some(path) = parent {
-        paths.push(path.to_path_buf());
-        parent = path.parent();
+    if ancestors {
+        let mut parent = root.parent();
+        while let Some(path) = parent {
+            paths.push(path.to_path_buf());
+            parent = path.parent();
+        }
     }
     walk_children(root, &mut paths)
         .map_err(|err| Fail::Message(crate::output::errno_text(&err, &display_path(root))))?;
@@ -275,7 +345,7 @@ pub fn default_state_dir() -> PathBuf {
     }
 }
 
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(path) = std::env::var_os("USERPROFILE") {

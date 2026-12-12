@@ -88,6 +88,30 @@ pub fn upsert(pairs: &mut Vec<(String, Json)>, key: &str, value: Json) {
     }
 }
 
+pub fn object_get<'a>(value: &'a Json, key: &str) -> Option<&'a Json> {
+    value
+        .as_object()?
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, item)| item)
+}
+
+/// Python `json.dumps(..., sort_keys=True)`: every object’s keys, recursively.
+pub fn sort_keys(value: &Json) -> Json {
+    match value {
+        Json::Array(items) => Json::Array(items.iter().map(sort_keys).collect()),
+        Json::Object(pairs) => {
+            let mut pairs: Vec<_> = pairs
+                .iter()
+                .map(|(key, item)| (key.clone(), sort_keys(item)))
+                .collect();
+            pairs.sort_by(|left, right| left.0.cmp(&right.0));
+            Json::Object(pairs)
+        }
+        other => other.clone(),
+    }
+}
+
 pub fn format_float(value: f64) -> Result<String, ()> {
     if !value.is_finite() {
         return Err(());

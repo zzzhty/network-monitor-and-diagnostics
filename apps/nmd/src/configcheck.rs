@@ -14,6 +14,14 @@ use std::path::Path;
 const LIMIT: usize = 65536;
 
 pub fn load(path: &Path) -> Result<usize, Fail> {
+    validate(&read_config_value(path)?)
+}
+
+pub fn load_normalized(path: &Path) -> Result<Json, Fail> {
+    normalize(&read_config_value(path)?)
+}
+
+fn read_config_value(path: &Path) -> Result<Json, Fail> {
     // Unix can open a directory, and Python's open() then raises IsADirectoryError.
     // Windows open() raises PermissionError, so the OS error is the class to keep.
     #[cfg(unix)]
@@ -37,13 +45,12 @@ pub fn load(path: &Path) -> Result<usize, Fail> {
         return Err(Fail::value("config_too_large"));
     }
     let text = decode_config(&buf[..read])?;
-    let value = match parse_json(&text, true) {
-        Ok(value) => value,
-        Err(ParseError::Duplicate) => return Err(Fail::value("duplicate_config_key")),
-        Err(ParseError::Syntax) => return Err(Fail::diagnostic("JSONDecodeError", "json")),
-        Err(ParseError::Recursion) => return Err(Fail::diagnostic("RecursionError", "json")),
-    };
-    validate(&value)
+    match parse_json(&text, true) {
+        Ok(value) => Ok(value),
+        Err(ParseError::Duplicate) => Err(Fail::value("duplicate_config_key")),
+        Err(ParseError::Syntax) => Err(Fail::diagnostic("JSONDecodeError", "json")),
+        Err(ParseError::Recursion) => Err(Fail::diagnostic("RecursionError", "json")),
+    }
 }
 
 fn io_fail(err: &std::io::Error) -> Fail {
@@ -51,6 +58,15 @@ fn io_fail(err: &std::io::Error) -> Fail {
 }
 
 pub fn validate(value: &Json) -> Result<usize, Fail> {
+    let normalized = normalize(value)?;
+    Ok(crate::jsonutil::object_get(&normalized, "probes")
+        .and_then(Json::as_array)
+        .map(|items| items.len())
+        .unwrap_or(0))
+}
+
+/// `nmd_monitor.validate_config`: defaults filled, probe `path` inserted, addresses canonical.
+pub fn normalize(value: &Json) -> Result<Json, Fail> {
     let pairs = value
         .as_object()
         .ok_or_else(|| Fail::value("invalid_config_keys"))?;
@@ -78,24 +94,12 @@ pub fn validate(value: &Json) -> Result<usize, Fail> {
     let default_retention = Json::Int(168);
     let default_samples = Json::Int(100_000);
     let default_probes = Json::Array(Vec::new());
-    check_range(
-        find(pairs, "interval_seconds").unwrap_or(&default_interval),
-        5.0,
-        3600.0,
-        "invalid_interval_seconds",
-    )?;
-    check_range(
-        find(pairs, "timeout_seconds").unwrap_or(&default_timeout),
-        1.0,
-        30.0,
-        "invalid_timeout_seconds",
-    )?;
-    check_range(
-        find(pairs, "retention_hours").unwrap_or(&default_retention),
-        24.0,
-        720.0,
-        "invalid_retention_hours",
-    )?;
+    let interval = find(pairs, "interval_seconds").unwrap_or(&default_interval);
+    let timeout = find(pairs, "timeout_seconds").unwrap_or(&default_timeout);
+    let retention = find(pairs, "retention_hours").unwrap_or(&default_retention);
+    check_range(interval, 5.0, 3600.0, "invalid_interval_seconds")?;
+    check_range(timeout, 1.0, 30.0, "invalid_timeout_seconds")?;
+    check_range(retention, 24.0, 720.0, "invalid_retention_hours")?;
     let samples = find(pairs, "max_samples").unwrap_or(&default_samples);
     check_range(samples, 100.0, 200_000.0, "invalid_max_samples")?;
     if !matches!(samples, Json::Int(_)) {
@@ -109,12 +113,89 @@ pub fn validate(value: &Json) -> Result<usize, Fail> {
         return Err(Fail::value("invalid_probes"));
     }
     let mut ids = Vec::new();
+    let mut normalized_probes = Vec::new();
     for raw in probes {
-        validate_probe(raw, &mut ids)?;
+        normalized_probes.push(normalize_probe(raw, &mut ids)?);
     }
     let default_macos = Json::Null;
-    validate_macos(find(pairs, "macos_readonly").unwrap_or(&default_macos))?;
-    Ok(probes.len())
+    let macos = normalize_macos(find(pairs, "macos_readonly").unwrap_or(&default_macos))?;
+    Ok(Json::object([
+        ("schema_version", schema.clone()),
+        ("interval_seconds", interval.clone()),
+        ("timeout_seconds", timeout.clone()),
+        ("retention_hours", retention.clone()),
+        ("max_samples", samples.clone()),
+        ("probes", Json::Array(normalized_probes)),
+        ("macos_readonly", macos),
+    ]))
+}
+
+pub fn save(path: &Path, value: &Json) -> Result<Json, Fail> {
+    let config = normalize(value)?;
+    let text =
+        crate::jsonutil::dumps(&config, Some(2)).map_err(|()| Fail::value("invalid_json"))?;
+    let payload = format!("{text}\n");
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    ensure_private_parents(parent)?;
+    let name = path
+        .file_name()
+        .and_then(|item| item.to_str())
+        .unwrap_or("monitor.json");
+    let temporary = parent.join(format!(
+        ".{name}.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let write = (|| {
+        let mut file = std::fs::File::create(&temporary).map_err(|err| io_fail(&err))?;
+        use std::io::Write;
+        file.write_all(payload.as_bytes())
+            .map_err(|err| io_fail(&err))?;
+        file.sync_all().map_err(|err| io_fail(&err))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| io_fail(&err))?;
+        }
+        std::fs::rename(&temporary, path).map_err(|err| io_fail(&err))?;
+        Ok(config)
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    write
+}
+
+fn ensure_private_parents(parent: &Path) -> Result<(), Fail> {
+    if parent.as_os_str().is_empty() || parent.exists() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut current = parent.to_path_buf();
+    while !current.exists() {
+        missing.push(current.clone());
+        let Some(next) = current.parent() else {
+            break;
+        };
+        if next == current {
+            break;
+        }
+        current = next.to_path_buf();
+    }
+    for directory in missing.iter().rev() {
+        std::fs::create_dir(directory).map_err(|err| io_fail(&err))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                .map_err(|err| io_fail(&err))?;
+        }
+    }
+    Ok(())
 }
 
 fn find<'a>(pairs: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
@@ -142,7 +223,7 @@ fn check_range(value: &Json, low: f64, high: f64, code: &str) -> Result<(), Fail
     }
 }
 
-fn validate_probe(raw: &Json, ids: &mut Vec<String>) -> Result<(), Fail> {
+fn normalize_probe(raw: &Json, ids: &mut Vec<String>) -> Result<Json, Fail> {
     let pairs = raw
         .as_object()
         .ok_or_else(|| Fail::value("invalid_probe_keys"))?;
@@ -217,7 +298,15 @@ fn validate_probe(raw: &Json, ids: &mut Vec<String>) -> Result<(), Fail> {
     } else if pairs.iter().any(|(key, _)| key == "proxy") {
         return Err(Fail::value("unexpected_proxy"));
     }
-    Ok(())
+    let has_path = pairs.iter().any(|(key, _)| key == "path");
+    let mut out = Vec::new();
+    if !has_path {
+        out.push(("path".to_string(), Json::String("system".into())));
+    }
+    for (key, value) in pairs {
+        out.push((key.clone(), value.clone()));
+    }
+    Ok(Json::Object(out))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -233,8 +322,14 @@ fn printable(text: &str, max: usize) -> bool {
 }
 
 struct Url {
+    host: String,
     path: String,
     port: Option<u16>,
+}
+
+pub fn tcp_endpoint(target: &str) -> Result<(String, Option<u16>), Fail> {
+    let url = parse_url(&format!("tcp://{target}"), &["tcp"])?;
+    Ok((url.host, url.port))
 }
 
 fn parse_url(value: &str, schemes: &[&str]) -> Result<Url, Fail> {
@@ -261,6 +356,7 @@ fn parse_url(value: &str, schemes: &[&str]) -> Result<Url, Fail> {
         return Err(Fail::value("invalid_url"));
     }
     Ok(Url {
+        host,
         path: path.to_string(),
         port,
     })
@@ -546,9 +642,10 @@ fn parse_port(text: &str) -> Result<Option<u16>, Fail> {
     }
 }
 
-fn validate_macos(value: &Json) -> Result<(), Fail> {
+fn normalize_macos(value: &Json) -> Result<Json, Fail> {
+    let disabled = Json::object([("enabled", Json::Bool(false)), ("vps", Json::Null)]);
     if matches!(value, Json::Null) {
-        return Ok(());
+        return Ok(disabled);
     }
     let pairs = value
         .as_object()
@@ -565,8 +662,9 @@ fn validate_macos(value: &Json) -> Result<(), Fail> {
     }
     let default_vps = Json::Null;
     let vps = find(pairs, "vps").unwrap_or(&default_vps);
+    let enabled = enabled.clone();
     if matches!(vps, Json::Null) {
-        return Ok(());
+        return Ok(Json::object([("enabled", enabled), ("vps", Json::Null)]));
     }
     let vps = vps
         .as_object()
@@ -597,7 +695,26 @@ fn validate_macos(value: &Json) -> Result<(), Fail> {
     if *port == 22 {
         return Err(Fail::value("ssh_port_not_allowed"));
     }
-    Ok(())
+    let port = *port;
+    let host = canonical_ip(host).ok_or_else(|| Fail::value("invalid_macos_readonly"))?;
+    Ok(Json::object([
+        ("enabled", enabled),
+        (
+            "vps",
+            Json::object([("host", Json::String(host)), ("port", Json::Int(port))]),
+        ),
+    ]))
+}
+
+fn canonical_ip(host: &str) -> Option<String> {
+    if !printable(host, 1024) || !python_ip_address(host) {
+        return None;
+    }
+    if let Some((addr, zone)) = host.split_once('%') {
+        let ip: IpAddr = addr.parse().ok()?;
+        return Some(format!("{ip}%{zone}"));
+    }
+    host.parse::<IpAddr>().ok().map(|ip| ip.to_string())
 }
 
 #[cfg(test)]

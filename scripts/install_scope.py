@@ -162,8 +162,9 @@ def _unit_text(root, scope, config_file, state_dir):
              "[Service]", "Type=simple"]
     if scope == "system":
         lines += [f"User={SERVICE_USER}", f"Group={SERVICE_USER}"]
-    command = ["/usr/bin/python3", root / "scripts/observability.py", "monitor", "run",
-               "--config", config_file, "--state-dir", state_dir]
+    # The shell front door, not target/*/nmd. install.sh does not cargo-build;
+    # with no acceptable artifact the shell still execs the Python manager.
+    command = [root / "nmd", "monitor", "run", "--config", config_file, "--state-dir", state_dir]
     if scope == "user":
         # Automatic failover runs in the collector; the system-scope service
         # account cannot read a user's private source registry by design.
@@ -198,6 +199,99 @@ def _validate_system_code(root):
     for name in ("observability.py", "nmd_monitor.py"):
         if not (root / "scripts" / name).is_file():
             raise ScopeError(f"缺少监控代码: {name}")
+    _require_root_entrypoint(root)
+    _require_front_door_directories(root)
+    _reject_user_owned_front_door(root)
+
+
+# Same order as nmd_choose_front_door. The service user is not root, so the
+# shell will exec the first acceptable file. It does not check ownership, and
+# the owner of a regular file can chmod that inode executable without write
+# access on the parent. A missing path or a symlink is still accepted.
+# Directories from the install root down to those files are not skipped: the
+# shell follows them, and write access there can plant or replace a binary.
+_FRONT_DOORS = (
+    Path("apps/nmd/target/release/nmd"),
+    Path("apps/nmd/target/release/nmd.exe"),
+    Path("apps/nmd/target/debug/nmd"),
+    Path("apps/nmd/target/debug/nmd.exe"),
+)
+
+
+def _reject_user_owned_front_door(root):
+    """Reject a non-root regular file even when the shell would skip it today.
+
+    Mode bits are not a barrier: the owner can chmod the same inode to be
+    executable without write access on the parent directory. A missing path
+    stays absent, and a symlink is skipped by the shell; replacing either
+    requires write access on a directory that must already be root-owned.
+    """
+    for relative in _FRONT_DOORS:
+        path = root / relative
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ScopeError(f"system 前门文件无法检查: {path}") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            continue
+        if info.st_uid != 0:
+            raise ScopeError(f"system 服务会执行非 root 拥有的二进制: {path}")
+
+
+def _require_front_door_directories(root):
+    """Refuse a front-door path a non-root user can still fill in later.
+
+    The service account execs the first acceptable file under ``_FRONT_DOORS``.
+    A missing file is not safe when that account, or anyone else, can create
+    the missing directories or replace a binary already there. Each existing
+    component from the install root down to a candidate must be a real
+    directory owned by root and not group- or other-writable. An intermediate
+    symlink is rejected instead of followed. A missing component stops the
+    walk; its nearest existing parent was already held to the same rule.
+    """
+    _require_real_root_directory(root)
+    for relative in _FRONT_DOORS:
+        current = root
+        for part in relative.parts[:-1]:
+            child = current / part
+            try:
+                info = child.lstat()
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                raise ScopeError(f"system 前门目录无法检查: {child}") from exc
+            _require_real_root_directory(child, info)
+            current = child
+
+
+def _require_real_root_directory(path, info=None):
+    if info is None:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            raise ScopeError(f"system 前门目录不存在: {path}") from None
+        except OSError as exc:
+            raise ScopeError(f"system 前门目录无法检查: {path}") from exc
+    # lstat, not stat. The shell follows an intermediate symlink, so the
+    # target would skip this chain and can be a directory the user controls.
+    if stat.S_ISLNK(info.st_mode):
+        raise ScopeError(f"system 前门路径不能是符号链接: {path}")
+    if not stat.S_ISDIR(info.st_mode):
+        raise ScopeError(f"system 前门路径必须是真实目录: {path}")
+    if info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o022:
+        raise ScopeError(f"system 前门目录必须由 root 拥有且不可由其他用户写入: {path}")
+
+
+def _require_root_entrypoint(root):
+    path = root / "nmd"
+    if path.is_symlink() or not path.is_file():
+        raise ScopeError("缺少监控入口: nmd")
+    info = path.stat()
+    mode = stat.S_IMODE(info.st_mode)
+    if info.st_uid != 0 or mode & 0o022 or not (mode & stat.S_IXOTH):
+        raise ScopeError(f"system 入口必须由 root 拥有、可执行且不可由其他用户写入: {path}")
 
 
 def _ensure_system_account():
@@ -351,6 +445,7 @@ def install_monitor(root, scope, config_dir, state_dir):
         _service_access(state_dir, uid, gid, directory=True)
         for name in ("observability.py", "nmd_monitor.py"):
             _service_access(root / "scripts" / name, uid, gid)
+        _service_access(root / "nmd", uid, gid)
         if config_file.exists():
             _service_access(config_file, uid, gid)
     else:

@@ -242,6 +242,47 @@ class ShimPolicyTests(unittest.TestCase):
             self.assertEqual(delegated.stdout, real.stdout)
             self.assertEqual(delegated.stderr, real.stderr)
 
+    def test_linux_lifecycle_front_door_matches_python_without_calling_it(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("phase 4 lifecycle is native on Linux only")
+        self.assert_non_root()
+        binary = ROOT / "apps/nmd/target/debug/nmd"
+        release = ROOT / "apps/nmd/target/release/nmd"
+        if not binary.is_file() or binary.is_symlink():
+            self.skipTest("debug front door is not built")
+        if binary.stat().st_mode & 0o022:
+            self.fail("built front door is writable by group or others")
+        if release.exists() and (release.is_symlink() or release.stat().st_mode & 0o022):
+            self.fail("release front door is present but not an acceptable binary")
+        home = _run(["git", "-C", str(ROOT), "config", "--get", "nmd.home"])
+        if home.returncode == 0 and Path(home.stdout.strip()).resolve() == ROOT.resolve():
+            self.skipTest("checkout is a managed install")
+        commands = [
+            ["apply"],
+            ["refresh"],
+            ["update"],
+            ["update", "--check"],
+            ["install"],
+            ["monitor", "install"],
+            ["adopt", "--user"],
+            ["bootstrap", "--system"],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            capture = Path(tmp) / "called"
+            python = Path(tmp) / "python3"
+            _write(python, "#!/bin/sh\necho called > \"$NMD_TEST_CAPTURE\"\nexit 42\n")
+            env = os.environ.copy()
+            env["PATH"] = tmp + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
+            env["NMD_TEST_CAPTURE"] = str(capture)
+            for args in commands:
+                capture.unlink(missing_ok=True)
+                native = _run([str(NMD), *args], env=env)
+                self.assertFalse(capture.exists(), args)
+                real = _run([sys.executable, str(ROOT / "scripts/manager.py"), *args])
+                self.assertEqual(native.returncode, real.returncode, (args, native.stderr, real.stderr))
+                self.assertEqual(native.stdout, real.stdout, args)
+                self.assertEqual(native.stderr, real.stderr, args)
+
 
 def _which(name):
     for directory in os.environ.get("PATH", "").split(os.pathsep):

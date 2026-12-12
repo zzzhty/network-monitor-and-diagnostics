@@ -666,12 +666,18 @@ class NMDEntryTests(unittest.TestCase):
     def test_service_example_invokes_real_cli_dispatcher(self):
         text = (ROOT / 'systemd/nmd-monitor.service.example').read_text()
         line = next(line for line in text.splitlines() if line.startswith('ExecStart='))
-        script = line.split()[1].replace('/ABSOLUTE/PATH/TO/REPO', str(ROOT))
-        result = subprocess.run([sys.executable, script, 'monitor', 'run', '--help'],
+        program = line.removeprefix('ExecStart=').split()[0].replace('/ABSOLUTE/PATH/TO/REPO', str(ROOT))
+        result = subprocess.run([program, 'monitor', 'run', '--help'],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('--state-dir', result.stdout)
         self.assertIn('--config', result.stdout)
+        # The previous ExecStart still starts. Phase 3 does not delete Python.
+        python = subprocess.run([sys.executable, str(ROOT / 'scripts/observability.py'),
+                                 'monitor', 'run', '--help'],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(python.returncode, 0, python.stderr)
+        self.assertIn('--state-dir', python.stdout)
 
     def test_only_nmd_source_entrypoint_exists(self):
         self.assertFalse((ROOT / 'mh').exists())

@@ -116,7 +116,7 @@ pub fn shlex_join(args: &[String]) -> String {
         .join(" ")
 }
 
-fn shlex_quote(text: &str) -> String {
+pub(crate) fn shlex_quote(text: &str) -> String {
     if text.is_empty() {
         return "''".to_string();
     }

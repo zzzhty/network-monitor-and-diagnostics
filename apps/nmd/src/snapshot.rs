@@ -55,6 +55,15 @@ pub fn read_snapshot(state_dir: &Path, generated_at: f64, freshness_at: f64) -> 
     read_opened(&opened, generated_at, freshness_at)
 }
 
+pub fn demo_directory(now: f64, platform: &str) -> Result<PathBuf, Fail> {
+    let dir = private_temp()?;
+    if let Err(err) = write_demo(&dir, now, platform) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err);
+    }
+    Ok(dir)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn synthetic_snapshot(now: f64, platform: &str) -> Result<Json, Fail> {
     let dir = private_temp()?;
@@ -278,6 +287,11 @@ fn open_state(path: &Path) -> Result<Option<Opened>, Fail> {
 
 #[cfg(unix)]
 fn open_unix(path: &Path) -> Result<Option<Opened>, Fail> {
+    Ok(open_dir_fd(path, false)?.map(|fd| Opened { fd }))
+}
+
+#[cfg(unix)]
+fn open_dir_fd(path: &Path, create: bool) -> Result<Option<OwnedFd>, Fail> {
     let parts = state_parts(path_parts(path)?)?;
     let root = unsafe {
         libc::open(
@@ -293,13 +307,46 @@ fn open_unix(path: &Path) -> Result<Option<Opened>, Fail> {
     for (index, name) in parts.iter().enumerate().skip(1) {
         let child = match open_child(fd.raw(), name) {
             Ok(child) => child,
+            Err(Walk::Missing) if create => {
+                mkdir_child(fd.raw(), name)?;
+                match open_child(fd.raw(), name) {
+                    Ok(child) => child,
+                    Err(Walk::Missing) => {
+                        return Err(io_fail(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "state directory",
+                        )))
+                    }
+                    Err(Walk::Bad(err)) => return Err(err),
+                }
+            }
             Err(Walk::Missing) => return Ok(None),
             Err(Walk::Bad(err)) => return Err(err),
         };
         fd = OwnedFd(child);
         check_directory(fd.raw(), index + 1 == parts.len())?;
     }
-    Ok(Some(Opened { fd }))
+    Ok(Some(fd))
+}
+
+#[cfg(unix)]
+fn mkdir_child(dir: libc::c_int, name: &std::ffi::OsStr) -> Result<(), Fail> {
+    let c_name =
+        unix_cstring(name).map_err(|()| Fail::value("unsafe_state_directory_component"))?;
+    let rc = unsafe { libc::mkdirat(dir, c_name.as_ptr(), 0o700) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EEXIST) {
+        return Ok(());
+    }
+    Err(match err.raw_os_error() {
+        Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+            Fail::value("symlink_or_invalid_state_directory")
+        }
+        _ => io_fail(err),
+    })
 }
 
 #[cfg(unix)]
@@ -434,6 +481,11 @@ fn norm_abs(link: &Path) -> String {
 
 #[cfg(windows)]
 fn open_windows(path: &Path) -> Result<Option<Opened>, Fail> {
+    open_windows_at(path, false)
+}
+
+#[cfg(windows)]
+fn open_windows_at(path: &Path, create: bool) -> Result<Option<Opened>, Fail> {
     let text = path.to_string_lossy();
     if text.contains('\u{0}')
         || path
@@ -479,6 +531,11 @@ fn open_windows(path: &Path) -> Result<Option<Opened>, Fail> {
         let child = current.join(name);
         let exists = child.symlink_metadata().is_ok();
         if exists {
+            if windows_reparse(&child) || !child.is_dir() {
+                return Err(Fail::value("symlink_or_invalid_state_directory"));
+            }
+        } else if create {
+            fs::create_dir(&child).map_err(io_fail)?;
             if windows_reparse(&child) || !child.is_dir() {
                 return Err(Fail::value("symlink_or_invalid_state_directory"));
             }
@@ -914,6 +971,252 @@ fn sql_fail(err: rusqlite::Error) -> Fail {
         "OperationalError"
     };
     Fail::diagnostic(class, text)
+}
+
+/// Directory plus exclusive `collector.lock`, held until drop.
+///
+/// The guard stays alive while SQLite uses the directory identity path.
+pub struct CollectorGuard {
+    #[cfg(unix)]
+    dir: OwnedFd,
+    #[cfg(unix)]
+    _lock: OwnedFd,
+    #[cfg(windows)]
+    directory: PathBuf,
+    #[cfg(windows)]
+    _lock: fs::File,
+}
+
+impl CollectorGuard {
+    pub fn acquire(path: &Path) -> Result<Self, Fail> {
+        #[cfg(unix)]
+        {
+            let Some(dir) = open_dir_fd(path, true)? else {
+                return Err(io_fail(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "state directory",
+                )));
+            };
+            let lock = lock_collector(dir.raw())?;
+            let guard = Self { dir, _lock: lock };
+            guard.prepare_database()?;
+            Ok(guard)
+        }
+        #[cfg(windows)]
+        {
+            let Some(opened) = open_windows_at(path, true)? else {
+                return Err(io_fail(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "state directory",
+                )));
+            };
+            let lock = lock_collector_windows(&opened.directory)?;
+            let guard = Self {
+                directory: opened.directory,
+                _lock: lock,
+            };
+            guard.prepare_database()?;
+            Ok(guard)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Err(Fail::value("unsupported_platform"))
+        }
+    }
+
+    pub fn database_path(&self) -> Result<PathBuf, Fail> {
+        #[cfg(unix)]
+        {
+            database_file_unix(self.dir.raw())
+        }
+        #[cfg(windows)]
+        {
+            Ok(self.directory.join("monitor.sqlite3"))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(Fail::value("unsupported_platform"))
+        }
+    }
+
+    fn prepare_database(&self) -> Result<(), Fail> {
+        #[cfg(unix)]
+        let opened = Opened {
+            fd: OwnedFd(dup_fd(self.dir.raw())?),
+        };
+        #[cfg(windows)]
+        let opened = Opened {
+            directory: self.directory.clone(),
+        };
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = open_regular(&opened, &format!("monitor.sqlite3{suffix}"))?;
+        }
+        #[cfg(unix)]
+        {
+            touch_regular(self.dir.raw(), "monitor.sqlite3")?;
+        }
+        #[cfg(windows)]
+        {
+            touch_regular_windows(&self.directory, "monitor.sqlite3")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn dup_fd(fd: libc::c_int) -> Result<libc::c_int, Fail> {
+    let duped = unsafe { libc::dup(fd) };
+    if duped < 0 {
+        return Err(io_fail(io::Error::last_os_error()));
+    }
+    Ok(duped)
+}
+
+#[cfg(unix)]
+fn database_file_unix(fd: libc::c_int) -> Result<PathBuf, Fail> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(PathBuf::from(format!("/proc/self/fd/{fd}/monitor.sqlite3")))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(PathBuf::from(vol_database_path(fd)?))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = fd;
+        Err(Fail::value("unsupported_platform"))
+    }
+}
+
+#[cfg(unix)]
+fn lock_collector(dir: libc::c_int) -> Result<OwnedFd, Fail> {
+    let fd = create_checked(dir, "collector.lock")?;
+    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        let _ = unsafe { libc::close(fd) };
+        let blocked = err.raw_os_error() == Some(libc::EAGAIN)
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK);
+        return Err(if blocked {
+            Fail::diagnostic("RuntimeError", "collector_already_running")
+        } else {
+            io_fail(err)
+        });
+    }
+    Ok(OwnedFd(fd))
+}
+
+#[cfg(unix)]
+fn touch_regular(dir: libc::c_int, name: &str) -> Result<(), Fail> {
+    let fd = create_checked(dir, name)?;
+    unsafe { libc::close(fd) };
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_checked(dir: libc::c_int, name: &str) -> Result<libc::c_int, Fail> {
+    let c_name = std::ffi::CString::new(name).map_err(|_| Fail::value("unsafe_state_file"))?;
+    let flags =
+        libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    let fd = unsafe { libc::openat(dir, c_name.as_ptr(), flags, 0o600) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ELOOP) => Fail::value("unsafe_state_file"),
+            _ => io_fail(err),
+        });
+    }
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut info) } != 0 {
+        let err = io_fail(io::Error::last_os_error());
+        let _ = unsafe { libc::close(fd) };
+        return Err(err);
+    }
+    let me = unsafe { libc::getuid() };
+    if !is_regular(info.st_mode) || info.st_nlink != 1 {
+        let _ = unsafe { libc::close(fd) };
+        return Err(Fail::value("unsafe_state_file"));
+    }
+    if info.st_uid != me || info.st_mode & 0o077 != 0 {
+        let _ = unsafe { libc::close(fd) };
+        return Err(Fail::value("state_file_must_be_owner_private"));
+    }
+    Ok(fd)
+}
+
+#[cfg(windows)]
+fn lock_collector_windows(dir: &Path) -> Result<fs::File, Fail> {
+    let path = dir.join("collector.lock");
+    if windows_reparse(&path) {
+        return Err(Fail::value("unsafe_state_file"));
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(io_fail)?;
+    use std::io::Write;
+    if file.metadata().map_err(io_fail)?.len() < 1 {
+        file.write_all(&[0]).map_err(io_fail)?;
+    }
+    use std::os::windows::io::AsRawHandle;
+    let handle = file.as_raw_handle();
+    let locked = unsafe { LockFile(handle, 0, 0, 1, 0) };
+    if locked == 0 {
+        let code = unsafe { GetLastError() };
+        if code == 32 || code == 33 {
+            return Err(Fail::diagnostic(
+                "RuntimeError",
+                "collector_already_running",
+            ));
+        }
+        return Err(io_fail(io::Error::from_raw_os_error(code as i32)));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn touch_regular_windows(dir: &Path, name: &str) -> Result<(), Fail> {
+    if name
+        != Path::new(name)
+            .file_name()
+            .and_then(|item| item.to_str())
+            .unwrap_or("")
+    {
+        return Err(Fail::value("unsafe_state_file"));
+    }
+    let path = dir.join(name);
+    if windows_reparse(&path) {
+        return Err(Fail::value("unsafe_state_file"));
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(io_fail)?;
+    if windows_reparse(&path) || !path.is_file() {
+        return Err(Fail::value("unsafe_state_file"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn LockFile(
+        file: std::os::windows::io::RawHandle,
+        offset_low: u32,
+        offset_high: u32,
+        length_low: u32,
+        length_high: u32,
+    ) -> i32;
+    fn GetLastError() -> u32;
 }
 
 #[cfg(test)]
