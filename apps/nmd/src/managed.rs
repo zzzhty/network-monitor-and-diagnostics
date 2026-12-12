@@ -53,26 +53,33 @@ fn ensure_managed(root: &Path, platform: &str) -> Result<(), Fail> {
         return Err(Fail::Message(unmanaged_message(platform)));
     }
     let scope = scope_of(root, Channel::Version, platform)?;
-    #[cfg(unix)]
-    {
-        let uid = file_uid(root)?;
-        if scope == "system" && uid != 0 {
-            return Err(Fail::Message("系统安装代码必须由 root 拥有。".into()));
-        }
-        if scope == "system" {
-            trusted_system_checkout(root)?;
-        }
-        if let Some(euid) = crate::output::current_euid() {
-            if uid != euid {
-                let message = if scope == "system" {
-                    "系统安装管理需管理员显式运行 sudo /opt/nmd/nmd；个人安装不加 sudo。"
-                } else {
-                    "请以个人安装目录的所属用户运行 nmd，不要在外层加 sudo。"
-                };
-                return Err(Fail::Message(message.into()));
-            }
+    enforce_owner(root, &scope)
+}
+
+#[cfg(unix)]
+fn enforce_owner(root: &Path, scope: &str) -> Result<(), Fail> {
+    let uid = file_uid(root)?;
+    if scope == "system" && uid != 0 {
+        return Err(Fail::Message("系统安装代码必须由 root 拥有。".into()));
+    }
+    if scope == "system" {
+        trusted_system_checkout(root)?;
+    }
+    if let Some(euid) = crate::output::current_euid() {
+        if uid != euid {
+            let message = if scope == "system" {
+                "系统安装管理需管理员显式运行 sudo /opt/nmd/nmd；个人安装不加 sudo。"
+            } else {
+                "请以个人安装目录的所属用户运行 nmd，不要在外层加 sudo。"
+            };
+            return Err(Fail::Message(message.into()));
         }
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn enforce_owner(_root: &Path, _scope: &str) -> Result<(), Fail> {
     Ok(())
 }
 
@@ -150,7 +157,7 @@ fn is_absolute_setting(value: &str) -> bool {
         {
             return true;
         }
-        return value.starts_with(r"\\") && value.matches('\\').count() >= 3;
+        value.starts_with(r"\\") && value.matches('\\').count() >= 3
     }
     #[cfg(not(windows))]
     {
@@ -166,6 +173,7 @@ fn file_uid(path: &Path) -> Result<u32, Fail> {
     Ok(meta.uid())
 }
 
+#[cfg(unix)]
 fn trusted_system_checkout(root: &Path) -> Result<(), Fail> {
     let mut paths = vec![root.to_path_buf()];
     let mut parent = root.parent();
@@ -181,6 +189,7 @@ fn trusted_system_checkout(root: &Path) -> Result<(), Fail> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn walk_children(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -194,20 +203,12 @@ fn walk_children(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn reject_untrusted(path: &Path) -> Result<(), Fail> {
+    use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(path)
         .map_err(|err| Fail::Message(crate::output::errno_text(&err, &display_path(path))))?;
-    let bad = meta.file_type().is_symlink() || {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            meta.uid() != 0 || meta.mode() & 0o022 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    };
+    let bad = meta.file_type().is_symlink() || meta.uid() != 0 || meta.mode() & 0o022 != 0;
     if bad {
         Err(Fail::Message(format!(
             "系统安装必须完全由 root 拥有且不可由其他用户写入或链接: {}",
@@ -259,7 +260,7 @@ pub fn default_state_dir() -> PathBuf {
             .map(PathBuf::from)
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| home_dir().join("AppData").join("Local"));
-        return base.join("nmd-monitor");
+        base.join("nmd-monitor")
     }
     #[cfg(not(windows))]
     {
@@ -408,14 +409,15 @@ mod tests {
         let temp = Temp::new();
         git(&temp.0, &["init", "-q"]);
         let before = config_bytes(&temp.0);
-        let err = version_text(&temp.0).unwrap_err();
+        // Force the Linux gate. version_text follows the host, so on macOS this
+        // empty repository would reach rev-parse and exit 128.
+        let err = version_for(&temp.0, "linux").unwrap_err();
         match err {
             Fail::Message(message) => {
-                assert!(
-                    message.contains("install.sh") || message.contains("install.ps1"),
-                    "{message}"
+                assert_eq!(
+                    message,
+                    "当前是源码仓库。请先运行 ./install.sh，再通过 PATH 中的 nmd 管理安装。"
                 );
-                assert!(!message.contains("pendingApply"));
             }
             other => panic!("{other:?}"),
         }

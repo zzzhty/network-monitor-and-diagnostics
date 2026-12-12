@@ -847,7 +847,6 @@ fn sql_fail(err: rusqlite::Error) -> Fail {
 mod tests {
     use super::{read_snapshot, synthetic_snapshot};
     use crate::jsonutil::dumps;
-    use crate::output::Fail;
     use std::fs;
     use std::path::Path;
 
@@ -898,6 +897,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn group_writable_state_dir_is_rejected() {
+        use crate::output::Fail;
         use std::os::unix::fs::PermissionsExt;
         let dir = super::private_temp().unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
