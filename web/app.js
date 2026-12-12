@@ -229,6 +229,34 @@
     list.append(buildExitChoice('custom', '自定义地址', '手写 Tailnet IP，端口用上面的输入，不从通告里猜测', !matched));
     syncExitChoice();
   }
+  function renderDaemonCard() {
+    const daemonOn = capabilities?.daemon === true;
+    $('daemon-card').hidden = !daemonOn;
+    if (daemonOn) {
+      const status = daemonStatus || {};
+      const unreachable = capabilities.daemon_available === false || daemonStatus == null
+        || typeof status.error === 'string';
+      // Trust the supervisor status once it has loaded. A stale capabilities
+      // bit must not keep the card saying 接管中 after a stop.
+      const active = status.takeover_active === true
+        || (status.takeover_active == null && capabilities.takeover_active === true);
+      if (unreachable) {
+        text('daemon-state', '守护不可达');
+        text('daemon-detail', '连不上 root 管理器。这不是健康直连；若接管还在，用另一终端执行 sudo nmd macos rollback。');
+        $('daemon-stop').hidden = false;
+      } else {
+        const phaseText = active ? '接管中' : status.phase === 'rolled_back' ? '已回退 · 直连'
+          : status.phase === 'needs_rollback' ? '回退未完成' : '直连';
+        text('daemon-state', phaseText);
+        const remaining = active && Number.isInteger(status.rollback_after_remaining_seconds)
+          ? ` · 安全回退剩余 ${status.rollback_after_remaining_seconds} 秒`
+          : '';
+        text('daemon-detail', `开机策略：${status.on_boot ? '自动接管' : '保持直连'}${status.result ? ` · 上次结果：${status.result}` : ''}${status.failures ? ` · 连续故障周期 ${status.failures}` : ''}${remaining}`);
+        $('daemon-stop').hidden = !(active || status.phase === 'needs_rollback');
+      }
+    }
+    renderTakeoverExit();
+  }
   const channelLabel = channel => channel.display_name || channel.id;
   const connectionLabel = kind => ({ subscription: '订阅 · URL 已隐藏', tailnet: 'SOCKS5 · Tailnet 路径', proxy: 'SOCKS5 · 普通路径' }[kind] || '未知通道');
   async function postJSON(path, body, timeoutMs = 8000, guard = controlsEnabled) {
@@ -582,32 +610,7 @@
         ? ` · 计划任务在登录后采集；不管理系统网络或出口来源${configHint}`
         : '';
     text('platform-capabilities', platformName ? `${platformName} · ${canControl ? '本机出口控制' : configManagementEnabled() ? '只读诊断与配置编辑' : '只读面板'}${platformNote}` : '平台能力未知。');
-    const daemonOn = capabilities?.daemon === true;
-    $('daemon-card').hidden = !daemonOn;
-    if (daemonOn) {
-      const status = daemonStatus || {};
-      const unreachable = capabilities.daemon_available === false || daemonStatus == null
-        || typeof status.error === 'string';
-      // Trust the supervisor status once it has loaded. A stale capabilities
-      // bit must not keep the card saying 接管中 after a stop.
-      const active = status.takeover_active === true
-        || (status.takeover_active == null && capabilities.takeover_active === true);
-      if (unreachable) {
-        text('daemon-state', '守护不可达');
-        text('daemon-detail', '连不上 root 管理器。这不是健康直连；若接管还在，用另一终端执行 sudo nmd macos rollback。');
-        $('daemon-stop').hidden = false;
-      } else {
-        const phaseText = active ? '接管中' : status.phase === 'rolled_back' ? '已回退 · 直连'
-          : status.phase === 'needs_rollback' ? '回退未完成' : '直连';
-        text('daemon-state', phaseText);
-        const remaining = active && Number.isInteger(status.rollback_after_remaining_seconds)
-          ? ` · 安全回退剩余 ${status.rollback_after_remaining_seconds} 秒`
-          : '';
-        text('daemon-detail', `开机策略：${status.on_boot ? '自动接管' : '保持直连'}${status.result ? ` · 上次结果：${status.result}` : ''}${status.failures ? ` · 连续故障周期 ${status.failures}` : ''}${remaining}`);
-        $('daemon-stop').hidden = !(active || status.phase === 'needs_rollback');
-      }
-    }
-    renderTakeoverExit();
+    renderDaemonCard();
     $('config-card').hidden = !configManagementEnabled();
     $('config-unavailable').hidden = configManagementEnabled() || capabilities === null;
     if (configManagementEnabled() && !configState && !configLoading) loadConfig();

@@ -531,11 +531,6 @@ def boot_id():
     return _linux_boot_id()
 
 
-def stage_geodata(target_dir, source_dir=None):
-    """Delegate to the shared no-follow copy used by the foreground controller."""
-    return macos_takeover.stage_geodata(target_dir, source_dir)
-
-
 def run_mihomo_validate(mihomo, config_path, work_dir, timeout=30):
     """Delegate to the shared allowlisted ``-d`` validation."""
     return macos_takeover.run_mihomo_validate(mihomo, config_path, work_dir, timeout)
@@ -841,50 +836,51 @@ class RootSupervisor:
         inputs = takeover["inputs"]
         if inputs["server"] == macos_coexist.PLACEHOLDER_SOCKS_HOST:
             return {"error": "placeholder_inputs"}
-        # The interface that currently carries 100.64.0.0/10. Fail closed
-        # before the snapshot, the pin, or the exit-node clear.
-        iface = macos_prepare.discover_tailnet_interface(self.runner)
-        if not iface:
-            return {"error": "tailnet_interface_unavailable"}
+        # Shared pre-network prefix. Fail closed before the exit-node clear.
         profile = takeover["profile"] or json.loads(
             (Path(__file__).resolve().parents[1]
              / "examples/macos-mihomo-coexist.experiment.json").read_text(encoding="utf-8"))
-        text = macos_prepare.render_config(profile, inputs, tailscale_interface=iface)
         try:
-            config_dir = macos_takeover.ensure_workdir(self.state_dir / "takeover")
+            plan = macos_takeover.prepare_pinned_takeover(
+                runner=self.runner, inputs=inputs, profile=profile,
+                state_dir=self.state_dir, mihomo=self.mihomo,
+                geodata_dir=self.geodata_dir, exists=self.exists,
+                validate=self.validator)
         except macos_takeover.TakeoverError as exc:
-            return {"error": str(exc)}
-        config_path = config_dir / "config.yaml"
-        macos_prepare._atomic_private_write(config_dir, "config.yaml", text.encode())
-        if not macos_takeover.config_is_direct_regular(config_dir, config_path):
+            # Work-dir failures keep their code. Pin failures stay snapshot_failed.
+            code = str(exc)
+            if code in {"invalid_snapshot_name", "state_dir_symlink"}:
+                return {"error": "snapshot_failed", "detail": code}
+            if code in {"work_dir_unusable", "work_dir_symlink", "work_dir_writable",
+                        "unsafe_path_component", "path_unusable", "unsafe_path_parent",
+                        "unsafe_path_symlink"}:
+                return {"error": code}
+            raise
+        if plan.code == "no_interface":
+            return {"error": "tailnet_interface_unavailable"}
+        if plan.code == "config_not_confined":
             return {"error": "mihomo_t_failed", "detail": "config_not_confined"}
-        staged, missing = stage_geodata(config_dir, self.geodata_dir)
-        ok, detail = self.validator(self.mihomo, config_path, config_dir)
-        if not ok:
-            self._record_failed_start("mihomo_t_failed",
-                                      {"detail": detail, "geodata_staged": staged,
-                                       "geodata_missing": missing})
-            return {"error": "mihomo_t_failed", "detail": detail,
-                    "geodata_staged": staged, "geodata_missing": missing}
-        _, summary, snapshot_path = macos_prepare.collect_snapshot(
-            "macos", self.state_dir, runner=self.runner, exists=self.exists)
-        import macos_preflight
-        if macos_preflight.snapshot_conflict(summary, snapshot_name="kept", strict=False):
+        if plan.code == "validate_failed":
+            self._record_failed_start("mihomo_t_failed", {
+                "detail": plan.detail, "geodata_staged": plan.staged,
+                "geodata_missing": plan.missing})
+            return {"error": "mihomo_t_failed", "detail": plan.detail,
+                    "geodata_staged": plan.staged, "geodata_missing": plan.missing}
+        if plan.code == "preflight":
             return {"error": "preflight_failed",
-                    "has_198_18": summary.get("has_198_18"),
-                    "mihomo_running": summary.get("mihomo_running")}
-        if not macos_preflight.observed_exit_snapshot(summary):
-            tail = summary.get("tailscale") if isinstance(summary, dict) else None
+                    "has_198_18": plan.summary.get("has_198_18"),
+                    "mihomo_running": plan.summary.get("mihomo_running")}
+        if plan.code == "prefs_unavailable":
+            tail = plan.summary.get("tailscale")
             prefs = tail.get("prefs") if isinstance(tail, dict) else None
             return {"error": "snapshot_prefs_unavailable", "prefs": prefs}
-        self.snapshot_name = Path(snapshot_path).name if snapshot_path is not None else None
-        try:
-            macos_takeover.write_pin(self.state_dir, self.snapshot_name)
-        except macos_takeover.TakeoverError as exc:
-            return {"error": "snapshot_failed", "detail": str(exc)}
+        staged = plan.staged
+        config_dir = plan.config_dir
+        config_path = plan.config_path
+        self.snapshot_name = plan.snapshot_name
         self._settled.clear()
         self._wake_pending = False
-        self.tailnet_interface = iface
+        self.tailnet_interface = plan.iface
         self.rollback_deadline_unix = None if seconds is None else int(self.wall()) + seconds
         self.phase = PHASE_STARTING
         self.started_at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
@@ -926,10 +922,7 @@ class RootSupervisor:
                 timed = self._timer_stop_locked(process, mutations)
                 if timed is not None:
                     return timed
-                dns_code, dns_text = macos_takeover.read_state(
-                    ["/usr/sbin/scutil", "--dns"], runner=self.runner)
-                parsed = macos_prepare._parse_scutil_dns(dns_code, dns_text, None)
-                if parsed["has_198_18"] is True:
+                if macos_takeover.native_dns_is_ready(self.runner):
                     break
                 if not process.alive():
                     self._finish_locked("mihomo_exited_early", process, mutations)

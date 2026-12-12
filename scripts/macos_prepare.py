@@ -2,16 +2,17 @@
 
 Offline, deterministic generation of a mihomo-loadable YAML config from the
 experiment profile plus user inputs, and a read-only pre-start system-state
-snapshot for a future idempotent rollback. No sudo, no process start (except
-the read-only observation commands listed here), no route, DNS, proxy, or
-Tailscale mutation, and nothing auto-enabled. mihomo is never run from this
-module: config validation is structural plus the offline rule engine, and the
-real-machine ``mihomo -t`` check is a later phase's step.
+snapshot for idempotent rollback. No sudo, no process start (except the
+read-only observation commands listed here), no route, DNS, proxy, or
+Tailscale mutation, and nothing auto-enabled. Config validation here is
+structural plus the offline rule engine.
 
 The snapshot file keeps real values (exit node id, resolvers, gateways) and is
 private to the NMD state directory, the same trust domain as the egress source
 registry. Anything printed to stdout goes through ``summarize_snapshot`` and
 keeps the established redaction: counts, booleans, and fingerprints only.
+mihomo is never run from this module. The foreground takeover and the daemon
+run ``mihomo -t`` before starting the process.
 """
 
 from __future__ import annotations
@@ -31,6 +32,10 @@ import macos_coexist
 import macos_readonly
 
 SCHEMA_VERSION = 1
+# How ``_parse_scutil_dns`` assigns ``scope``. Snapshots written before this
+# marker exist used a different rule (any ``if_index`` was scoped) and still
+# say ``schema_version`` 1. Rollback treats a missing marker as unobserved.
+SCOPE_CLASSIFICATION = "section_and_flag"
 PHASE_A_IMPLEMENTED = ("config_generation", "pre_start_snapshot")
 # Drift guard: the readonly module keeps the canonical remaining list.
 PHASE_2_REMAINING = ()
@@ -64,7 +69,7 @@ GUARDRAIL_RULES = (
 _HEADER = (
     "# NMD macOS mihomo 实验配置 — Phase A 生成，勿手改\n"
     "# 203.0.113.20 是文档占位，不是实机地址\n"
-    "# 本配置未做实机验证；实机启动前先运行 mihomo -t（后续阶段步骤）。\n"
+    "# 接管在启动前运行 mihomo -t。生成这份文件时不执行该检查。\n"
 )
 
 # --- snapshot: read-only commands, allowlisted before any spawn -------------
@@ -460,28 +465,22 @@ def render_config(profile, inputs, *, geo_auto_update=True, tailscale_interface=
     return _HEADER + dump_yaml(document)
 
 
-def discover_tailnet_interface(runner):
-    """Return the interface that currently carries 100.64.0.0/10.
+def select_tailnet_interface(rows, tailnet=None):
+    """The interface that carries this tailnet aggregate.
 
-    Read-only ``netstat``. A default route is not that interface, even when
-    it is the only route that could forward a tailnet address. Missing,
-    unreadable, or ambiguous results return None so the caller can stop
-    before any network change. The name is whatever the table says; it is
-    not chosen from a fixed list.
+    ``rows`` are ``(network, interface)`` from the read-only route parser.
+    The default aggregate is ``100.64.0.0/10``. Pass ``_TAILNET6`` to prefer
+    one ``fd7a:115c:a1e0::/48``. A unique aggregate wins over a longer prefix
+    listed earlier. A broader network such as ``fd00::/8`` is not a choice.
+    Two aggregates, or longer prefixes on different interfaces, are no choice.
     """
-    try:
-        code, text, error = runner(["/usr/sbin/netstat", "-rn", "-f", "inet"], 2)
-    except (OSError, ValueError, TypeError):
-        return None
-    if error or code != 0 or not isinstance(text, str):
-        return None
-    rows = macos_readonly._parse_routes(text, 4)
+    if tailnet is None:
+        tailnet = _TAILNET4
     if not rows:
         return None
-    tailnet = _TAILNET4
     owners = []
     for network, iface in rows:
-        if network.version != 4 or network.prefixlen < tailnet.prefixlen:
+        if network.version != tailnet.version or network.prefixlen < tailnet.prefixlen:
             continue
         if not network.subnet_of(tailnet):
             continue
@@ -499,6 +498,24 @@ def discover_tailnet_interface(runner):
     if len(ifaces) != 1:
         return None
     return next(iter(ifaces))
+
+
+def discover_tailnet_interface(runner):
+    """Return the interface that currently carries 100.64.0.0/10.
+
+    Read-only ``netstat``. A default route is not that interface, even when
+    it is the only route that could forward a tailnet address. Missing,
+    unreadable, or ambiguous results return None so the caller can stop
+    before any network change. The name is whatever the table says; it is
+    not chosen from a fixed list.
+    """
+    try:
+        code, text, error = runner(["/usr/sbin/netstat", "-rn", "-f", "inet"], 2)
+    except (OSError, ValueError, TypeError):
+        return None
+    if error or code != 0 or not isinstance(text, str):
+        return None
+    return select_tailnet_interface(macos_readonly._parse_routes(text, 4) or [])
 
 
 def _inside_repository(path, repo_root):
@@ -924,18 +941,47 @@ def read_advertised_exit_nodes(*, runner=None, exists=None):
     return advertised_exit_nodes(document)
 
 
+def _dns_configuration_section(header):
+    """Scope for one ``scutil --dns`` section header, or None if it is not one.
+
+    ``DNS configuration`` is global even when a resolver in it has
+    ``if_index``. The scoped-queries header is scoped. Any other
+    ``DNS configuration (...)`` header is ``other`` and stays out of the
+    global nameserver comparison. An unknown header must not keep the
+    previous section.
+    """
+    if header == "DNS configuration":
+        return "global"
+    if header == "DNS configuration (for scoped queries)":
+        return "scoped"
+    if header.startswith("DNS configuration (") and header.endswith(")"):
+        return "other"
+    return None
+
+
 def _parse_scutil_dns(code, text, error):
     if error or code != 0:
         return {"status": "unavailable", "reason": error or "command_failed",
-                "resolvers": [], "has_198_18": None}
+                "resolvers": [], "has_198_18": None,
+                "scope_classification": SCOPE_CLASSIFICATION}
     resolvers, current = [], None
+    # Real ``scutil --dns`` puts MagicDNS in "DNS configuration" and still
+    # prints if_index for that utun. Only the scoped-queries section, or a
+    # flags list that contains Scoped, is a scoped resolver. A later
+    # ``DNS configuration (...)`` header that is neither of those is its
+    # own non-global section.
+    section = "global"
     for line in text.splitlines():
         stripped = line.strip()
+        classified = _dns_configuration_section(stripped)
+        if classified is not None:
+            section = classified
+            continue
         match = re.fullmatch(r"resolver #(\d+)", stripped)
         if match:
             if current is not None:
                 resolvers.append(current)
-            current = {"scope": "global", "nameservers": [], "search_domains": [],
+            current = {"scope": section, "nameservers": [], "search_domains": [],
                        "if_index": None}
             continue
         if current is None:
@@ -948,10 +994,15 @@ def _parse_scutil_dns(code, text, error):
         if match:
             current["search_domains"].append(match.group(1))
             continue
+        match = re.fullmatch(r"flags\s*:\s*(.*)", stripped)
+        if match:
+            flags = [part.strip() for part in match.group(1).split(",")]
+            if "Scoped" in flags:
+                current["scope"] = "scoped"
+            continue
         match = re.fullmatch(r"if_index\s*:\s*(\d+)(?:\s+\(.*\))?", stripped)
         if match:
             current["if_index"] = int(match.group(1))
-            current["scope"] = "scoped"
     if current is not None:
         resolvers.append(current)
     has_198_18 = None
@@ -963,7 +1014,8 @@ def _parse_scutil_dns(code, text, error):
             has_198_18 = None
     return {"status": "observed" if resolvers else "unavailable",
             "reason": None if resolvers else "no_resolvers",
-            "resolvers": resolvers, "has_198_18": has_198_18}
+            "resolvers": resolvers, "has_198_18": has_198_18,
+            "scope_classification": SCOPE_CLASSIFICATION}
 
 
 def _parse_services(code, text, error):
@@ -1085,26 +1137,6 @@ def _parse_ps(code, text, error):
     return result, None
 
 
-def _expand_v4(destination):
-    """netstat prints compressed CIDRs like 100.64/10; expand for matching."""
-    parts = destination.split("/")
-    if len(parts) != 2:
-        return None
-    address, bits = parts
-    if bits.isdigit() and 0 <= int(bits) <= 32:
-        octets = address.split(".")
-        if 1 <= len(octets) <= 4 and all(part.isdigit() and 0 <= int(part) <= 255 for part in octets):
-            address = ".".join(octets + ["0"] * (4 - len(octets)))
-            try:
-                return ipaddress.ip_network(f"{address}/{bits}", strict=False)
-            except ValueError:
-                return None
-    try:
-        return ipaddress.ip_network(destination, strict=False)
-    except ValueError:
-        return None
-
-
 def _parse_routes(code, text, error, family):
     rows = {"status": "unavailable", "reason": error or "command_failed",
             "default": [], "tailnet": {"interface": None, "status": "unknown"}}
@@ -1130,16 +1162,14 @@ def _parse_routes(code, text, error, family):
         if destination in ("default", "0.0.0.0", "::/0"):
             rows["default"].append({"family": family, "interface": interface,
                                     "gateway": gateway})
-            continue
-        network = None
-        if family == 4:
-            network = _expand_v4(destination)
-        else:
-            with contextlib.suppress(ValueError):
-                network = ipaddress.ip_network(destination, strict=False)
-        if network is not None and (network.overlaps(_TAILNET4) or network.overlaps(_TAILNET6)):
-            if rows["tailnet"]["interface"] is None:
-                rows["tailnet"] = {"interface": interface, "status": "observed"}
+    if isinstance(text, str) and family in (4, 6):
+        # Netif column from the read-only parser. A unique aggregate wins
+        # over an earlier broader route or a longer prefix on another interface.
+        tailnet = _TAILNET4 if family == 4 else _TAILNET6
+        chosen = select_tailnet_interface(
+            macos_readonly._parse_routes(text, family) or [], tailnet)
+        if chosen:
+            rows["tailnet"] = {"interface": chosen, "status": "observed"}
     rows["status"] = "observed"
     rows["reason"] = None
     return rows
