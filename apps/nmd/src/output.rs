@@ -37,6 +37,13 @@ impl Fail {
         match self {
             Self::Message(message) => error_line(&message),
             Self::Command { code, argv } => command_failed(code, &argv),
+            // observability.main catches ValueError, OSError, RuntimeError, and
+            // sqlite3.Error. TypeError escapes that handler, so the CLI has no
+            // diagnostic JSON for it.
+            Self::Diagnostic { class, detail } if class == "TypeError" => {
+                let _ = write_stderr(&format!("TypeError: {detail}\n"));
+                1
+            }
             Self::Diagnostic { class, .. } => diagnostic_json(&class),
         }
     }

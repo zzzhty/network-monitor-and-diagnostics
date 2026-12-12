@@ -41,6 +41,7 @@ pub fn load(path: &Path) -> Result<usize, Fail> {
         Ok(value) => value,
         Err(ParseError::Duplicate) => return Err(Fail::value("duplicate_config_key")),
         Err(ParseError::Syntax) => return Err(Fail::diagnostic("JSONDecodeError", "json")),
+        Err(ParseError::Recursion) => return Err(Fail::diagnostic("RecursionError", "json")),
     };
     validate(&value)
 }
@@ -320,12 +321,29 @@ fn split_host_port(hostport: &str) -> Result<(String, Option<u16>), Fail> {
         };
         return Ok((host.to_ascii_lowercase(), port));
     }
+    // An unbracketed ':' is a port separator. `http://::1/` and
+    // `http://example.com:1:2/` leave a colon in the host, which urlsplit rejects.
     if let Some((host, port)) = hostport.rsplit_once(':') {
-        if !host.is_empty() && !host.contains(':') {
-            return Ok((host.to_ascii_lowercase(), parse_port(port)?));
+        if host.is_empty() || host.contains(':') {
+            return Err(Fail::value("invalid_url"));
         }
+        return Ok((host.to_ascii_lowercase(), parse_port(port)?));
     }
     Ok((hostport.to_ascii_lowercase(), None))
+}
+
+fn python_ip_address(host: &str) -> bool {
+    // ipaddress accepts an IPv6 zone id (`fe80::1%eth0`) and rejects a second
+    // `%`, an empty zone, a slash, or a zone on an IPv4 address.
+    if host.is_empty() || host.contains('/') {
+        return false;
+    }
+    if let Some((addr, zone)) = host.split_once('%') {
+        return !zone.is_empty()
+            && !zone.contains('%')
+            && matches!(addr.parse::<IpAddr>(), Ok(IpAddr::V6(_)));
+    }
+    host.parse::<IpAddr>().is_ok()
 }
 
 fn bracketed_host_ok(host: &str) -> bool {
@@ -444,7 +462,41 @@ fn decode_utf16(bytes: &[u8], little: bool, skip_bom: bool) -> Result<String, Fa
         });
         index += 2;
     }
-    String::from_utf16(&units).map_err(|_| Fail::diagnostic("UnicodeDecodeError", "utf-16"))
+    // json.loads decodes with surrogatepass, so an unpaired surrogate is a
+    // character in the text. A later JSON or config error keeps its own class.
+    let mut text = String::new();
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && index + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[index + 1])
+        {
+            let low = units[index + 1];
+            let code = 0x10000 + ((unit as u32 - 0xD800) << 10) + (low as u32 - 0xDC00);
+            text.push(
+                char::from_u32(code)
+                    .ok_or_else(|| Fail::diagnostic("UnicodeDecodeError", "utf-16"))?,
+            );
+            index += 2;
+            continue;
+        }
+        if (0xD800..=0xDFFF).contains(&unit) {
+            text.push(crate::jsonutil::lone_surrogate(unit));
+            index += 1;
+            continue;
+        }
+        text.push(
+            char::from_u32(unit as u32)
+                .ok_or_else(|| Fail::diagnostic("UnicodeDecodeError", "utf-16"))?,
+        );
+        index += 1;
+    }
+    Ok(text)
+}
+
+pub(crate) fn text_from_json_bytes(bytes: &[u8]) -> Result<String, Fail> {
+    decode_config(bytes)
 }
 
 fn decode_utf32(bytes: &[u8], little: bool, skip_bom: bool) -> Result<String, Fail> {
@@ -466,8 +518,11 @@ fn decode_utf32(bytes: &[u8], little: bool, skip_bom: bool) -> Result<String, Fa
         } else {
             u32::from_be_bytes(chunk)
         };
-        let ch =
-            char::from_u32(unit).ok_or_else(|| Fail::diagnostic("UnicodeDecodeError", "utf-32"))?;
+        let ch = if (0xD800..=0xDFFF).contains(&unit) {
+            crate::jsonutil::lone_surrogate(unit as u16)
+        } else {
+            char::from_u32(unit).ok_or_else(|| Fail::diagnostic("UnicodeDecodeError", "utf-32"))?
+        };
         text.push(ch);
         index += 4;
     }
@@ -526,7 +581,7 @@ fn validate_macos(value: &Json) -> Result<(), Fail> {
         .find(|(key, _)| key == "host")
         .and_then(|(_, value)| value.as_str())
         .ok_or_else(|| Fail::value("invalid_macos_readonly"))?;
-    if !printable(host, 1024) || host.parse::<IpAddr>().is_err() {
+    if !printable(host, 1024) || !python_ip_address(host) {
         return Err(Fail::value("invalid_macos_readonly"));
     }
     let port = vps
@@ -646,6 +701,14 @@ mod tests {
             ("ipv6-v4", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[192.0.2.1]/\"}]}"),
             ("ipv6-future", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[v1.example]/\"}]}"),
             ("ipv6-future-bad", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[v.example]/\"}]}"),
+            ("ipv6-bare", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://::1/\"}]}"),
+            ("ipv6-bare-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://::1:80/\"}]}"),
+            ("double-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com:1:2/\"}]}"),
+            ("dns-v6", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"::1\"}]}"),
+            ("macos-zone", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"fe80::1%eth0\",\"port\":443}}}"),
+            ("macos-zone-v4", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"192.0.2.1%eth0\",\"port\":443}}}"),
+            ("lone-surrogate", b"\"\\ud800\""),
+            ("raw-control", b"{\"schema_version\":1,\"x\":\"\n\"}"),
             ("disabled", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com\",\"enabled\":false}]}"),
             ("macos-null", b"{\"macos_readonly\":null}"),
             ("macos-off", b"{\"macos_readonly\":{\"enabled\":false}}"),
@@ -665,6 +728,14 @@ mod tests {
         for (offset, (_name, bytes)) in encoded.iter().enumerate() {
             std::fs::write(root.join(format!("{}.json", encoded_start + offset)), bytes).unwrap();
         }
+        let deep_index = encoded_start + encoded.len();
+        let mut deep = vec![b'['; 30_000];
+        deep.extend(std::iter::repeat_n(b']', 30_000));
+        std::fs::write(root.join(format!("{deep_index}.json")), deep).unwrap();
+        let mid_index = deep_index + 1;
+        let mut mid = vec![b'['; 2_000];
+        mid.extend(std::iter::repeat_n(b']', 2_000));
+        std::fs::write(root.join(format!("{mid_index}.json")), mid).unwrap();
         let mut probes = String::from("{\"probes\":[");
         for index in 0..17 {
             if index > 0 {
@@ -730,6 +801,18 @@ for path in paths:
             let file = format!("{}.json", encoded_start + offset);
             assert_eq!(outcome(&root.join(&file)), expected[&file], "{name}");
         }
+        let deep_file = format!("{deep_index}.json");
+        assert_eq!(
+            outcome(&root.join(&deep_file)),
+            expected[&deep_file],
+            "deeply nested arrays"
+        );
+        let mid_file = format!("{mid_index}.json");
+        assert_eq!(
+            outcome(&root.join(&mid_file)),
+            expected[&mid_file],
+            "nested arrays python still parses"
+        );
         assert_eq!(
             outcome(&root.join("17.json")),
             expected["17.json"],
@@ -767,7 +850,27 @@ for path in paths:
             ("utf32-be-bom", utf32(text, false, true)),
             ("utf16-odd", odd),
             ("utf16-dup", utf16("{\"a\":1,\"a\":2}", true, true)),
+            (
+                "utf16-surrogate",
+                utf16_units(&[u16::from(b'"'), 0xD800, u16::from(b'"')], true),
+            ),
+            (
+                "utf16-surrogate-text",
+                utf16_units(&[u16::from(b'{'), 0xD800], true),
+            ),
         ]
+    }
+
+    fn utf16_units(units: &[u16], little: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        for unit in units {
+            out.extend_from_slice(&if little {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            });
+        }
+        out
     }
 
     fn utf16(text: &str, little: bool, bom: bool) -> Vec<u8> {

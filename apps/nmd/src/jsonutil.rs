@@ -37,7 +37,16 @@ impl PartialEq for Json {
 pub enum ParseError {
     Syntax,
     Duplicate,
+    /// CPython raises `RecursionError` past its C stack budget. Stop before a
+    /// debug build of this parser overflows and aborts.
+    Recursion,
 }
+
+/// CPython 3.12 raises `RecursionError` once a JSON value is nested past this
+/// many containers. The debug main thread overflows earlier, so deeper
+/// documents are parsed on a larger stack.
+const MAX_JSON_DEPTH: usize = 9997;
+const INLINE_JSON_DEPTH: usize = 128;
 
 impl Json {
     pub fn object<const N: usize>(pairs: [(&str, Json); N]) -> Self {
@@ -316,10 +325,35 @@ fn push_indent(out: &mut String, spaces: usize) {
 
 pub fn parse_json(text: &str, reject_duplicates: bool) -> Result<Json, ParseError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let opens = text
+        .bytes()
+        .filter(|byte| *byte == b'[' || *byte == b'{')
+        .count();
+    if opens <= INLINE_JSON_DEPTH {
+        return parse_json_limited(text, reject_duplicates, INLINE_JSON_DEPTH);
+    }
+    let owned = text.to_string();
+    let handle = std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || parse_json_limited(&owned, reject_duplicates, MAX_JSON_DEPTH))
+        .map_err(|_| ParseError::Recursion)?;
+    match handle.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+fn parse_json_limited(
+    text: &str,
+    reject_duplicates: bool,
+    max_depth: usize,
+) -> Result<Json, ParseError> {
     let mut parser = Parser {
         s: text,
         i: 0,
         reject_duplicates,
+        depth: 0,
+        max_depth,
     };
     parser.skip();
     let value = parser.parse_value()?;
@@ -334,6 +368,8 @@ struct Parser<'a> {
     s: &'a str,
     i: usize,
     reject_duplicates: bool,
+    depth: usize,
+    max_depth: usize,
 }
 
 impl Parser<'_> {
@@ -387,7 +423,27 @@ impl Parser<'_> {
         Ok(())
     }
 
+    fn push_depth(&mut self) -> Result<(), ParseError> {
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            self.depth -= 1;
+            return Err(ParseError::Recursion);
+        }
+        Ok(())
+    }
+
+    fn pop_depth(&mut self) {
+        self.depth -= 1;
+    }
+
     fn parse_array(&mut self) -> Result<Json, ParseError> {
+        self.push_depth()?;
+        let result = self.parse_array_body();
+        self.pop_depth();
+        result
+    }
+
+    fn parse_array_body(&mut self) -> Result<Json, ParseError> {
         self.bump();
         self.skip();
         let mut items = Vec::new();
@@ -410,6 +466,13 @@ impl Parser<'_> {
     }
 
     fn parse_object(&mut self) -> Result<Json, ParseError> {
+        self.push_depth()?;
+        let result = self.parse_object_body();
+        self.pop_depth();
+        result
+    }
+
+    fn parse_object_body(&mut self) -> Result<Json, ParseError> {
         self.bump();
         self.skip();
         let mut pairs = Vec::new();
@@ -464,39 +527,39 @@ impl Parser<'_> {
             let ch = self.bump().ok_or(ParseError::Syntax)?;
             match ch {
                 '"' => {
-                    flush_pending(&mut pending)?;
+                    flush_pending(&mut out, &mut pending)?;
                     return Ok(out);
                 }
                 '\\' => {
                     let escaped = self.bump().ok_or(ParseError::Syntax)?;
                     let unit = match escaped {
                         '"' | '\\' | '/' => {
-                            flush_pending(&mut pending)?;
+                            flush_pending(&mut out, &mut pending)?;
                             out.push(escaped);
                             continue;
                         }
                         'b' => {
-                            flush_pending(&mut pending)?;
+                            flush_pending(&mut out, &mut pending)?;
                             out.push('\u{0008}');
                             continue;
                         }
                         'f' => {
-                            flush_pending(&mut pending)?;
+                            flush_pending(&mut out, &mut pending)?;
                             out.push('\u{000c}');
                             continue;
                         }
                         'n' => {
-                            flush_pending(&mut pending)?;
+                            flush_pending(&mut out, &mut pending)?;
                             out.push('\n');
                             continue;
                         }
                         'r' => {
-                            flush_pending(&mut pending)?;
+                            flush_pending(&mut out, &mut pending)?;
                             out.push('\r');
                             continue;
                         }
                         't' => {
-                            flush_pending(&mut pending)?;
+                            flush_pending(&mut out, &mut pending)?;
                             out.push('\t');
                             continue;
                         }
@@ -505,8 +568,9 @@ impl Parser<'_> {
                     };
                     push_utf16(&mut out, &mut pending, unit)?;
                 }
+                other if (other as u32) < 0x20 => return Err(ParseError::Syntax),
                 other => {
-                    flush_pending(&mut pending)?;
+                    flush_pending(&mut out, &mut pending)?;
                     out.push(other);
                 }
             }
@@ -599,23 +663,33 @@ impl Parser<'_> {
     }
 }
 
-fn flush_pending(pending: &mut Option<u16>) -> Result<(), ParseError> {
-    if pending.take().is_some() {
-        return Err(ParseError::Syntax);
+fn flush_pending(out: &mut String, pending: &mut Option<u16>) -> Result<(), ParseError> {
+    if let Some(unit) = pending.take() {
+        out.push(lone_surrogate(unit));
     }
     Ok(())
+}
+
+pub(crate) fn lone_surrogate(unit: u16) -> char {
+    // Python strings can hold an unpaired surrogate. Map each one onto a
+    // private-use scalar so later checks still see a non-ASCII character.
+    char::from_u32(0xE000 + (unit as u32 - 0xD800)).expect("surrogate maps into private use")
 }
 
 fn push_utf16(out: &mut String, pending: &mut Option<u16>, unit: u16) -> Result<(), ParseError> {
     match (*pending, unit) {
         (Some(high), low) if (0xDC00..=0xDFFF).contains(&low) => {
-            let code = 0x10000 + (((high as u32) - 0xD800) << 10) + ((low as u32) - 0xDC00);
+            let code = 0x10000 + ((high as u32) - 0xD800) * 0x400 + ((low as u32) - 0xDC00);
             out.push(char::from_u32(code).ok_or(ParseError::Syntax)?);
             *pending = None;
         }
-        (Some(_), _) => return Err(ParseError::Syntax),
+        (Some(high), next) => {
+            out.push(lone_surrogate(high));
+            *pending = None;
+            push_utf16(out, pending, next)?;
+        }
         (None, high) if (0xD800..=0xDBFF).contains(&high) => *pending = Some(high),
-        (None, low) if (0xDC00..=0xDFFF).contains(&low) => return Err(ParseError::Syntax),
+        (None, low) if (0xDC00..=0xDFFF).contains(&low) => out.push(lone_surrogate(low)),
         (None, unit) => out.push(char::from_u32(unit as u32).ok_or(ParseError::Syntax)?),
     }
     Ok(())

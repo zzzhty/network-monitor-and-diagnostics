@@ -6,7 +6,7 @@
 //! CLI passes `time.time()`.
 
 use crate::capabilities::host_platform;
-use crate::jsonutil::{dumps, parse_json, upsert, Json};
+use crate::jsonutil::{dumps, format_float, parse_json, upsert, Json, ParseError};
 use crate::output::{io_class, Fail};
 use rusqlite::{types::ValueRef, Connection, OpenFlags};
 use std::fs;
@@ -539,23 +539,26 @@ fn read_opened(opened: &Opened, generated_at: f64, freshness_at: f64) -> Result<
 }
 
 fn collector(meta: Vec<(String, Json)>, now: f64) -> Result<Json, Fail> {
+    // `last is not None and 0 <= now - last <= cycle * 2`. A null last skips
+    // the arithmetic. A negative delta skips the cycle lookup, so a bad cycle
+    // type stays unread. Bool is an int in that arithmetic.
     let last = meta
         .iter()
         .find(|(key, _)| key == "last_sample_at")
         .map(|(_, value)| value);
-    let window = meta_number(&meta, "expected_cycle_seconds")?
-        .or(meta_number(&meta, "interval_seconds")?)
-        .unwrap_or(30.0);
     let fresh = match last {
-        Some(Json::Float(sample)) => {
+        None | Some(Json::Null) => false,
+        Some(value) => {
+            let sample =
+                py_number(value).map_err(|_| Fail::diagnostic("TypeError", "last_sample_at"))?;
             let delta = now - sample;
-            delta >= 0.0 && delta <= window * 2.0
+            if delta >= 0.0 {
+                let window = cycle_window(&meta)?;
+                delta <= window * 2.0
+            } else {
+                false
+            }
         }
-        Some(Json::Int(sample)) => {
-            let delta = now - (*sample as f64);
-            delta >= 0.0 && delta <= window * 2.0
-        }
-        _ => false,
     };
     let mut pairs = meta;
     upsert(
@@ -566,15 +569,27 @@ fn collector(meta: Vec<(String, Json)>, now: f64) -> Result<Json, Fail> {
     Ok(Json::Object(pairs))
 }
 
-fn meta_number(meta: &[(String, Json)], key: &str) -> Result<Option<f64>, Fail> {
-    let Some((_, value)) = meta.iter().find(|(name, _)| name == key) else {
-        return Ok(None);
-    };
+fn cycle_window(meta: &[(String, Json)]) -> Result<f64, Fail> {
+    if let Some((_, value)) = meta
+        .iter()
+        .find(|(name, _)| name == "expected_cycle_seconds")
+    {
+        return py_number(value)
+            .map_err(|_| Fail::diagnostic("TypeError", "expected_cycle_seconds"));
+    }
+    if let Some((_, value)) = meta.iter().find(|(name, _)| name == "interval_seconds") {
+        return py_number(value).map_err(|_| Fail::diagnostic("TypeError", "interval_seconds"));
+    }
+    Ok(30.0)
+}
+
+fn py_number(value: &Json) -> Result<f64, ()> {
     match value {
-        Json::Int(number) => Ok(Some(*number as f64)),
-        Json::Float(number) if number.is_finite() => Ok(Some(*number)),
-        Json::Null => Ok(None),
-        _ => Err(Fail::diagnostic("TypeError", key)),
+        Json::Bool(flag) => Ok(if *flag { 1.0 } else { 0.0 }),
+        Json::Int(number) => Ok(*number as f64),
+        Json::Float(number) => Ok(*number),
+        Json::BigInt(text) => text.parse::<f64>().map_err(|_| ()),
+        _ => Err(()),
     }
 }
 
@@ -586,9 +601,7 @@ fn read_meta(conn: &Connection) -> Result<Vec<(String, Json)>, Fail> {
     let mut pairs = Vec::new();
     while let Some(row) = rows.next().map_err(sql_fail)? {
         let key: String = row.get(key_index).map_err(sql_fail)?;
-        let value: String = row.get(value_index).map_err(sql_fail)?;
-        let parsed = parse_json(&value, false)
-            .map_err(|_| Fail::diagnostic("JSONDecodeError", "metadata"))?;
+        let parsed = parse_stored_json(row.get_ref(value_index).map_err(sql_fail)?, "metadata")?;
         pairs.push((key, parsed));
     }
     Ok(pairs)
@@ -606,15 +619,8 @@ fn read_samples(conn: &Connection) -> Result<Vec<Json>, Fail> {
     while let Some(row) = rows.next().map_err(sql_fail)? {
         let id: i64 = row.get(id_index).map_err(sql_fail)?;
         let recorded = sql_to_json(row.get_ref(ts_index).map_err(sql_fail)?)?;
-        let payload: String = row.get(payload_index).map_err(sql_fail)?;
-        let mut parsed = parse_json(&payload, false)
-            .map_err(|_| Fail::diagnostic("JSONDecodeError", "payload"))?;
-        let Json::Object(pairs) = &mut parsed else {
-            return Err(Fail::diagnostic("TypeError", "payload"));
-        };
-        upsert(pairs, "sample_id", Json::Int(id));
-        upsert(pairs, "recorded_at", recorded);
-        samples.push(parsed);
+        let parsed = parse_stored_json(row.get_ref(payload_index).map_err(sql_fail)?, "payload")?;
+        samples.push(sample_record(parsed, id, recorded)?);
     }
     Ok(samples)
 }
@@ -664,12 +670,79 @@ fn rewrite_detail(pairs: &mut Vec<(String, Json)>) -> Result<(), Fail> {
         .map(|(_, value)| value.clone());
     let replacement = match current {
         Some(Json::String(text)) if !text.is_empty() => {
-            parse_json(&text, false).map_err(|_| Fail::diagnostic("JSONDecodeError", "detail"))?
+            parse_json(&text, false).map_err(|err| {
+                if err == ParseError::Recursion {
+                    Fail::diagnostic("RecursionError", "detail")
+                } else {
+                    Fail::diagnostic("JSONDecodeError", "detail")
+                }
+            })?
         }
         _ => Json::Null,
     };
     upsert(pairs, "detail", replacement);
     Ok(())
+}
+
+fn parse_stored_json(value: ValueRef<'_>, what: &str) -> Result<Json, Fail> {
+    let text = match value {
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .map_err(|_| Fail::diagnostic("UnicodeDecodeError", what))?
+            .to_string(),
+        ValueRef::Blob(bytes) => crate::configcheck::text_from_json_bytes(bytes)?,
+        _ => return Err(Fail::diagnostic("TypeError", what)),
+    };
+    parse_json(&text, false).map_err(|err| match err {
+        ParseError::Recursion => Fail::diagnostic("RecursionError", what),
+        _ => Fail::diagnostic("JSONDecodeError", what),
+    })
+}
+
+fn sample_record(parsed: Json, id: i64, recorded: Json) -> Result<Json, Fail> {
+    // `dict(json.loads(payload), sample_id=id, recorded_at=ts)`.
+    let mut pairs = match parsed {
+        Json::Object(pairs) => pairs,
+        Json::Array(items) => dict_from_sequence(items)?,
+        Json::String(text) if text.is_empty() => Vec::new(),
+        Json::String(_) => return Err(Fail::value("payload")),
+        _ => return Err(Fail::diagnostic("TypeError", "payload")),
+    };
+    upsert(&mut pairs, "sample_id", Json::Int(id));
+    upsert(&mut pairs, "recorded_at", recorded);
+    Ok(Json::Object(pairs))
+}
+
+fn dict_from_sequence(items: Vec<Json>) -> Result<Vec<(String, Json)>, Fail> {
+    let mut pairs = Vec::new();
+    for item in items {
+        match item {
+            Json::Array(pair) => {
+                if pair.len() != 2 {
+                    return Err(Fail::value("payload"));
+                }
+                let mut pair = pair.into_iter();
+                let key = json_object_key(pair.next().expect("len checked"))?;
+                let value = pair.next().expect("len checked");
+                upsert(&mut pairs, &key, value);
+            }
+            Json::String(_) => return Err(Fail::value("payload")),
+            _ => return Err(Fail::diagnostic("TypeError", "payload")),
+        }
+    }
+    Ok(pairs)
+}
+
+fn json_object_key(value: Json) -> Result<String, Fail> {
+    match value {
+        Json::String(text) => Ok(text),
+        Json::Int(number) => Ok(number.to_string()),
+        Json::Bool(true) => Ok("true".into()),
+        Json::Bool(false) => Ok("false".into()),
+        Json::Null => Ok("null".into()),
+        Json::Float(number) => format_float(number).map_err(|_| Fail::value("payload")),
+        Json::BigInt(text) => Ok(text),
+        Json::Array(_) | Json::Object(_) => Err(Fail::diagnostic("TypeError", "payload")),
+    }
 }
 
 fn sql_to_json(value: ValueRef<'_>) -> Result<Json, Fail> {
@@ -960,6 +1033,85 @@ finally:
         let text = format!("{}\n", dumps(&json, Some(2)).unwrap());
         assert_eq!(text, golden(platform, "monitor-status-dry-run.json"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_database_matches_python_read_snapshot() {
+        use crate::output::Fail;
+        let root = super::private_temp().unwrap();
+        let script = r#"
+import json, os, sqlite3, time, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import nmd_monitor
+root = Path(sys.argv[2])
+time.time = lambda: 1700000000.1234567
+
+def prepare(name, mutate):
+    state = root / name
+    state.mkdir()
+    os.chmod(state, 0o700)
+    store = nmd_monitor.Store(state, {"interval_seconds": 30})
+    store.setmeta("interval_seconds", 30)
+    store.record([{"id":"a","type":"dns","path":"system","status":"ok","target":"example.com","observed_at":1}], now=1)
+    store.close()
+    db = sqlite3.connect(state / "monitor.sqlite3")
+    mutate(db)
+    db.commit()
+    db.close()
+    try:
+        snap = nmd_monitor.read_snapshot(state, limit=100)
+    except Exception as exc:
+        print(f"{name}\t{type(exc).__name__}")
+        return
+    text = json.dumps(snap, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    (root / f"{name}.expected").write_bytes(text.encode())
+    print(f"{name}\tOK")
+
+prepare("cycle-true", lambda db: db.execute("UPDATE metadata SET value='true' WHERE key='expected_cycle_seconds'"))
+prepare("last-string", lambda db: db.execute("UPDATE metadata SET value='\"abc\"' WHERE key='last_sample_at'"))
+prepare("last-array", lambda db: db.execute("UPDATE metadata SET value='[1]' WHERE key='last_sample_at'"))
+prepare("last-bool", lambda db: db.execute("UPDATE metadata SET value='true' WHERE key='last_sample_at'"))
+prepare("sample-array", lambda db: db.execute("UPDATE samples SET payload='[]'"))
+prepare("sample-num", lambda db: db.execute("UPDATE samples SET payload='1'"))
+prepare("sample-str", lambda db: db.execute("UPDATE samples SET payload='\"x\"'"))
+prepare("sample-blob", lambda db: db.execute("UPDATE samples SET payload=?", (b'{"id":"z"}',)))
+prepare("sample-blob-bad", lambda db: db.execute("UPDATE samples SET payload=?", (b'\xff\xfe',)))
+"#;
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let output = python_cmd()
+            .arg("-c")
+            .arg(script)
+            .arg(scripts)
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for line in String::from_utf8(output.stdout).unwrap().lines() {
+            let (name, result) = line.split_once('\t').unwrap();
+            let state = root.join(name);
+            match result {
+                "OK" => {
+                    let json = super::read_snapshot(&state, FROZEN, FROZEN).unwrap();
+                    let text = format!("{}\n", dumps(&json, Some(2)).unwrap());
+                    let expected =
+                        fs::read_to_string(root.join(format!("{name}.expected"))).unwrap();
+                    assert_eq!(text, expected.replace('\r', ""), "{name}");
+                }
+                class => {
+                    let err = super::read_snapshot(&state, FROZEN, FROZEN).unwrap_err();
+                    match err {
+                        Fail::Diagnostic { class: got, .. } => assert_eq!(got, class, "{name}"),
+                        other => panic!("{name}: {other:?}"),
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     fn python_cmd() -> std::process::Command {
