@@ -16,6 +16,7 @@ use std::process::Command;
 /// The `python3 -c` program historically in the `nmd` shell wrapper.
 /// It realpaths the wrapper and re-execs `sys.executable`, so a trusted
 /// interpreter symlink is the process image `manager.py` sees.
+#[cfg_attr(all(not(unix), not(test)), allow(dead_code))]
 pub const PYTHON_TRAMPOLINE: &str = r#"import os, sys
 script = os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])), "scripts", "manager.py")
 os.execv(sys.executable, [sys.executable, script, *sys.argv[2:]])"#;
@@ -129,6 +130,7 @@ fn delegate(args: &[OsString]) -> i32 {
     exec_python(&checkout.join("nmd"), args)
 }
 
+#[cfg(unix)]
 fn python_command(entry: &Path, args: &[OsString]) -> Command {
     let mut command = Command::new("python3");
     command.arg("-c").arg(PYTHON_TRAMPOLINE).arg(entry);
