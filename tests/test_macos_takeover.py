@@ -485,7 +485,8 @@ class TakeoverFlowTests(unittest.TestCase):
 
 class RollbackTests(unittest.TestCase):
     def write_snapshot(self, state, *, prefs=None, services=(("Wi-Fi", ["192.0.2.53"]),),
-                       exit_node_cli=None, resolvers=None):
+                       exit_node_cli=None, resolvers=None,
+                       scope_classification="section_and_flag"):
         tail = {"prefs": prefs or {"status": "observed", "ExitNodeID": "nodekey:abc",
                                    "ExitNodeIP": None, "CorpDNS": True,
                                    "RouteAll": False,
@@ -498,6 +499,10 @@ class RollbackTests(unittest.TestCase):
         if resolvers is not None:
             dns["status"] = "observed"
             dns["resolvers"] = resolvers
+            # None omits the marker, which is how a pre-classification pin
+            # looks. Rollback then treats the resolver list as unobserved.
+            if scope_classification is not None:
+                dns["scope_classification"] = scope_classification
         snapshot = {"schema_version": 1, "kind": "macos_pre_start_snapshot", "phase": "A",
                     "tailscale": tail,
                     "dns": dns}
@@ -1048,6 +1053,105 @@ class RollbackTests(unittest.TestCase):
             self.assertEqual(failure["error"], "global_resolvers_unreadable")
             self.assertEqual(failure["expected"], ["100.100.100.100"])
             self.assertIsNone(failure["observed"])
+
+    def test_pre_classification_pin_rolls_back_without_comparing_old_scopes(self):
+        # Snapshots written before scope_classification marked every if_index
+        # resolver scoped. The live parser keeps that same address global.
+        live = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 100.100.100.100\n"
+            "  if_index : 14 (utun7)\n"
+            "  flags : Request A records, Request AAAA records\n"
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  if_index : 11 (en0)\n"
+            "  flags : Scoped, Request A records\n"
+        )
+        parsed = macos_prepare._parse_scutil_dns(0, live, None)
+        self.assertEqual(parsed["resolvers"][0]["scope"], "global")
+        self.assertEqual(parsed["resolvers"][0]["nameservers"], ["100.100.100.100"])
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            path = self.write_snapshot(
+                state,
+                resolvers=[{
+                    "scope": "scoped",
+                    "nameservers": ["100.100.100.100"],
+                    "if_index": 14,
+                }],
+                scope_classification=None,
+            )
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("scope_classification", stored["dns"])
+            self.assertIsNone(mod._expected_global_nameservers(stored))
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, live, None)
+            result = self._rollback(state, table)
+            self.assertEqual(result["result"], "rollback_restored")
+            self.assertNotIn("global_resolvers:failed", result["steps"])
+            self.assertNotIn("global_resolvers_match", result["steps"])
+            self.assertNotIn("failures", result)
+            self.assertEqual(table.clock, 0)
+
+    def test_global_resolvers_match_after_an_initial_mismatch(self):
+        mismatch = "resolver #1\n  nameserver[0] : 192.168.1.1\n"
+        match = "resolver #1\n  nameserver[0] : 100.100.100.100\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[
+                {"scope": "global", "nameservers": ["100.100.100.100"]},
+            ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            calls = {"dns": 0}
+
+            def runner(argv, timeout):
+                if tuple(argv) == ("/usr/sbin/scutil", "--dns"):
+                    calls["dns"] += 1
+                    if calls["dns"] == 1:
+                        return 0, DNS_CLEAN, None
+                    if table.clock < 3:
+                        return 0, mismatch, None
+                    return 0, match, None
+                return table.runner(argv, timeout)
+
+            result = self._rollback(state, table, runner=runner)
+            self.assertEqual(result["result"], "rollback_restored")
+            self.assertIn("global_resolvers_match", result["steps"])
+            self.assertNotIn("failures", result)
+            self.assertGreater(table.clock, 0)
+            self.assertLess(table.clock, mod.RESOLVER_MATCH_SECONDS)
+            self.assertGreater(calls["dns"], 2)
+
+    def test_non_ip_nameserver_tokens_are_sanitized_in_failures(self):
+        secret = "tskey-secretvalue"
+        live = "resolver #1\n  nameserver[0] : not-an-ip.example\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[
+                {"scope": "global", "nameservers": [secret]},
+            ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            calls = {"dns": 0}
+
+            def runner(argv, timeout):
+                if tuple(argv) == ("/usr/sbin/scutil", "--dns"):
+                    calls["dns"] += 1
+                    # The 198.18 poll needs a readable address list. Later
+                    # reads are the post-restore comparison.
+                    if calls["dns"] == 1:
+                        return 0, DNS_CLEAN, None
+                    return 0, live, None
+                return table.runner(argv, timeout)
+
+            result = self._rollback(state, table, runner=runner)
+            self.assertEqual(result["result"], "rollback_incomplete")
+            failure = next(item for item in result["failures"]
+                           if item["step"] == "global_resolvers")
+            self.assertEqual(failure["expected"], ["[redacted]"])
+            self.assertEqual(failure["observed"], ["not-an-ip.example"])
+            self.assertNotIn(secret, json.dumps(result))
 
     def test_one_unreadable_scutil_does_not_abort_the_restore(self):
         with tempfile.TemporaryDirectory() as tmp:

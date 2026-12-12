@@ -279,6 +279,7 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(resolvers[0]["nameservers"], ["100.100.100.100"])
         self.assertEqual(resolvers[0]["scope"], "global")
         self.assertEqual(resolvers[0]["if_index"], 14)
+        self.assertEqual(snapshot["dns"]["scope_classification"], "section_and_flag")
         self.assertEqual(resolvers[1]["nameservers"], ["198.18.0.2"])
         self.assertEqual(resolvers[1]["scope"], "global")
         self.assertTrue(snapshot["dns"]["has_198_18"])
@@ -309,6 +310,51 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(parsed["resolvers"][0]["if_index"], 14)
         self.assertEqual(parsed["resolvers"][0]["nameservers"], ["100.100.100.100"])
         self.assertEqual(parsed["resolvers"][2]["nameservers"], ["192.168.1.1"])
+        self.assertEqual(parsed["scope_classification"], "section_and_flag")
+
+    def test_unknown_dns_configuration_section_does_not_inherit_scope(self):
+        text = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 100.100.100.100\n"
+            "  if_index : 14 (utun7)\n"
+            "  flags : Request A records, Request AAAA records\n"
+            "resolver #2\n"
+            "  domain : local\n"
+            "  options : mdns\n"
+            "  timeout : 5\n"
+            "  flags : Request A records\n"
+            "  reach : 0x00000000 (Not Reachable)\n"
+            "  order : 300000\n"
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  if_index : 11 (en0)\n"
+            "  flags : Scoped, Request A records, Request AAAA records\n"
+            "DNS configuration (for service-specific queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 10.0.0.1\n"
+            "  if_index : 14 (utun7)\n"
+            "  flags : Request A records, Request AAAA records\n"
+        )
+        parsed = mod._parse_scutil_dns(0, text, None)
+        self.assertEqual([row["scope"] for row in parsed["resolvers"]],
+                         ["global", "global", "scoped", "other"])
+        self.assertEqual(parsed["resolvers"][1]["nameservers"], [])
+        self.assertEqual(parsed["resolvers"][3]["nameservers"], ["10.0.0.1"])
+        self.assertEqual(parsed["resolvers"][3]["if_index"], 14)
+        self.assertEqual(parsed["scope_classification"], "section_and_flag")
+        after_global = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 100.100.100.100\n"
+            "DNS configuration (for service-specific queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 10.1.1.1\n"
+        )
+        followed = mod._parse_scutil_dns(0, after_global, None)
+        self.assertEqual([row["scope"] for row in followed["resolvers"]],
+                         ["global", "other"])
 
     def test_proxy_parser_keeps_saved_values_and_bypass(self):
         proxy = self.build()["proxy"]

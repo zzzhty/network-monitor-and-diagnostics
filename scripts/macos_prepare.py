@@ -32,6 +32,10 @@ import macos_coexist
 import macos_readonly
 
 SCHEMA_VERSION = 1
+# How ``_parse_scutil_dns`` assigns ``scope``. Snapshots written before this
+# marker exist used a different rule (any ``if_index`` was scoped) and still
+# say ``schema_version`` 1. Rollback treats a missing marker as unobserved.
+SCOPE_CLASSIFICATION = "section_and_flag"
 PHASE_A_IMPLEMENTED = ("config_generation", "pre_start_snapshot")
 # Drift guard: the readonly module keeps the canonical remaining list.
 PHASE_2_REMAINING = ()
@@ -937,22 +941,41 @@ def read_advertised_exit_nodes(*, runner=None, exists=None):
     return advertised_exit_nodes(document)
 
 
+def _dns_configuration_section(header):
+    """Scope for one ``scutil --dns`` section header, or None if it is not one.
+
+    ``DNS configuration`` is global even when a resolver in it has
+    ``if_index``. The scoped-queries header is scoped. Any other
+    ``DNS configuration (...)`` header is ``other`` and stays out of the
+    global nameserver comparison. An unknown header must not keep the
+    previous section.
+    """
+    if header == "DNS configuration":
+        return "global"
+    if header == "DNS configuration (for scoped queries)":
+        return "scoped"
+    if header.startswith("DNS configuration (") and header.endswith(")"):
+        return "other"
+    return None
+
+
 def _parse_scutil_dns(code, text, error):
     if error or code != 0:
         return {"status": "unavailable", "reason": error or "command_failed",
-                "resolvers": [], "has_198_18": None}
+                "resolvers": [], "has_198_18": None,
+                "scope_classification": SCOPE_CLASSIFICATION}
     resolvers, current = [], None
     # Real ``scutil --dns`` puts MagicDNS in "DNS configuration" and still
     # prints if_index for that utun. Only the scoped-queries section, or a
-    # flags list that contains Scoped, is a scoped resolver.
+    # flags list that contains Scoped, is a scoped resolver. A later
+    # ``DNS configuration (...)`` header that is neither of those is its
+    # own non-global section.
     section = "global"
     for line in text.splitlines():
         stripped = line.strip()
-        if stripped == "DNS configuration (for scoped queries)":
-            section = "scoped"
-            continue
-        if stripped == "DNS configuration":
-            section = "global"
+        classified = _dns_configuration_section(stripped)
+        if classified is not None:
+            section = classified
             continue
         match = re.fullmatch(r"resolver #(\d+)", stripped)
         if match:
@@ -991,7 +1014,8 @@ def _parse_scutil_dns(code, text, error):
             has_198_18 = None
     return {"status": "observed" if resolvers else "unavailable",
             "reason": None if resolvers else "no_resolvers",
-            "resolvers": resolvers, "has_198_18": has_198_18}
+            "resolvers": resolvers, "has_198_18": has_198_18,
+            "scope_classification": SCOPE_CLASSIFICATION}
 
 
 def _parse_services(code, text, error):

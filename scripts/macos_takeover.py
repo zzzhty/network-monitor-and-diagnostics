@@ -962,6 +962,8 @@ def _normalize_nameserver(value):
 
     ``%zone`` is not part of the address. IPv6 compares in compressed form,
     so an expanded address and the same address with a zone suffix match.
+    A non-address is kept for the comparison and sanitized before it is
+    written into a failure record.
     """
     if not isinstance(value, str):
         return None
@@ -972,6 +974,27 @@ def _normalize_nameserver(value):
         return ipaddress.ip_address(host).compressed
     except ValueError:
         return value
+
+
+def _publish_nameservers(values):
+    """Nameservers safe to store on a failure record.
+
+    Addresses stay in compressed form. Anything that is not an IP goes
+    through ``sanitize_cli_detail``, so a raw token is not written out.
+    """
+    if values is None:
+        return None
+    published = []
+    for item in sorted(values):
+        if not isinstance(item, str) or not item:
+            continue
+        try:
+            published.append(ipaddress.ip_address(item).compressed)
+        except ValueError:
+            cleaned = sanitize_cli_detail(item)
+            if cleaned:
+                published.append(cleaned)
+    return published
 
 
 def _global_nameserver_set(resolvers):
@@ -995,12 +1018,18 @@ def _global_nameserver_set(resolvers):
 def _expected_global_nameservers(snapshot):
     """Global nameservers to require, or None when the snapshot cannot say.
 
-    None means ``dns.resolvers`` was not recorded, or DNS was not observed.
-    An observed resolver list whose global rows have no nameservers is an
-    empty set: the live global set has to be empty too.
+    None means ``dns.resolvers`` was not recorded, DNS was not observed, or
+    the snapshot has no ``scope_classification`` of ``section_and_flag``.
+    Pins written before that marker still say ``schema_version`` 1 and marked
+    every ``if_index`` resolver scoped. Comparing those rows with a live
+    parse would fail forever. An observed resolver list whose global rows
+    have no nameservers is an empty set: the live global set has to be empty
+    too.
     """
     dns = snapshot.get("dns") if isinstance(snapshot, dict) else None
     if not isinstance(dns, dict) or dns.get("status") != "observed":
+        return None
+    if dns.get("scope_classification") != macos_prepare.SCOPE_CLASSIFICATION:
         return None
     if "resolvers" not in dns or not isinstance(dns.get("resolvers"), list):
         return None
@@ -1024,11 +1053,13 @@ def confirm_global_resolvers(snapshot, *, runner=None, sleep=None, now=None,
     """``(outcome, expected, observed)`` after the NIC DNS restore.
 
     ``outcome`` is ``match``, ``unobserved``, or ``failed``. Scoped resolvers
-    are not part of the comparison. ``unobserved`` is only a snapshot that
-    did not record an observed resolver list. An observed empty global set
-    has to match an empty live set. An unreadable listing, or a global set
-    that still differs when the window ends, is ``failed``. ``observed`` is
-    the last live set, or None when that read could not be trusted.
+    are not part of the comparison. ``unobserved`` is a snapshot that did
+    not record an observed resolver list, or one whose ``dns`` object has no
+    ``scope_classification`` of ``section_and_flag``. An observed empty
+    global set has to match an empty live set. An unreadable listing, or a
+    global set that still differs when the window ends, is ``failed``.
+    ``observed`` is the last live set, or None when that read could not be
+    trusted.
     """
     expected = _expected_global_nameservers(snapshot)
     if expected is None:
@@ -1609,8 +1640,8 @@ def rollback(state_dir, *, runner=None, mutator=None, sleep=None, now=None,
                 "step": "global_resolvers",
                 "error": "global_resolvers_unreadable" if observed is None
                 else "global_resolvers_mismatch",
-                "expected": sorted(expected),
-                "observed": None if observed is None else sorted(observed),
+                "expected": _publish_nameservers(expected),
+                "observed": None if observed is None else _publish_nameservers(observed),
             })
     result = "rollback_incomplete" if _rollback_incomplete(steps) else "rollback_restored"
     payload = {"result": result, "steps": steps, "snapshot": chosen.name}
