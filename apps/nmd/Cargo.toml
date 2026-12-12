@@ -1,0 +1,11 @@
+[package]
+name = "nmd"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "NMD product front door. Phase 1 answers machine capabilities and execs the Python manager for every other command."
+
+[[bin]]
+name = "nmd"
+path = "src/main.rs"
