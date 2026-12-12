@@ -1156,6 +1156,7 @@ fn lock_collector_windows(dir: &Path) -> Result<fs::File, Fail> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&path)
         .map_err(io_fail)?;
     use std::io::Write;
@@ -1196,6 +1197,7 @@ fn touch_regular_windows(dir: &Path, name: &str) -> Result<(), Fail> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&path)
         .map_err(io_fail)?;
     if windows_reparse(&path) || !path.is_file() {

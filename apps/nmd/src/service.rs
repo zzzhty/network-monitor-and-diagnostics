@@ -239,7 +239,7 @@ fn default_monitor_config() -> PathBuf {
             .map(PathBuf::from)
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
-        return base.join("nmd").join("monitor.json");
+        base.join("nmd").join("monitor.json")
     }
     #[cfg(not(windows))]
     {
@@ -387,8 +387,9 @@ impl Signals {
         STOP.store(false, Ordering::SeqCst);
         #[cfg(unix)]
         unsafe {
-            libc::signal(libc::SIGINT, on_unix_signal as usize);
-            libc::signal(libc::SIGTERM, on_unix_signal as usize);
+            let handler = on_unix_signal as *const () as usize;
+            libc::signal(libc::SIGINT, handler);
+            libc::signal(libc::SIGTERM, handler);
         }
         #[cfg(windows)]
         unsafe {

@@ -128,7 +128,7 @@ fn decode_windows(data: &[u8]) -> String {
     if data.starts_with(&[0xef, 0xbb, 0xbf]) {
         return String::from_utf8_lossy(&data[3..]).into_owned();
     }
-    if data.len() >= 4 && data.len() % 2 == 0 && data[1] == 0 && data[3] == 0 {
+    if data.len() >= 4 && data.len().is_multiple_of(2) && data[1] == 0 && data[3] == 0 {
         return utf16(data, false);
     }
     String::from_utf8_lossy(data).into_owned()

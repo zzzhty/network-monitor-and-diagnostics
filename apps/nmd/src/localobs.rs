@@ -256,7 +256,7 @@ fn macos_sample() -> LocalObs {
                 && fields[0] == "Destination"
                 && fields[1] == "Gateway"
                 && fields[2] == "Flags"
-                && fields.iter().any(|field| *field == "Netif")
+                && fields.contains(&"Netif")
         });
         let body = header.map(|index| &lines[index + 1..]).unwrap_or(&[]);
         if header.is_some() && body.iter().all(|row| row.len() >= 4) {

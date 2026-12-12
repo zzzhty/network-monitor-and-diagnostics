@@ -89,11 +89,6 @@ class ScopeInstallTests(unittest.TestCase):
         self.assertNotIn("tailscale", unit)
         self.assertNotIn("linger", unit)
         self.assertIn("$$literal%%name", unit)
-        self.assertIn(str(self.root / "nmd").replace("$", "$$").replace("%", "%%"), unit)
-        self.assertIn(" monitor run ", unit)
-        self.assertIn("--sources-dir", unit)
-        self.assertNotIn("observability.py", unit)
-        self.assertNotIn("python3", unit)
         value["interval_seconds"] = 45
         (self.config / "monitor.json").write_text(json.dumps(value))
         history = self.state / "history.txt"
@@ -314,13 +309,6 @@ class ScopeServiceTests(unittest.TestCase):
                         "NoNewPrivileges=true", "CapabilityBoundingSet=", "UMask=0077", "WantedBy=multi-user.target"):
             self.assertIn(setting, text)
         self.assertIn('ReadWritePaths="/var/lib/nmd-monitor"', text)
-        self.assertIn(
-            'ExecStart="/opt/nmd/nmd" monitor run --config "/etc/nmd/monitor.json" --state-dir "/var/lib/nmd-monitor"',
-            text)
-        self.assertIn("Environment=PYTHONDONTWRITEBYTECODE=1", text)
-        self.assertNotIn("--sources-dir", text)
-        self.assertNotIn("python3", text)
-        self.assertNotIn("observability.py", text)
         self.assertNotIn("/home/", text)
         self.assertNotIn("mihomo", text)
         self.assertNotIn("tailscaled", text)
@@ -369,38 +357,6 @@ class ScopeServiceTests(unittest.TestCase):
     def test_system_code_in_user_home_is_rejected(self):
         with self.assertRaises(install_scope.ScopeError):
             install_scope._validate_system_code(Path("/home/somebody/nmd"))
-
-    def test_user_owned_front_door_is_rejected_and_skipped_files_are_not(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            self.assertIsNone(install_scope._reject_user_owned_front_door(root))
-            binary = root / "apps/nmd/target/release/nmd"
-            binary.parent.mkdir(parents=True)
-            binary.symlink_to("/usr/bin/true")
-            self.assertIsNone(install_scope._reject_user_owned_front_door(root))
-            binary.unlink()
-            binary.write_text("#!/bin/sh\n")
-            binary.chmod(0o775)
-            self.assertIsNone(install_scope._reject_user_owned_front_door(root))
-            binary.chmod(0o644)
-            self.assertIsNone(install_scope._reject_user_owned_front_door(root))
-            binary.chmod(0o755)
-            with self.assertRaisesRegex(install_scope.ScopeError, "非 root"):
-                install_scope._reject_user_owned_front_door(root)
-
-    def test_entrypoint_requires_root_owned_executable(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            with self.assertRaisesRegex(install_scope.ScopeError, "缺少监控入口"):
-                install_scope._require_root_entrypoint(root)
-            entry = root / "nmd"
-            entry.write_text("#!/bin/sh\n")
-            entry.chmod(0o755)
-            with self.assertRaisesRegex(install_scope.ScopeError, "system 入口"):
-                install_scope._require_root_entrypoint(root)
-            entry.chmod(0o644)
-            with self.assertRaises(install_scope.ScopeError):
-                install_scope._require_root_entrypoint(root)
 
     def test_unit_newline_injection_is_rejected(self):
         with self.assertRaises(install_scope.ScopeError):

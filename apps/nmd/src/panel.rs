@@ -1099,9 +1099,21 @@ fn io_fail(err: std::io::Error) -> Fail {
 #[cfg(unix)]
 fn bind_loopback(port: u16) -> Result<TcpListener, Fail> {
     use std::os::unix::io::FromRawFd;
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    // Linux can set close-on-exec in the socket type. macOS libc has no
+    // SOCK_CLOEXEC, so that platform sets FD_CLOEXEC after socket() returns.
+    #[cfg(target_os = "linux")]
+    let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let sock_type = libc::SOCK_STREAM;
+    let fd = unsafe { libc::socket(libc::AF_INET, sock_type, 0) };
     if fd < 0 {
         return Err(io_fail(std::io::Error::last_os_error()));
+    }
+    #[cfg(not(target_os = "linux"))]
+    if !set_cloexec(fd) {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(io_fail(err));
     }
     let yes: libc::c_int = 1;
     unsafe {
@@ -1152,6 +1164,12 @@ fn bind_loopback(port: u16) -> Result<TcpListener, Fail> {
 #[cfg(not(unix))]
 fn bind_loopback(port: u16) -> Result<TcpListener, Fail> {
     TcpListener::bind(("127.0.0.1", port)).map_err(io_fail)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn set_cloexec(fd: libc::c_int) -> bool {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } != -1
 }
 
 #[cfg(test)]

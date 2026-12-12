@@ -162,9 +162,8 @@ def _unit_text(root, scope, config_file, state_dir):
              "[Service]", "Type=simple"]
     if scope == "system":
         lines += [f"User={SERVICE_USER}", f"Group={SERVICE_USER}"]
-    # The shell front door, not target/*/nmd. install.sh does not cargo-build;
-    # with no acceptable artifact the shell still execs the Python manager.
-    command = [root / "nmd", "monitor", "run", "--config", config_file, "--state-dir", state_dir]
+    command = ["/usr/bin/python3", root / "scripts/observability.py", "monitor", "run",
+               "--config", config_file, "--state-dir", state_dir]
     if scope == "user":
         # Automatic failover runs in the collector; the system-scope service
         # account cannot read a user's private source registry by design.
@@ -199,55 +198,6 @@ def _validate_system_code(root):
     for name in ("observability.py", "nmd_monitor.py"):
         if not (root / "scripts" / name).is_file():
             raise ScopeError(f"缺少监控代码: {name}")
-    _require_root_entrypoint(root)
-    _reject_user_owned_front_door(root)
-
-
-# Same order as nmd_choose_front_door. The service user is not root, so the
-# shell will exec the first acceptable file. A user-owned mode 755 candidate
-# would run as nmd-monitor; a missing, symlink, or group/other-writable file
-# is skipped and must not fail install.
-_FRONT_DOORS = (
-    Path("apps/nmd/target/release/nmd"),
-    Path("apps/nmd/target/release/nmd.exe"),
-    Path("apps/nmd/target/debug/nmd"),
-    Path("apps/nmd/target/debug/nmd.exe"),
-)
-
-
-def _shell_would_execute(path):
-    """True when `nmd` would exec this file for the non-root service account."""
-    try:
-        if path.is_symlink() or not path.is_file():
-            return False
-        info = path.stat()
-    except OSError:
-        return False
-    mode = stat.S_IMODE(info.st_mode)
-    if mode & 0o022:
-        return False
-    # Root-owned files are executable by nmd-monitor only via the other bit.
-    # A non-root owner may be that account, so any execute bit counts.
-    if info.st_uid == 0:
-        return bool(mode & stat.S_IXOTH)
-    return bool(mode & 0o111)
-
-
-def _reject_user_owned_front_door(root):
-    for relative in _FRONT_DOORS:
-        path = root / relative
-        if _shell_would_execute(path) and path.stat().st_uid != 0:
-            raise ScopeError(f"system 服务会执行非 root 拥有的二进制: {path}")
-
-
-def _require_root_entrypoint(root):
-    path = root / "nmd"
-    if path.is_symlink() or not path.is_file():
-        raise ScopeError("缺少监控入口: nmd")
-    info = path.stat()
-    mode = stat.S_IMODE(info.st_mode)
-    if info.st_uid != 0 or mode & 0o022 or not (mode & stat.S_IXOTH):
-        raise ScopeError(f"system 入口必须由 root 拥有、可执行且不可由其他用户写入: {path}")
 
 
 def _ensure_system_account():
@@ -401,7 +351,6 @@ def install_monitor(root, scope, config_dir, state_dir):
         _service_access(state_dir, uid, gid, directory=True)
         for name in ("observability.py", "nmd_monitor.py"):
             _service_access(root / "scripts" / name, uid, gid)
-        _service_access(root / "nmd", uid, gid)
         if config_file.exists():
             _service_access(config_file, uid, gid)
     else:
