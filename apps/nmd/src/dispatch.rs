@@ -2,9 +2,13 @@
 //!
 //! Native commands are exact argv only: `machine capabilities`, `version`,
 //! `help` / `--help` / `-h` / no args, `monitor status`, `monitor status --dry-run`,
-//! `monitor config-check --config FILE`, `machine status`, and well-formed
-//! `monitor run` / `gui`. Root, writes, install, apply, and macos daemon stay
-//! on Python. `monitor run` and `gui` defer back here when argparse would.
+//! `monitor config-check --config FILE`, `machine status`, well-formed
+//! `monitor run` / `gui`, and on Linux the install-scope lifecycle
+//! (`apply`, `refresh`, `install`, `monitor install`, `update`, `adopt`,
+//! `bootstrap`). Anything else, including extra flags, stays on Python so
+//! argparse's error text is unchanged. Root still delegates every command
+//! except that Linux lifecycle. `monitor run` and `gui` defer back here
+//! when argparse would.
 
 use crate::capabilities::{capabilities_json, host_platform};
 use crate::checkout::{canonical, find_checkout};
@@ -33,9 +37,40 @@ pub enum Route {
     MachineStatus,
     Service,
     Delegate,
+    #[cfg(unix)]
+    Apply,
+    #[cfg(unix)]
+    Refresh,
+    #[cfg(unix)]
+    Install,
+    #[cfg(unix)]
+    MonitorInstall,
+    #[cfg(unix)]
+    Update {
+        home: Option<PathBuf>,
+        check: bool,
+    },
+    #[cfg(unix)]
+    Adopt {
+        home: Option<PathBuf>,
+        system: bool,
+    },
+    #[cfg(unix)]
+    Bootstrap {
+        system: bool,
+        home: Option<PathBuf>,
+        repository: Option<String>,
+        bin_dir: Option<PathBuf>,
+        manager_only: bool,
+        no_path: bool,
+    },
 }
 
 pub fn route(args: &[OsString], euid: Option<u32>) -> Route {
+    #[cfg(unix)]
+    if let Some(route) = linux_lifecycle(args) {
+        return route;
+    }
     if euid == Some(0) {
         return Route::Delegate;
     }
@@ -109,6 +144,41 @@ pub fn execute(args: &[OsString]) -> i32 {
         }
         Route::Service => service_or_delegate(args),
         Route::Delegate => delegate(args),
+        #[cfg(unix)]
+        Route::Apply | Route::Refresh => with_checkout(crate::lifecycle::apply_cli),
+        #[cfg(unix)]
+        Route::Install | Route::MonitorInstall => with_checkout(crate::lifecycle::install_cli),
+        #[cfg(unix)]
+        Route::Update { home, check } => match home {
+            Some(home) => crate::lifecycle::update_cli(&home, check),
+            None => with_checkout(|root| crate::lifecycle::update_cli(root, check)),
+        },
+        #[cfg(unix)]
+        Route::Adopt { home, system } => match home {
+            Some(home) => crate::lifecycle::adopt_cli(&home, system),
+            None => with_checkout(|root| crate::lifecycle::adopt_cli(root, system)),
+        },
+        #[cfg(unix)]
+        Route::Bootstrap {
+            system,
+            home,
+            repository,
+            bin_dir,
+            manager_only,
+            no_path,
+        } => with_checkout(|root| {
+            crate::lifecycle::bootstrap_cli(
+                root,
+                &crate::lifecycle::BootstrapOptions {
+                    system,
+                    home,
+                    repository,
+                    bin_dir,
+                    manager_only,
+                    no_path,
+                },
+            )
+        }),
     }
 }
 
@@ -193,6 +263,231 @@ fn exec_python(entry: &Path, args: &[OsString]) -> i32 {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => python_launch_error(&error),
     }
+}
+
+#[cfg(unix)]
+fn linux_lifecycle(args: &[OsString]) -> Option<Route> {
+    if host_platform() != "linux" || args.is_empty() {
+        return None;
+    }
+    let head = args[0].as_os_str();
+    if head == "apply" && args.len() == 1 {
+        return Some(Route::Apply);
+    }
+    if head == "refresh" && args.len() == 1 {
+        return Some(Route::Refresh);
+    }
+    if head == "install" && args.len() == 1 {
+        return Some(Route::Install);
+    }
+    if head == "monitor" && args.len() == 2 && args[1] == "install" {
+        return Some(Route::MonitorInstall);
+    }
+    if head == "update" {
+        return parse_update(&args[1..]);
+    }
+    if head == "adopt" {
+        return parse_adopt(&args[1..]);
+    }
+    if head == "bootstrap" {
+        return parse_bootstrap(&args[1..]);
+    }
+    None
+}
+
+#[cfg(unix)]
+fn parse_update(args: &[OsString]) -> Option<Route> {
+    let mut check = false;
+    let mut home = None;
+    let mut index = 0;
+    while index < args.len() {
+        if eat_bool(args, &mut index, "--check").ok()? {
+            if check {
+                return None;
+            }
+            check = true;
+            continue;
+        }
+        match eat_path(args, &mut index, "--home") {
+            Ok(Some(path)) => {
+                if home.is_some() {
+                    return None;
+                }
+                home = Some(path);
+            }
+            Ok(None) => return None,
+            Err(()) => return None,
+        }
+    }
+    Some(Route::Update { home, check })
+}
+
+#[cfg(unix)]
+fn parse_adopt(args: &[OsString]) -> Option<Route> {
+    let mut user = false;
+    let mut system = false;
+    let mut home = None;
+    let mut index = 0;
+    while index < args.len() {
+        if eat_bool(args, &mut index, "--user").ok()? {
+            if user || system {
+                return None;
+            }
+            user = true;
+            continue;
+        }
+        if eat_bool(args, &mut index, "--system").ok()? {
+            if user || system {
+                return None;
+            }
+            system = true;
+            continue;
+        }
+        match eat_path(args, &mut index, "--home") {
+            Ok(Some(path)) => {
+                if home.is_some() {
+                    return None;
+                }
+                home = Some(path);
+            }
+            Ok(None) => return None,
+            Err(()) => return None,
+        }
+    }
+    if user == system {
+        return None;
+    }
+    Some(Route::Adopt { home, system })
+}
+
+#[cfg(unix)]
+fn parse_bootstrap(args: &[OsString]) -> Option<Route> {
+    let mut system = false;
+    let mut manager_only = false;
+    let mut no_path = false;
+    let mut home = None;
+    let mut repository = None;
+    let mut bin_dir = None;
+    let mut index = 0;
+    while index < args.len() {
+        if eat_bool(args, &mut index, "--system").ok()? {
+            if system {
+                return None;
+            }
+            system = true;
+            continue;
+        }
+        if eat_bool(args, &mut index, "--manager-only").ok()? {
+            if manager_only {
+                return None;
+            }
+            manager_only = true;
+            continue;
+        }
+        if eat_bool(args, &mut index, "--no-path").ok()? {
+            if no_path {
+                return None;
+            }
+            no_path = true;
+            continue;
+        }
+        match eat_path(args, &mut index, "--home") {
+            Ok(Some(path)) => {
+                if home.is_some() {
+                    return None;
+                }
+                home = Some(path);
+                continue;
+            }
+            Ok(None) => {}
+            Err(()) => return None,
+        }
+        match eat_path(args, &mut index, "--bin-dir") {
+            Ok(Some(path)) => {
+                if bin_dir.is_some() {
+                    return None;
+                }
+                bin_dir = Some(path);
+                continue;
+            }
+            Ok(None) => {}
+            Err(()) => return None,
+        }
+        match eat_text(args, &mut index, "--repository") {
+            Ok(Some(text)) => {
+                if repository.is_some() {
+                    return None;
+                }
+                repository = Some(text);
+            }
+            Ok(None) => return None,
+            Err(()) => return None,
+        }
+    }
+    Some(Route::Bootstrap {
+        system,
+        home,
+        repository,
+        bin_dir,
+        manager_only,
+        no_path,
+    })
+}
+
+#[cfg(unix)]
+fn eat_bool(args: &[OsString], index: &mut usize, name: &str) -> Result<bool, ()> {
+    let Some(arg) = args.get(*index) else {
+        return Ok(false);
+    };
+    if arg == name {
+        *index += 1;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn eat_path(args: &[OsString], index: &mut usize, name: &str) -> Result<Option<PathBuf>, ()> {
+    let Some(value) = eat_value(args, index, name)? else {
+        return Ok(None);
+    };
+    Ok(Some(PathBuf::from(value)))
+}
+
+#[cfg(unix)]
+fn eat_text(args: &[OsString], index: &mut usize, name: &str) -> Result<Option<String>, ()> {
+    let Some(value) = eat_value(args, index, name)? else {
+        return Ok(None);
+    };
+    value.to_str().map(|text| Some(text.to_string())).ok_or(())
+}
+
+#[cfg(unix)]
+fn eat_value(args: &[OsString], index: &mut usize, name: &str) -> Result<Option<OsString>, ()> {
+    let Some(arg) = args.get(*index) else {
+        return Ok(None);
+    };
+    if let Some(value) = equals_value(arg, name) {
+        *index += 1;
+        return Ok(Some(value));
+    }
+    if arg == name {
+        let next = args.get(*index + 1).ok_or(())?;
+        if next.as_encoded_bytes().first() == Some(&b'-') {
+            return Err(());
+        }
+        *index += 2;
+        return Ok(Some(next.clone()));
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn equals_value(arg: &OsStr, name: &str) -> Option<OsString> {
+    use std::os::unix::ffi::OsStrExt;
+    let prefix = format!("{name}=");
+    let rest = arg.as_bytes().strip_prefix(prefix.as_bytes())?;
+    Some(OsStr::from_bytes(rest).to_os_string())
 }
 
 #[cfg(test)]
@@ -285,8 +580,6 @@ mod tests {
             &["macos", "accept"],
             &["macos", "daemon", "start"],
             &["macos", "daemon", "install"],
-            &["apply"],
-            &["refresh"],
             &["start"],
             &["machine", "status", "--state-dir", "/tmp/nmd-state"],
             &["machine", "status", "--help"],
@@ -305,8 +598,17 @@ mod tests {
             &["monitor", "config-check", "--config"],
             &["monitor", "config-check", "--config", "--help"],
             &["monitor", "config-check", "--config="],
-            &["install"],
-            &["bootstrap"],
+            &["apply", "now"],
+            &["refresh", "--check"],
+            &["install", "extra"],
+            &["uninstall"],
+            &["monitor", "start"],
+            &["update", "--help"],
+            &["update", "--bogus"],
+            &["adopt"],
+            &["adopt", "--user", "--system"],
+            &["bootstrap", "--help"],
+            &["monitor", "install", "--help"],
         ];
         for argv in delegated {
             assert_eq!(route(&owned(argv), Some(1000)), Route::Delegate, "{argv:?}");
@@ -345,5 +647,149 @@ mod tests {
     #[test]
     fn shell_trampoline_rejects_a_wrapper_without_the_marker() {
         assert_eq!(shell_trampoline("echo hi\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_lifecycle_is_native_including_root() {
+        use crate::capabilities::host_platform;
+        let commands = [
+            &["apply"][..],
+            &["refresh"],
+            &["install"],
+            &["bootstrap"],
+            &["update"],
+            &["update", "--check"],
+            &["monitor", "install"],
+            &["adopt", "--user"],
+            &["adopt", "--system"],
+        ];
+        if host_platform() != "linux" {
+            for argv in commands {
+                assert_eq!(route(&owned(argv), Some(1000)), Route::Delegate, "{argv:?}");
+                assert_eq!(route(&owned(argv), Some(0)), Route::Delegate, "{argv:?}");
+            }
+            return;
+        }
+        assert_eq!(route(&owned(&["apply"]), Some(0)), Route::Apply);
+        assert_eq!(route(&owned(&["apply"]), Some(1000)), Route::Apply);
+        assert_eq!(route(&owned(&["refresh"]), Some(0)), Route::Refresh);
+        assert_eq!(route(&owned(&["install"]), Some(1000)), Route::Install);
+        assert_eq!(
+            route(&owned(&["monitor", "install"]), Some(0)),
+            Route::MonitorInstall
+        );
+        assert_eq!(
+            route(&owned(&["update"]), Some(0)),
+            Route::Update {
+                home: None,
+                check: false
+            }
+        );
+        assert_eq!(
+            route(&owned(&["update", "--check"]), Some(1000)),
+            Route::Update {
+                home: None,
+                check: true
+            }
+        );
+        assert_eq!(
+            route(
+                &owned(&["update", "--home", "/opt/nmd", "--check"]),
+                Some(0)
+            ),
+            Route::Update {
+                home: Some(std::path::PathBuf::from("/opt/nmd")),
+                check: true
+            }
+        );
+        assert_eq!(
+            route(
+                &owned(&["update", "--check", "--home=/opt/nmd"]),
+                Some(1000)
+            ),
+            Route::Update {
+                home: Some(std::path::PathBuf::from("/opt/nmd")),
+                check: true
+            }
+        );
+        assert_eq!(
+            route(&owned(&["adopt", "--user"]), Some(0)),
+            Route::Adopt {
+                home: None,
+                system: false
+            }
+        );
+        assert_eq!(
+            route(
+                &owned(&["adopt", "--home=/tmp/nmd", "--system"]),
+                Some(1000)
+            ),
+            Route::Adopt {
+                home: Some(std::path::PathBuf::from("/tmp/nmd")),
+                system: true
+            }
+        );
+        assert_eq!(
+            route(&owned(&["bootstrap"]), Some(1000)),
+            Route::Bootstrap {
+                system: false,
+                home: None,
+                repository: None,
+                bin_dir: None,
+                manager_only: false,
+                no_path: false,
+            }
+        );
+        assert_eq!(
+            route(
+                &owned(&[
+                    "bootstrap",
+                    "--no-path",
+                    "--repository=file:///tmp/nmd.git",
+                    "--manager-only",
+                    "--bin-dir",
+                    "/tmp/bin",
+                    "--home=/tmp/nmd",
+                    "--system",
+                ]),
+                Some(0)
+            ),
+            Route::Bootstrap {
+                system: true,
+                home: Some(std::path::PathBuf::from("/tmp/nmd")),
+                repository: Some("file:///tmp/nmd.git".into()),
+                bin_dir: Some(std::path::PathBuf::from("/tmp/bin")),
+                manager_only: true,
+                no_path: true,
+            }
+        );
+        assert_eq!(route(&owned(&["version"]), Some(0)), Route::Delegate);
+        assert_eq!(
+            route(&owned(&["macos", "takeover"]), Some(0)),
+            Route::Delegate
+        );
+        assert_eq!(route(&owned(&["uninstall"]), Some(0)), Route::Delegate);
+        assert_eq!(
+            route(&owned(&["update", "--home"]), Some(1000)),
+            Route::Delegate
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn lifecycle_commands_delegate_off_unix() {
+        for argv in [
+            &["apply"][..],
+            &["refresh"],
+            &["install"],
+            &["bootstrap"],
+            &["update"],
+            &["monitor", "install"],
+            &["adopt", "--user"],
+        ] {
+            assert_eq!(route(&owned(argv), Some(1000)), Route::Delegate, "{argv:?}");
+            assert_eq!(route(&owned(argv), Some(0)), Route::Delegate, "{argv:?}");
+        }
     }
 }

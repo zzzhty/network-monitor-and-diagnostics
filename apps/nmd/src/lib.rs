@@ -3,7 +3,10 @@
 //! Phase 1 answers exact `machine capabilities`. Phase 2 also answers `version`,
 //! `help`, `monitor status` (including `--dry-run`), `monitor config-check`, and
 //! `machine status`. Phase 3 serves `gui` and `monitor run` in this process.
-//! Root, install, apply, and the macOS daemon stay on Python.
+//! Phase 4 answers the Linux install scope, `update`, and `apply` / `refresh`.
+//! `local-setup.sh` is still executed for apply. macOS daemon, takeover, and
+//! Windows install stay on Python. The shell still does not exec this binary
+//! as root.
 //! See `docs/rust-single-binary.md`.
 
 mod bridge;
@@ -15,11 +18,15 @@ mod diagnostics;
 mod dispatch;
 mod helptext;
 mod jsonutil;
+#[cfg(unix)]
+mod lifecycle;
 mod localobs;
 mod managed;
 mod output;
 mod panel;
 mod runner;
+#[cfg(unix)]
+mod scope_install;
 mod service;
 mod sha256;
 mod snapshot;

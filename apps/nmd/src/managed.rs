@@ -103,6 +103,18 @@ fn ensure_managed(root: &Path, platform: &str) -> Result<(), Fail> {
     enforce_owner(root, &scope)
 }
 
+pub(crate) fn require_managed(root: &Path, platform: &str) -> Result<(), Fail> {
+    ensure_managed(root, platform)
+}
+
+pub(crate) fn scope_name(root: &Path, platform: &str) -> Result<String, Fail> {
+    scope_of(root, Channel::Version, platform)
+}
+
+pub(crate) fn recorded_home(root: &Path) -> Result<bool, Fail> {
+    managed_home(root, Channel::Version)
+}
+
 #[cfg(unix)]
 fn enforce_owner(root: &Path, scope: &str) -> Result<(), Fail> {
     let uid = file_uid(root)?;
@@ -222,11 +234,20 @@ fn file_uid(path: &Path) -> Result<u32, Fail> {
 
 #[cfg(unix)]
 fn trusted_system_checkout(root: &Path) -> Result<(), Fail> {
+    trusted_system_tree(root, true)
+}
+
+/// `ancestors` is false for an update candidate. The worktree lives under a
+/// temporary directory the caller may not own; Python checks only that tree.
+#[cfg(unix)]
+pub(crate) fn trusted_system_tree(root: &Path, ancestors: bool) -> Result<(), Fail> {
     let mut paths = vec![root.to_path_buf()];
-    let mut parent = root.parent();
-    while let Some(path) = parent {
-        paths.push(path.to_path_buf());
-        parent = path.parent();
+    if ancestors {
+        let mut parent = root.parent();
+        while let Some(path) = parent {
+            paths.push(path.to_path_buf());
+            parent = path.parent();
+        }
     }
     walk_children(root, &mut paths)
         .map_err(|err| Fail::Message(crate::output::errno_text(&err, &display_path(root))))?;
@@ -321,7 +342,7 @@ pub fn default_state_dir() -> PathBuf {
     }
 }
 
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(path) = std::env::var_os("USERPROFILE") {

@@ -116,8 +116,10 @@ fn capabilities_does_not_need_python_on_path() {
 #[test]
 fn missing_python_on_a_delegated_command_exits_127() {
     let temp = Temp::new("no-python");
+    // `apply` is native on Linux. `status` still delegates on every platform,
+    // so a missing python3 is still exit 127.
     let output = Command::new(bin())
-        .args(["apply"])
+        .args(["status"])
         .env("PATH", temp.path())
         .output()
         .unwrap();
