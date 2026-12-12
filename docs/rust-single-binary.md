@@ -6,26 +6,30 @@
 
 ## 当前运行形态
 
-源码树里的 `nmd` 是 Bash 入口，不是业务逻辑。它 `exec python3 -c`，用 Python 做可移植的 `realpath`，再 `os.execv(sys.executable, …)` 换成 `scripts/manager.py`。第二次 exec 用的是解释器自己的 `sys.executable`，这样 uv 的两跳符号链接后面仍是真正的解释器。标准输入、输出、环境和调用参数原样交给 Python。进程被替换，所以调用方看到的 pid 就是最后那个 Python。
+源码树里的 Unix `nmd` 仍是 Bash 入口，不是业务逻辑。默认路径是一行 `exec`：调用者不是 root，且解析后的检出里有一份普通文件、可执行、不是符号链接、组和其他人不可写，路径又正好是 `apps/nmd/target/release/nmd`、同目录的 `nmd.exe`，或 `debug` 下同样两个名字时，执行那份产物。`release` 比 `debug` 优先，无后缀的 `nmd` 比 `nmd.exe` 优先。euid 0、`/usr/bin/id -u` 失败、符号链接、组可写、他人可写，或任何其它路径，都不执行检出产物，改为原来的 `python3 -c` 小程序：`realpath` 入口后再 `os.execv(sys.executable, …)` 换成 `scripts/manager.py`。第二次 exec 用解释器自己的 `sys.executable`，这样 uv 的两跳符号链接后面仍是真正的解释器。标准输入、输出、环境和调用参数原样交给 Python。进程被替换，所以委托之后调用方看到的 pid 就是最后那个 Python。`exec` 前会再用 `/usr/bin/id -u` 判断一次，不用 `PATH` 里的 `id`。
 
-`scripts/manager.py` 按平台分发命令。Linux 上它还调用 `local-setup.sh` 做 mihomo、DNS 和 systemd 的变更。诊断命令进 `scripts/observability.py`。采集循环在 `scripts/nmd_monitor.py`。
+`sudo nmd …` 的 euid 是 0。shell 不执行 `apps/nmd/target/{debug,release}/nmd`，因此也不会以 root 执行用户拥有、组可写、他人可写或符号链接的检出二进制。非 root 仍执行自己构建的、模式合格的那四个文件。系统安装对这四个路径的 root 属主、父目录可写性和符号链接检查仍在 `scripts/install_scope.py` 与 `apps/nmd/src/scope_install.rs`，本阶段不放宽。
 
-常驻进程不经过这个 Bash 入口，安装时把解释器和脚本路径写死：
+Windows 源码入口是 `nmd.cmd` → `nmd.ps1`。合格的 `apps\nmd\target\release\nmd.exe`（否则 debug）存在时启动那份文件，并设置 `NMD_REQUIRE_SAFE_PYTHON=1`。合格指普通文件、不是重解析点，且不落在 `Find-NmdPython` 已经拒绝的 `.local\bin`、`WindowsApps` 或 uv venv 跳板路径。能找到安全解释器时把它的 `sys.executable` 写入 `NMD_PYTHON`。二进制在 Windows 上委托时只用这个绝对路径，不再从 `PATH` 拿 `python3`。没有安全解释器时，委托直接失败，不启动被拦的跳板；不需要 Python 的原生命令仍然运行。没有合格 `nmd.exe` 时，入口仍是 `Find-NmdPython` 加 `scripts\manager.py`。
+
+`scripts/manager.py` 仍是委托后的分发。Linux 上二进制对 `apply` 仍执行 `local-setup.sh`，由它做 mihomo、DNS 和 systemd 的变更。采集循环和回环面板由二进制提供；对应的 Python 模块留在树上。
 
 | 角色 | 谁把它拉起来 | 实际执行的文件 |
 | --- | --- | --- |
-| 源码 CLI | 用户执行 `nmd` | Bash → `python3` → `scripts/manager.py` |
-| Windows CLI | `nmd.cmd` → `nmd.ps1` | `Find-NmdPython` 选中的 `python.exe` + `scripts/manager.py` |
-| Linux 采集器 | systemd 用户或系统单元 | 安装根目录的 `nmd` shell 前门 + `monitor run`（`scripts/install_scope.py` 写入 `ExecStart`）。非 root 时前门 exec 合格产物，否则仍 exec Python。 |
+| 源码 CLI | 用户执行 `nmd` | 非 root 且产物合格时，一行 `exec` 该产物。否则 Bash → `python3` → `scripts/manager.py`。root 永远走 Python。 |
+| Windows 源码 CLI | `nmd.cmd` → `nmd.ps1` | 合格的 `nmd.exe`，否则 `Find-NmdPython` 选中的 `python.exe` + `scripts/manager.py` |
+| Windows 已安装命令 | `%LOCALAPPDATA%\nmd-bin\nmd.cmd` | 安装时生成的 `nmd-entry.ps1` 仍启动记下的解释器 + `scripts/manager.py`。安装不编译 Rust。 |
+| Windows 计划任务 | 任务 `\NMD\Monitor` | 仍是记下的解释器 + `scripts/observability.py` `monitor run` |
+| Linux 采集器 | systemd 用户或系统单元 | 安装根目录的 `nmd` shell 前门 + `monitor run`（`scripts/install_scope.py` 写入 `ExecStart`）。非 root 时前门 exec 合格产物，否则仍 exec Python。系统安装仍拒绝用户拥有的前门文件，以及组可写、他人可写或符号链接的前门目录。 |
 | macOS root supervisor | launchd `KeepAlive`，`/Library/LaunchDaemons` | 新安装的 `ProgramArguments` 指向 root 拥有的 `/Library/Application Support/nmd/nmd`，参数是 `macos daemon supervise`。不指向检出里的 `target/debug` 或 `target/release`。`--home` 仍是安装树。旧 plist 在重新 `daemon install` 之前仍是当时的解释器 + `scripts/nmd_daemon.py`。 |
 | macOS 用户采集器 | 用户 LaunchAgent | 同一个已安装二进制 + `macos daemon run-user`。预检仍接受旧的五参数 Python 形状。 |
-| 本地面板 | `nmd gui`，或上面的 daemon 持有的回环 HTTP | `scripts/observability.py` 提供 `web/` |
-| 桌面壳 | 可选的 Tauri 程序 `nmd-desktop` | 只打开窗口并 spawn `nmd gui --port <port>`。逻辑仍在 Python |
-| VPS 上的 `nmd` | `vps-setup.sh` 复制到 `/usr/local/bin/nmd` | 独立的 shell，只有 `mihomo-update` 和 `geo-update`。家里的 `nmd` 不调用它 |
+| 本地面板 | `nmd gui`，或上面的 daemon 持有的回环 HTTP | 二进制提供 `web/`。`scripts/observability.py` 仍在，供 Windows 计划任务和尚未原生的委托。 |
+| 桌面壳 | 可选的 Tauri 程序 `nmd-desktop` | 只打开窗口并 spawn `nmd gui --port <port>`。不调用 `scripts/*.py`。`native_desktop` 仍是 false。 |
+| VPS 上的 `nmd` | `vps-setup.sh` 复制到 `/usr/local/bin/nmd` | 独立的 shell，只有 `mihomo-update` 和 `geo-update`。家里的 `nmd` 不调用它。本阶段不改。 |
 
-桌面壳在 `apps/desktop/src-tauri`，包名 `nmd-desktop`。它已经是 Rust，但它是 WebKit/GTK 窗口，不是产品逻辑的二进制。面板资源是 `web/` 下的静态文件，由 Python 进程提供。
+桌面壳在 `apps/desktop/src-tauri`，包名 `nmd-desktop`。它已经是 Rust，但它是 WebKit/GTK 窗口，不是产品逻辑的二进制。面板资源是 `web/` 下的静态文件，由 `nmd gui` 读取。
 
-macOS 单次接管是 `sudo nmd macos takeover|rollback|accept`。非 root 时 `scripts/macos_takeover.py` 用绝对路径 `/usr/bin/sudo -- <trusted python> <script> …` 把进程换成 root。解释器要沿有限跳数的、属主可信的符号链接找到普通文件（uv 的布局）。root supervisor 和用户采集器的 plist 在 `daemon install` 时写好，之后不跟着 `PATH` 走。
+macOS 单次接管是 `sudo nmd macos takeover|rollback|accept`。shell 在 euid 0 时不执行检出产物，所以这条仍进入 Python。非 root 时 `scripts/macos_takeover.py` 用绝对路径 `/usr/bin/sudo -- <trusted python> <script> …` 把进程换成 root。解释器要沿有限跳数的、属主可信的符号链接找到普通文件（uv 的布局）。root supervisor 和用户采集器的 plist 在 `daemon install` 时写好，之后不跟着 `PATH` 走。已安装二进制上的 `takeover.start` 仍返回 `prepare_unavailable`。Rust 回滚不能恢复网络时，操作步骤仍是 `sudo nmd macos rollback`。
 
 ## 「单二进制」指什么
 
@@ -36,7 +40,7 @@ macOS 单次接管是 `sudo nmd macos takeover|rollback|accept`。非 root 时 `
 - 桌面壳继续是单独的 `nmd-desktop`。它链接系统 WebView，和 CLI 放进同一个二进制没有好处。它以后仍只 spawn `nmd gui`。
 - `web/` 在逻辑搬完之前仍是安装树里的文件。要不要 `include_str!` 进二进制，放到 Python 已经删除之后再定。
 - `local-setup.sh`、`install.sh`、`vps-setup.sh` 是 shell。VPS 上的 `/usr/local/bin/nmd` 继续是 `vps-setup.sh` 的副本，直到单独的一步替换它。家里的入口不能拿去覆盖 VPS 的命令。
-- Windows 的 `nmd.cmd` / `nmd.ps1` 在二进制真正接住全部命令之前，继续负责挑 Python。智能应用控制要挡的是 uv 生成的 `python.exe` 跳板；Rust 构建的 `nmd.exe` 不是那条路径。脚本里不能出现命令行 `uv venv`。
+- Windows 的 `nmd.cmd` / `nmd.ps1` 在有合格 `nmd.exe` 时启动它。没有这份文件，或命令仍要委托时，继续用 `Find-NmdPython` 挑解释器。智能应用控制要挡的是 uv 生成的 `python.exe` 跳板；Rust 构建的 `nmd.exe` 不是那条路径。脚本里不能出现命令行 `uv venv`。安装后的 `nmd-entry.ps1` 和计划任务在安装会编译并安装这份二进制之前，仍启动记下的解释器。
 
 「单二进制」不表示仓库里立刻没有 Python，也不表示 root 去执行 `target/debug` 里的构建产物。
 
@@ -99,6 +103,43 @@ Windows 的 `nmd.ps1` 不改。VPS 的 shell `nmd` 不改。桌面壳不改。
 
 `nmd.ps1` 改为启动 `nmd.exe`。入口脚本可以收成一行 exec。确认没有单元、plist、桌面壳或文档示例还调用 `scripts/*.py` 之后，再删除对应 Python。`native_desktop` 是否改为 true，跟 JSON 消费者和桌面壳一起改，不在删除 Python 时顺手翻转。
 
+阶段 6 本变更只拿掉默认入口上的 Python。`native_desktop` 仍是 false。没有删除 `scripts/*.py`：下面每一份都还有调用方。VPS 的 `/usr/local/bin/nmd` 和 `local-setup.sh` 的网络变更不在本阶段。
+
+已经切换的默认路径：
+
+- Unix `nmd` 的默认动作是一行 `exec`。`nmd_may_exec_checkout_binary` 在 `exec` 前要求 euid 不是 0，并且路径正好是上面四个检出产物之一，同时通过原来的普通文件、可执行、非符号链接、组和其他人不可写检查。root、未知 uid 和不安全文件仍走 `python3 -c` 小程序。系统安装的属主、可写性和符号链接检查没有放宽，前门名单也没有加长。
+- `nmd.ps1` 先找 `apps\nmd\target\release\nmd.exe`，再找 debug。拒绝重解析点，并套用与 `Find-NmdPython` 相同的 `.local\bin`、`WindowsApps`、uv venv 拒绝。找到二进制时设置 `NMD_REQUIRE_SAFE_PYTHON=1`，并把可选的安全解释器写入 `NMD_PYTHON`。Windows 上的委托只用这个绝对路径；没有安全解释器时委托退出，不从 `PATH` 启动解释器。没有合格 `nmd.exe` 时，仍调用 `Find-NmdPython` 和 `scripts\manager.py`。
+- Unix 委托仍是原来的 `python3 -c` 然后 `os.execv(sys.executable, …)`。不改成直接 `exec python3 scripts/manager.py`，以免 uv 的符号链接和接管重入不一致。二进制在 Windows 上仍等待子进程并传回退出码。Windows 文本输出仍是 CRLF，Unix 仍是 LF。
+
+仍由 Python 执行，所以这些文件留着：
+
+| 模块 | 还在被谁调用 |
+| --- | --- |
+| `scripts/manager.py` | Unix 上 root、未知 uid 和不安全或缺失的产物；Windows 上没有合格 `nmd.exe` 时的 `nmd.ps1`；`install.sh` 与 `install.ps1` 的 `bootstrap`；二进制尚未原生的命令；已安装的 `nmd-entry.ps1` |
+| `scripts/observability.py` | Windows 计划任务 `monitor run`；安装范围仍要求这份文件存在 |
+| `scripts/nmd_monitor.py` | 安装范围仍要求这份文件存在；委托和测试 |
+| `scripts/install_scope.py` | 委托到 `manager.py` 的安装命令；系统前门检查的 Python 实现与 Rust 并列保留 |
+| `scripts/nmd_platform.py` | `manager.py` 与能力 JSON 的对照测试 |
+| `scripts/nmd_windows.py` | Windows 安装入口、计划任务文本 |
+| `scripts/nmd_onboard.py` | `manager.py` 的引导命令 |
+| `scripts/nmd_daemon.py` | 已安装二进制在非 root 时 `exec` 回 Python；旧 plist；`prepare` 与套接字校验 |
+| `scripts/macos_takeover.py` | `sudo nmd macos takeover`、`rollback`、`accept`；非 root 的 sudo 重入；已安装二进制回滚不能恢复时的操作步骤 |
+| `scripts/macos_prepare.py` | 接管前的配置与快照；已安装二进制的 `takeover.start` 返回 `prepare_unavailable`，不在 Rust 里开始新的接管 |
+| `scripts/macos_preflight.py` | `nmd macos preflight` |
+| `scripts/macos_geodata.py` | `nmd macos geodata` |
+| `scripts/macos_coexist.py` | prepare、takeover、daemon 导入 |
+| `scripts/macos_readonly.py` | 二进制桥接仍调用它做已启用的 macOS 只读采集 |
+| `scripts/egress_sources.py` | 二进制桥接；`local-setup.sh` |
+| `scripts/egress_diagnose.py` | 二进制桥接 |
+| `scripts/egress_bench.py` | `egress_sources.py` |
+| `scripts/check-tailscale-dns.py` | `local-setup.sh` |
+| `scripts/check_architecture.py` | CI 与仓库约束 |
+| `scripts/build_icons.py` | `docs/desktop.md` 里的图标生成 |
+
+文档里的 `python3 scripts/macos_*.py` 示例仍指向这些文件，所以不能在同一变更里删掉。systemd 示例单元和桌面壳已经不把 `scripts/*.py` 当命令。新安装的 plist 指向已安装二进制。Windows 计划任务和 `nmd-entry.ps1` 仍调用 Python，因为安装不会 `cargo build`，安装树里不一定有 `nmd.exe`。把这两处改成二进制要和「安装产物里放一份审查过的 `nmd.exe`」同一次做，否则已安装的 `nmd` 和采集任务会断。
+
+macOS 特权接管与回退按阶段 5 再留至少一个发布周期。本阶段不删除 `macos_takeover.py`，不把 `sudo nmd` 指到检出产物，也不把 `prepare_unavailable`、exit 列表或非 root 提权改成没有 Python 退路的实现。
+
 ### 不在上述阶段里的壳
 
 VPS 的 `/usr/local/bin/nmd` 和 `local-setup.sh` 的网络变更单独排期。它们不是这次要停掉的 Python 明文执行路径。
@@ -150,4 +191,4 @@ plist 是安装时的快照。阶段 1 不改这些字符串，不 `bootout`，�
 
 阶段 5：`tests/test_macos_takeover.py`、`tests/test_nmd_daemon.py`、`tests/test_macos_preflight.py`、`tests/test_macos_prepare.py` 在合成夹具上通过。另外用审查过的 plist 文本对比，确认 `ProgramArguments` 指向安装后的二进制。不在 CI 里对真实网络接口做接管。真机步骤仍由操作者按 `docs/macos-mihomo-tailscale.md` 做，不由打开这个变更的人在自己的机器上执行。
 
-阶段 6：仓库搜索确认安装单元、plist、`nmd.ps1` 和桌面壳不再把 `scripts/*.py` 当命令执行之后，再删除对应文件。`python3 scripts/check_architecture.py` 保持通过，且不靠提高 `scripts/architecture_baseline.json` 来放过新的违规。
+阶段 6：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（`apps/nmd`），以及 `python3 -m unittest discover -s tests -p 'test_*.py'`、`python3 scripts/check_architecture.py`。仓库搜索确认桌面壳、systemd 示例和源码 `nmd.ps1` 的默认路径不再把 `scripts/*.py` 当命令；Windows 计划任务、`nmd-entry.ps1`、`install.sh`、`install.ps1`、`local-setup.sh` 和 macOS 接管仍会，所以对应 Python 不删。`native_desktop` 仍是 false。架构检查不靠提高 `scripts/architecture_baseline.json` 来放过新的违规。

@@ -348,6 +348,21 @@ class ScriptContractTests(unittest.TestCase):
             for line in text.splitlines():
                 code = re.sub(r"#.*", "", line)
                 self.assertIsNone(re.search(r"(^|[;&|])\s*uv(\.exe)?\s+venv\b", code, re.I), name)
+        entry = (ROOT / "nmd.ps1").read_text(encoding="utf-8-sig")
+        helper = (ROOT / "scripts" / "nmd_windows.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("Find-NmdExecutable", entry)
+        self.assertIn("Find-NmdPython -Optional", entry)
+        self.assertIn("NMD_REQUIRE_SAFE_PYTHON", entry)
+        self.assertIn("scripts\\manager.py", entry)
+        code = "\n".join(re.sub(r"#.*", "", line) for line in entry.splitlines())
+        self.assertLess(code.index("Find-NmdExecutable"), code.index("manager.py"))
+        self.assertLess(
+            helper.index("apps\\nmd\\target\\release\\nmd.exe"),
+            helper.index("apps\\nmd\\target\\debug\\nmd.exe"),
+        )
+        self.assertIn("ReparsePoint", helper)
+        self.assertIn("Test-NmdBlockedPython", helper)
+        self.assertIn("param([switch]$Optional)", helper)
 
 
 class LayoutOnThisHostTests(unittest.TestCase):

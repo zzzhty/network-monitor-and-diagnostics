@@ -76,6 +76,7 @@ function Test-NmdPythonCandidate {
 }
 
 function Find-NmdPython {
+    param([switch]$Optional)
     $candidates = New-Object System.Collections.Generic.List[string]
     if ($env:NMD_PYTHON) { $candidates.Add($env:NMD_PYTHON) }
     foreach ($name in @('python', 'python3')) {
@@ -110,5 +111,33 @@ function Find-NmdPython {
         $seen[$candidate] = $true
         if (Test-NmdPythonCandidate $candidate) { return $script:NmdPythonExe }
     }
+    if ($Optional) { return }
     Explain-NmdPython
+}
+
+function Test-NmdAcceptableExecutable {
+    param([Parameter(Mandatory)][string]$Path)
+    # Same launcher block as Python: .local\bin, WindowsApps, and a uv venv
+    # Scripts\python.exe. A checkout nmd.exe is owner-writable; that is not
+    # the POSIX group/other bit the Unix front door rejects.
+    if (Test-NmdBlockedPython $Path) { return $false }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    if ($item.PSIsContainer) { return $false }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+    return $true
+}
+
+function Find-NmdExecutable {
+    param([Parameter(Mandatory)][string]$Root)
+    foreach ($relative in @(
+            'apps\nmd\target\release\nmd.exe',
+            'apps\nmd\target\debug\nmd.exe')) {
+        $candidate = Join-Path $Root $relative
+        if (Test-NmdAcceptableExecutable $candidate) { return $candidate }
+    }
 }

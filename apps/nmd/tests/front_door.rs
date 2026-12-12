@@ -1,7 +1,8 @@
 //! The built binary against a fake `python3` and the real capabilities object.
 //!
-//! Unix tests check process replacement. Windows has no `exec`; phase 1 does
-//! not point `nmd.ps1` at this binary.
+//! Unix tests check process replacement. Windows has no `exec`. Phase 6
+//! points `nmd.ps1` at this binary; delegation from that entry uses
+//! `NMD_PYTHON` instead of searching `PATH`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -121,6 +122,8 @@ fn missing_python_on_a_delegated_command_exits_127() {
     let output = Command::new(bin())
         .args(["status"])
         .env("PATH", temp.path())
+        .env_remove("NMD_PYTHON")
+        .env_remove("NMD_REQUIRE_SAFE_PYTHON")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(127), "{:?}", output.stderr);

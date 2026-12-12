@@ -6,9 +6,10 @@
 //! Phase 4 answers the Linux install scope, `update`, and `apply` / `refresh`.
 //! `local-setup.sh` is still executed for apply. Phase 5 runs the macOS
 //! daemon only when this process is the root-owned installed binary.
-//! A checkout build still delegates to Python, and Windows install stays
-//! on Python. The shell still does not exec this binary as root.
-//! See `docs/rust-single-binary.md`.
+//! A checkout build still delegates commands this binary does not answer.
+//! Phase 6 points source `nmd.ps1` at `nmd.exe` when that file is acceptable.
+//! The Unix shell still does not exec a checkout binary as root.
+//! `native_desktop` stays false. See `docs/rust-single-binary.md`.
 
 mod bridge;
 mod capabilities;
