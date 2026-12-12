@@ -230,6 +230,8 @@ nmd macos daemon install
 
 这一步会调用 `sudo`，写入 `/Library/LaunchDaemons` 并 `launchctl bootstrap` 系统任务。它不改 `on_boot`。因为上一步把标志留在 false，这次加载会启动 root 管理器，但不会开始接管。用户 LaunchAgent 写好后下次登录才生效，这次不启动它。`install` 自己不做上面的预检，所以先跑预检再安装。缺配置或仍是占位地址时，install 直接拒绝。
 
+新 plist 的 `ProgramArguments` 第一项是 root 拥有的 `/Library/Application Support/nmd/nmd`，不是检出里的 `target/debug` 或 `target/release`。安装助手把构建产物复制到那个路径，不执行源文件。Python 实现仍在 `scripts/`。已安装二进制上的 `takeover.start` 返回 `prepare_unavailable`，不清除 exit node，也不开始新的接管。完整的切网顺序仍是 `sudo nmd macos takeover`。Rust 回滚若不能把网络装回去，操作步骤仍是 `sudo nmd macos rollback`。睡眠唤醒和同秒重复回退仍未核实。
+
 已经 `stop` 过、需要再加载时：
 
 ```bash

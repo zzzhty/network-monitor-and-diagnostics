@@ -29,7 +29,14 @@ pub struct Panel {
     pub scripts: PathBuf,
     pub web: PathBuf,
     pub platform: String,
+    daemon: Option<DaemonLink>,
     deployment: Mutex<Json>,
+}
+
+struct DaemonLink {
+    socket: PathBuf,
+    config: PathBuf,
+    status_cache: Mutex<Option<(std::time::Instant, Json)>>,
 }
 
 impl Panel {
@@ -65,6 +72,7 @@ impl Panel {
             scripts,
             web,
             platform,
+            daemon: None,
             deployment: Mutex::new(Json::object([
                 ("schema_version", Json::Int(1)),
                 ("status", Json::String("idle".into())),
@@ -78,6 +86,15 @@ impl Panel {
 
     fn config_enabled(&self) -> bool {
         self.config_path.is_some()
+    }
+
+    pub fn with_daemon(mut self, socket: PathBuf, config: PathBuf) -> Self {
+        self.daemon = Some(DaemonLink {
+            socket,
+            config,
+            status_cache: Mutex::new(None),
+        });
+        self
     }
 }
 
@@ -100,9 +117,18 @@ impl Drop for Running {
 pub fn serve(panel: Panel, port: u16, stop: &AtomicBool) -> Result<(), Fail> {
     let listener = bind_loopback(port)?;
     let actual = listener.local_addr().map_err(io_fail)?.port();
-    let mode = mode_of(panel.egress(), panel.config_enabled(), false);
+    let mode = mode_of(
+        panel.egress(),
+        panel.config_enabled(),
+        panel.daemon.is_some(),
+    );
+    let note = if panel.daemon.is_some() {
+        "collector supervised by daemon"
+    } else {
+        "collector runs separately"
+    };
     let _ = crate::output::write_stdout(&format!(
-        "Dashboard: http://127.0.0.1:{actual}/ ({mode}; collector runs separately)\n"
+        "Dashboard: http://127.0.0.1:{actual}/ ({mode}; {note})\n"
     ));
     accept_loop(listener, Arc::new(panel), stop)
 }
@@ -316,12 +342,15 @@ fn stream_body(
 fn dispatch_get(stream: &mut TcpStream, panel: &Panel, path: &str) -> std::io::Result<()> {
     match path {
         "/api/capabilities" => {
-            let body = dashboard_capabilities(
+            let mut body = dashboard_capabilities(
                 &panel.platform,
                 panel.egress(),
                 panel.config_enabled(),
                 panel.deploy_root.is_some(),
             );
+            if let Some(link) = &panel.daemon {
+                body = with_daemon_capabilities(&body, &link.cached_status());
+            }
             write_bytes(
                 stream,
                 200,
@@ -363,11 +392,8 @@ fn dispatch_get(stream: &mut TcpStream, panel: &Panel, path: &str) -> std::io::R
             }
         }
         "/api/config" => config_get(stream, panel),
-        "/api/daemon/status" | "/api/daemon/exits" => write_json(
-            stream,
-            404,
-            &obj(&[("error", Json::String("not_found".into()))]),
-        ),
+        "/api/daemon/status" => daemon_status_get(stream, panel),
+        "/api/daemon/exits" => daemon_exits_get(stream, panel),
         "/" | "/app.js" | "/style.css" | "/logo.png" => static_file(stream, panel, path),
         _ => write_json(
             stream,
@@ -505,7 +531,16 @@ fn dispatch_post(
         deployment_post(stream, panel, host, headers, body_bytes);
         return;
     }
-    if path == "/api/config" {
+    if path == "/api/daemon/takeover/stop" || path == "/api/daemon/takeover/exit" {
+        if panel.daemon.is_none() {
+            let _ = write_json(
+                stream,
+                405,
+                &obj(&[("error", Json::String("read_only".into()))]),
+            );
+            return;
+        }
+    } else if path == "/api/config" {
         if panel.config_path.is_none() {
             let _ = write_json(
                 stream,
@@ -514,10 +549,7 @@ fn dispatch_post(
             );
             return;
         }
-    } else if path == "/api/daemon/takeover/stop"
-        || path == "/api/daemon/takeover/exit"
-        || panel.platform != "linux"
-    {
+    } else if panel.platform != "linux" {
         let _ = write_json(
             stream,
             405,
@@ -541,9 +573,283 @@ fn dispatch_post(
     };
     if path == "/api/config" {
         config_post(stream, panel, &body);
+    } else if path == "/api/daemon/takeover/stop" {
+        daemon_stop_post(stream, panel, &body);
+    } else if path == "/api/daemon/takeover/exit" {
+        daemon_exit_post(stream, panel, &body);
     } else {
         egress_post(stream, panel, path, &body);
     }
+}
+
+fn with_daemon_capabilities(body: &str, status: &Json) -> String {
+    let Ok(mut value) = parse_json(body, false) else {
+        return body.to_string();
+    };
+    let Json::Object(pairs) = &mut value else {
+        return body.to_string();
+    };
+    let available = object_get(status, "error").is_none();
+    let active = matches!(
+        object_get(status, "takeover_active"),
+        Some(Json::Bool(true))
+    );
+    let policy = object_get(status, "on_boot").cloned().unwrap_or(Json::Null);
+    upsert(pairs, "daemon", Json::Bool(true));
+    upsert(pairs, "daemon_available", Json::Bool(available));
+    upsert(pairs, "takeover_active", Json::Bool(active));
+    upsert(pairs, "daemon_boot_policy", policy);
+    dumps(&value, None).unwrap_or_else(|_| body.to_string())
+}
+
+fn daemon_status_get(stream: &mut TcpStream, panel: &Panel) -> std::io::Result<()> {
+    let Some(link) = &panel.daemon else {
+        return write_json(
+            stream,
+            404,
+            &obj(&[("error", Json::String("not_found".into()))]),
+        );
+    };
+    let view = link.cached_status();
+    if object_get(&view, "error").is_some() {
+        write_json(
+            stream,
+            503,
+            &obj(&[
+                ("schema_version", Json::Int(1)),
+                ("error", Json::String("daemon_unavailable".into())),
+            ]),
+        )
+    } else {
+        write_json(stream, 200, &view)
+    }
+}
+
+fn daemon_exits_get(stream: &mut TcpStream, panel: &Panel) -> std::io::Result<()> {
+    let Some(link) = &panel.daemon else {
+        return write_json(
+            stream,
+            404,
+            &obj(&[("error", Json::String("not_found".into()))]),
+        );
+    };
+    match bridge::call(
+        &panel.scripts,
+        "daemon_exits",
+        &obj(&[("config", Json::String(link.config.display().to_string()))]),
+    ) {
+        Ok(value) => write_json(stream, 200, &value),
+        Err(_) => write_json(
+            stream,
+            503,
+            &obj(&[
+                ("schema_version", Json::Int(1)),
+                ("error", Json::String("daemon_unavailable".into())),
+            ]),
+        ),
+    }
+}
+
+fn daemon_stop_post(stream: &mut TcpStream, panel: &Panel, body: &Json) {
+    let Some(link) = &panel.daemon else {
+        let _ = write_json(
+            stream,
+            405,
+            &obj(&[("error", Json::String("read_only".into()))]),
+        );
+        return;
+    };
+    if body.as_object().is_none_or(|pairs| !pairs.is_empty()) {
+        let _ = write_json(
+            stream,
+            400,
+            &obj(&[("error", Json::String("invalid_body".into()))]),
+        );
+        return;
+    }
+    let reply = daemon_rpc(
+        &link.socket,
+        &obj(&[("cmd", Json::String("takeover.stop".into()))]),
+        Duration::from_secs(80),
+    );
+    if object_get(&reply, "error").is_some() || !stop_finished(&reply) {
+        let status = if object_get(&reply, "error").is_some() {
+            503
+        } else {
+            409
+        };
+        let error = if status == 503 {
+            "daemon_unavailable"
+        } else {
+            "rollback_incomplete"
+        };
+        let _ = write_json(
+            stream,
+            status,
+            &obj(&[
+                ("schema_version", Json::Int(1)),
+                ("error", Json::String(error.into())),
+                ("daemon", reply),
+            ]),
+        );
+        return;
+    }
+    let _ = write_json(
+        stream,
+        200,
+        &obj(&[
+            ("result", Json::String("stop_requested".into())),
+            ("daemon", reply),
+        ]),
+    );
+}
+
+fn stop_finished(reply: &Json) -> bool {
+    matches!(
+        object_get(reply, "result").and_then(Json::as_str),
+        Some("rollback_restored" | "not_active" | "stopped")
+    )
+}
+
+fn daemon_exit_post(stream: &mut TcpStream, panel: &Panel, body: &Json) {
+    let Some(link) = &panel.daemon else {
+        let _ = write_json(
+            stream,
+            405,
+            &obj(&[("error", Json::String("read_only".into()))]),
+        );
+        return;
+    };
+    if !exit_body_ok(body) {
+        let _ = write_json(
+            stream,
+            400,
+            &obj(&[("error", Json::String("invalid_body".into()))]),
+        );
+        return;
+    }
+    let reply = bridge::call(
+        &panel.scripts,
+        "daemon_exit_save",
+        &obj(&[
+            ("config", Json::String(link.config.display().to_string())),
+            ("body", body.clone()),
+        ]),
+    );
+    let Ok(reply) = reply else {
+        let _ = write_json(
+            stream,
+            503,
+            &obj(&[
+                ("schema_version", Json::Int(1)),
+                ("error", Json::String("config_unavailable".into())),
+            ]),
+        );
+        return;
+    };
+    if let Some(Json::String(error)) = object_get(&reply, "error") {
+        let status = if error == "config_unavailable" {
+            503
+        } else {
+            409
+        };
+        let _ = write_json(
+            stream,
+            status,
+            &obj(&[
+                ("schema_version", Json::Int(1)),
+                ("error", Json::String(error.clone())),
+            ]),
+        );
+        return;
+    }
+    let _ = write_json(stream, 200, &reply);
+}
+
+fn exit_body_ok(body: &Json) -> bool {
+    let Some(pairs) = body.as_object() else {
+        return false;
+    };
+    let mut server = false;
+    let mut port = false;
+    for (key, _) in pairs {
+        match key.as_str() {
+            "server" => server = true,
+            "port" => port = true,
+            "proxy_name" => {}
+            _ => return false,
+        }
+    }
+    server && port
+}
+
+impl DaemonLink {
+    fn cached_status(&self) -> Json {
+        if let Ok(guard) = self.status_cache.lock() {
+            if let Some((at, value)) = guard.as_ref() {
+                if at.elapsed() < Duration::from_secs(5) {
+                    return value.clone();
+                }
+            }
+        }
+        let fresh = daemon_rpc(
+            &self.socket,
+            &obj(&[("cmd", Json::String("status".into()))]),
+            Duration::from_millis(1500),
+        );
+        if let Ok(mut guard) = self.status_cache.lock() {
+            *guard = Some((std::time::Instant::now(), fresh.clone()));
+        }
+        fresh
+    }
+}
+
+fn daemon_rpc(socket: &Path, message: &Json, timeout: Duration) -> Json {
+    #[cfg(unix)]
+    {
+        unix_daemon_rpc(socket, message, timeout)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket, message, timeout);
+        obj(&[("error", Json::String("daemon_unavailable".into()))])
+    }
+}
+
+#[cfg(unix)]
+fn unix_daemon_rpc(socket: &Path, message: &Json, timeout: Duration) -> Json {
+    use std::os::unix::net::UnixStream;
+    let unavailable = obj(&[("error", Json::String("daemon_unavailable".into()))]);
+    let Ok(text) = dumps(message, None) else {
+        return unavailable;
+    };
+    let mut stream = match UnixStream::connect(socket) {
+        Ok(stream) => stream,
+        Err(_) => return unavailable,
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    if stream.write_all(text.as_bytes()).is_err() || stream.write_all(b"\n").is_err() {
+        return unavailable;
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    while buf.len() <= 4096 {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.contains(&b'\n') || buf.len() > 4096 {
+                    break;
+                }
+            }
+            Err(_) => return unavailable,
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let line = text.split('\n').next().unwrap_or("").trim();
+    parse_json(line, false).unwrap_or(unavailable)
 }
 
 fn read_json(

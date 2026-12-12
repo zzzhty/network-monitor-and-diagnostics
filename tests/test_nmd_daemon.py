@@ -997,11 +997,19 @@ class DaemonInstallTests(unittest.TestCase):
         user_plist = self.user_agents / f"{d.LABEL}.plist"
         data = plistlib.loads(user_plist.read_bytes())
         self.assertEqual(data["Label"], d.LABEL)
-        self.assertEqual(data["ProgramArguments"][:3],
-                         [sys.executable, str(ROOT / "scripts/nmd_daemon.py"), "run-user"])
+        self.assertEqual(data["ProgramArguments"], [
+            str(d.INSTALLED_DAEMON_BINARY), "macos", "daemon", "run-user",
+            "--config", str((self.config_dir / "daemon.json").resolve()),
+            "--home", str(self.checkout.resolve())])
+        joined = "\n".join(data["ProgramArguments"])
+        self.assertNotIn("target/debug", joined)
+        self.assertNotIn("target/release", joined)
         self.assertEqual(data["RunAtLoad"], True)
         self.assertEqual(data["KeepAlive"], True)
-        self.assertIn("install-root", self.sudo_log.read_text())
+        sudo_log = self.sudo_log.read_text()
+        self.assertIn("install-root", sudo_log)
+        self.assertIn("--home", sudo_log)
+        self.assertIn(str(self.checkout.resolve()), sudo_log)
         receipt = d.daemon_receipt(self.checkout)
         self.assertEqual(receipt["paths"]["user_plist"], str(user_plist))
         self.assertEqual(receipt["files"]["root_plist"], {"size": 3, "sha256": "abc"})
@@ -1053,21 +1061,32 @@ class DaemonInstallTests(unittest.TestCase):
             return R()
 
         with patch.object(d.os, "geteuid", return_value=0), \
-                patch.object(d.subprocess, "run", side_effect=fake_run):
+                patch.object(d.subprocess, "run", side_effect=fake_run), \
+                patch.object(d, "installed_binary_ready", return_value=True), \
+                patch.object(d, "stage_installed_binary",
+                             side_effect=AssertionError("staged")):
             reply = d.install_root_plist(self.config_dir / "daemon.json", self.state_dir)
         plist_path = self.root_daemons / f"{d.LABEL}.plist"
         self.assertEqual(reply["root_plist"], str(plist_path))
         self.assertEqual(reply["fingerprint"], d._fingerprint(plist_path))
         data = plistlib.loads(plist_path.read_bytes())
-        self.assertEqual(data["ProgramArguments"][2:4], ["supervise", "--config"])
-        self.assertEqual(data["ProgramArguments"][4],
-                         str((self.config_dir / "daemon.json").resolve()))
-        self.assertEqual(data["ProgramArguments"][6], str(self.state_dir.resolve()))
+        args = data["ProgramArguments"]
+        self.assertEqual(args[0], str(d.INSTALLED_DAEMON_BINARY))
+        self.assertEqual(args[1:4], ["macos", "daemon", "supervise"])
+        self.assertEqual(args[4:6], ["--config",
+                                     str((self.config_dir / "daemon.json").resolve())])
+        self.assertEqual(args[6:8], ["--state-dir", str(self.state_dir.resolve())])
+        self.assertEqual(args[8:10], ["--home", str(ROOT.resolve())])
+        self.assertNotIn("target/debug", "\n".join(args))
+        self.assertNotIn("target/release", "\n".join(args))
         self.assertEqual(calls[0][1], "bootstrap")
         # Modified root plist refuses a reinstall.
         plist_path.write_text("tampered", encoding="utf-8")
         with patch.object(d.os, "geteuid", return_value=0), \
-                patch.object(d.subprocess, "run", side_effect=fake_run):
+                patch.object(d.subprocess, "run", side_effect=fake_run), \
+                patch.object(d, "installed_binary_ready", return_value=True), \
+                patch.object(d, "stage_installed_binary",
+                             side_effect=AssertionError("staged")):
             with self.assertRaises(d.DaemonError):
                 d.install_root_plist(self.config_dir / "daemon.json", self.state_dir)
 
@@ -1109,12 +1128,73 @@ class DaemonInstallTests(unittest.TestCase):
             return R()
 
         with patch.object(d.os, "geteuid", return_value=0), \
-                patch.object(d.subprocess, "run", side_effect=fake_run):
+                patch.object(d.subprocess, "run", side_effect=fake_run), \
+                patch.object(d, "stage_installed_binary",
+                             side_effect=AssertionError("staged")):
             with self.assertRaises(d.DaemonError):
                 d._root_control("start")
             with self.assertRaises(d.DaemonError):
                 d.install_root_plist(self.config_dir / "daemon.json", self.state_dir)
         self.assertEqual(target.read_text(encoding="utf-8"), "foreign")
+
+    def test_root_plist_text_matches_the_installed_binary(self):
+        text = d.root_plist_text(
+            d.INSTALLED_DAEMON_BINARY,
+            "/etc/nmd/daemon.json",
+            "/var/lib/nmd-monitor",
+            "/opt/nmd")
+        expected = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0">\n<dict>\n'
+            '\t<key>Label</key><string>io.github.zzzhty.nmd-daemon</string>\n'
+            '\t<key>ProgramArguments</key>\n\t<array>\n'
+            '\t\t<string>/Library/Application Support/nmd/nmd</string>\n'
+            '\t\t<string>macos</string>\n'
+            '\t\t<string>daemon</string>\n'
+            '\t\t<string>supervise</string>\n'
+            '\t\t<string>--config</string>\n'
+            '\t\t<string>/etc/nmd/daemon.json</string>\n'
+            '\t\t<string>--state-dir</string>\n'
+            '\t\t<string>/var/lib/nmd-monitor</string>\n'
+            '\t\t<string>--home</string>\n'
+            '\t\t<string>/opt/nmd</string>\n'
+            '\t</array>\n'
+            '\t<key>RunAtLoad</key><true/>\n'
+            '\t<key>KeepAlive</key><true/>\n'
+            '\t<key>ThrottleInterval</key><integer>10</integer>\n'
+            '</dict>\n</plist>\n')
+        self.assertEqual(text, expected)
+        self.assertNotIn("target/debug", text)
+        self.assertNotIn("target/release", text)
+        self.assertNotIn("nmd_daemon.py", text)
+
+    def test_root_plist_refuses_a_checkout_build(self):
+        with self.assertRaises(d.DaemonError) as caught:
+            d.root_plist_text(
+                "/tmp/repo/apps/nmd/target/release/nmd",
+                "/etc/nmd/daemon.json",
+                "/var/lib/nmd-monitor",
+                "/opt/nmd")
+        self.assertEqual(str(caught.exception), "checkout_binary_refused")
+        with self.assertRaises(d.DaemonError) as caught:
+            d.root_plist_text(
+                "/tmp/repo/apps/nmd/target/debug/nmd",
+                "/etc/nmd/daemon.json",
+                "/var/lib/nmd-monitor",
+                "/opt/nmd")
+        self.assertEqual(str(caught.exception), "checkout_binary_refused")
+
+    def test_missing_installed_binary_does_not_write_a_plist(self):
+        with patch.object(d.os, "geteuid", return_value=0), \
+                patch.object(d, "installed_binary_ready", return_value=False), \
+                patch.object(d, "stage_installed_binary",
+                             side_effect=d.DaemonError("installed_binary_missing")):
+            with self.assertRaises(d.DaemonError) as caught:
+                d.install_root_plist(self.config_dir / "daemon.json", self.state_dir)
+        self.assertEqual(str(caught.exception), "installed_binary_missing")
+        self.assertFalse((self.root_daemons / f"{d.LABEL}.plist").exists())
 
     def test_root_helpers_refuse_without_euid_zero(self):
         with patch.object(d.os, "geteuid", return_value=501):

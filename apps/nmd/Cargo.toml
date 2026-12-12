@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "NMD product binary. Phase 4 serves Linux install scope, update, and apply; other commands still exec the Python manager."
+description = "NMD product binary. Phase 5 serves the installed macOS daemon; a checkout build still execs the Python manager."
 
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }

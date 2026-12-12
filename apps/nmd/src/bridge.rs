@@ -83,6 +83,51 @@ try:
     elif op == "apply":
         import manager
         finish(True, manager.apply_from_dashboard(Path(payload["root"]), payload.get("node")))
+    elif op == "daemon_exits":
+        import nmd_daemon
+        import macos_prepare
+        listing = macos_prepare.public_exit_listing(macos_prepare.read_advertised_exit_nodes())
+        configured = None
+        error = None
+        try:
+            config = nmd_daemon.load_daemon_config(payload["config"], expected_uid=os.geteuid())
+            inputs = config["takeover"]["inputs"]
+            configured = {
+                "proxy_name": inputs["proxy_name"],
+                "server": inputs["server"],
+                "port": inputs["port"],
+            }
+        except nmd_daemon.DaemonError as exc:
+            error = str(exc)
+        finish(True, {
+            "schema_version": 1,
+            "availability": listing["availability"],
+            "reason": listing["reason"],
+            "nodes": listing["nodes"],
+            "skipped": listing["skipped"],
+            "configured": configured,
+            "config_error": error,
+        })
+    elif op == "daemon_exit_save":
+        import nmd_daemon
+        try:
+            loaded = nmd_daemon.update_takeover_inputs(payload["config"], payload["body"])
+        except nmd_daemon.DaemonError as exc:
+            finish(True, {"error": str(exc)})
+        except OSError:
+            finish(True, {"error": "config_unavailable"})
+        else:
+            inputs = loaded["takeover"]["inputs"]
+            finish(True, {
+                "result": "exit_saved",
+                "on_boot": loaded["takeover"]["on_boot"],
+                "takeover_started": False,
+                "inputs": {
+                    "proxy_name": inputs["proxy_name"],
+                    "server": inputs["server"],
+                    "port": inputs["port"],
+                },
+            })
     else:
         import egress_sources
         directory = payload["dir"]
