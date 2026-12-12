@@ -507,7 +507,7 @@ fn display_checkout(path: &Path) -> String {
     let text = path.to_string_lossy();
     #[cfg(windows)]
     {
-        return text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
     }
     #[cfg(not(windows))]
     {

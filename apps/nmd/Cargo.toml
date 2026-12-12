@@ -7,9 +7,11 @@ publish = false
 description = "NMD product binary. Phase 2 answers read-only commands and execs the Python manager for every other command."
 
 [dependencies]
-libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 ryu = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lib]
 name = "nmd"
