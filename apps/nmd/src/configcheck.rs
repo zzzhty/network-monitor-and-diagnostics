@@ -433,16 +433,17 @@ fn decode_utf16(bytes: &[u8], little: bool, skip_bom: bool) -> Result<String, Fa
     if bytes.len() % 2 != 0 {
         return Err(Fail::diagnostic("UnicodeDecodeError", "utf-16"));
     }
-    let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|chunk| {
-            if little {
-                u16::from_le_bytes([chunk[0], chunk[1]])
-            } else {
-                u16::from_be_bytes([chunk[0], chunk[1]])
-            }
-        })
-        .collect();
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    let mut index = 0;
+    while index < bytes.len() {
+        let chunk = [bytes[index], bytes[index + 1]];
+        units.push(if little {
+            u16::from_le_bytes(chunk)
+        } else {
+            u16::from_be_bytes(chunk)
+        });
+        index += 2;
+    }
     String::from_utf16(&units).map_err(|_| Fail::diagnostic("UnicodeDecodeError", "utf-16"))
 }
 
@@ -452,15 +453,23 @@ fn decode_utf32(bytes: &[u8], little: bool, skip_bom: bool) -> Result<String, Fa
         return Err(Fail::diagnostic("UnicodeDecodeError", "utf-32"));
     }
     let mut text = String::new();
-    for chunk in bytes.chunks_exact(4) {
+    let mut index = 0;
+    while index < bytes.len() {
+        let chunk = [
+            bytes[index],
+            bytes[index + 1],
+            bytes[index + 2],
+            bytes[index + 3],
+        ];
         let unit = if little {
-            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+            u32::from_le_bytes(chunk)
         } else {
-            u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+            u32::from_be_bytes(chunk)
         };
         let ch =
             char::from_u32(unit).ok_or_else(|| Fail::diagnostic("UnicodeDecodeError", "utf-32"))?;
         text.push(ch);
+        index += 4;
     }
     Ok(text)
 }
