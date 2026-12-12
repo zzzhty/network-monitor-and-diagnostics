@@ -88,6 +88,9 @@ impl Panel {
         self.config_path.is_some()
     }
 
+    /// The installed macOS user agent is the only caller. Windows clippy
+    /// builds this crate without that module, so the method is Unix-only.
+    #[cfg(unix)]
     pub fn with_daemon(mut self, socket: PathBuf, config: PathBuf) -> Self {
         self.daemon = Some(DaemonLink {
             socket,

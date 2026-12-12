@@ -1407,8 +1407,75 @@ def user_plist_text(binary, config_path, home):
                           "--home", str(home)])
 
 
+def _installed_directory_trusted(info):
+    """A real root-owned directory that neither group nor other can write."""
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False
+    if info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o022:
+        return False
+    return True
+
+
+def _require_installed_ancestors(binary):
+    """Parent through `/` must each be a real root-owned private directory.
+
+    A group-writable ancestor, including ``/Library/Application Support``
+    on a stock Mac, can replace the next component. A symlink is refused.
+    This walk uses ``lstat`` and does not follow links.
+    """
+    current = Path(binary).parent
+    while True:
+        try:
+            info = os.lstat(current)
+        except OSError as exc:
+            raise DaemonError("installed_binary_untrusted") from exc
+        if not _installed_directory_trusted(info):
+            raise DaemonError("installed_binary_untrusted")
+        if current.parent == current:
+            return
+        current = current.parent
+
+
+def _lock_new_directory(directory):
+    """A directory this install just created. Existing directories are not restamped."""
+    try:
+        os.chmod(directory, 0o755)
+        os.chown(directory, 0, 0)
+        info = os.lstat(directory)
+    except OSError as exc:
+        raise DaemonError("installed_binary_untrusted") from exc
+    if not _installed_directory_trusted(info):
+        raise DaemonError("installed_binary_untrusted")
+
+
+def _prepare_installed_parent(parent):
+    """Create only the missing tail, after the existing ancestor chain is trusted."""
+    parent = Path(parent)
+    missing = []
+    current = parent
+    while True:
+        try:
+            os.lstat(current)
+        except FileNotFoundError:
+            if current.parent == current:
+                raise DaemonError("installed_binary_untrusted")
+            missing.append(current)
+            current = current.parent
+            continue
+        except OSError as exc:
+            raise DaemonError("installed_binary_untrusted") from exc
+        break
+    _require_installed_ancestors(current / "nmd")
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o755)
+        except OSError as exc:
+            raise DaemonError("installed_binary_untrusted") from exc
+        _lock_new_directory(directory)
+
+
 def installed_binary_ready():
-    """True when the installed path is a root-owned regular file."""
+    """True when the installed file and every ancestor are root-owned and private."""
     try:
         info = INSTALLED_DAEMON_BINARY.lstat()
     except OSError:
@@ -1416,6 +1483,10 @@ def installed_binary_ready():
     if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
             or info.st_nlink != 1 or info.st_uid != 0
             or stat.S_IMODE(info.st_mode) & 0o022):
+        return False
+    try:
+        _require_installed_ancestors(INSTALLED_DAEMON_BINARY)
+    except DaemonError:
         return False
     return True
 
@@ -1442,16 +1513,7 @@ def stage_installed_binary(home):
     if source is None:
         raise DaemonError("installed_binary_missing")
     dest = INSTALLED_DAEMON_BINARY
-    parent = dest.parent
-    try:
-        parent_info = parent.lstat()
-    except FileNotFoundError:
-        parent_info = None
-    if parent_info is not None and (
-            stat.S_ISLNK(parent_info.st_mode) or not stat.S_ISDIR(parent_info.st_mode)):
-        raise DaemonError("installed_binary_untrusted")
-    if parent_info is None:
-        parent.mkdir(parents=True, exist_ok=True)
+    _prepare_installed_parent(dest.parent)
     try:
         dest_info = dest.lstat()
     except FileNotFoundError:

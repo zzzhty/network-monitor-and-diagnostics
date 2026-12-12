@@ -174,12 +174,37 @@ pub struct BinaryMeta {
     pub nlink: u64,
 }
 
-pub fn launch_verdict(path: &Path, meta: &BinaryMeta) -> Result<(), &'static str> {
+/// One ancestor of the installed binary. The parent is first.
+#[derive(Clone, Copy, Debug)]
+pub struct DirMeta {
+    pub uid: u32,
+    pub mode: u32,
+    pub symlink: bool,
+    pub directory: bool,
+}
+
+pub fn ancestors_trusted(ancestors: &[DirMeta]) -> Result<(), &'static str> {
+    if ancestors.is_empty() {
+        return Err("installed_binary_untrusted");
+    }
+    for dir in ancestors {
+        if dir.symlink || !dir.directory || dir.uid != 0 || dir.mode & 0o022 != 0 {
+            return Err("installed_binary_untrusted");
+        }
+    }
+    Ok(())
+}
+
+pub fn launch_verdict(
+    path: &Path,
+    meta: &BinaryMeta,
+    ancestors: &[DirMeta],
+) -> Result<(), &'static str> {
     require_launch_target(path)?;
     if meta.symlink || !meta.regular || meta.nlink != 1 || meta.uid != 0 || meta.mode & 0o022 != 0 {
         return Err("installed_binary_untrusted");
     }
-    Ok(())
+    ancestors_trusted(ancestors)
 }
 
 #[cfg(test)]
@@ -310,6 +335,23 @@ mod tests {
         assert!(!text.contains("target/release"));
     }
 
+    fn trusted_chain() -> Vec<DirMeta> {
+        vec![
+            DirMeta {
+                uid: 0,
+                mode: 0o755,
+                symlink: false,
+                directory: true,
+            },
+            DirMeta {
+                uid: 0,
+                mode: 0o755,
+                symlink: false,
+                directory: true,
+            },
+        ]
+    }
+
     #[test]
     fn launch_verdict_requires_a_root_owned_unwritable_regular_file() {
         let ok = BinaryMeta {
@@ -319,23 +361,66 @@ mod tests {
             regular: true,
             nlink: 1,
         };
-        assert!(launch_verdict(installed_daemon_path(), &ok).is_ok());
+        let chain = trusted_chain();
+        assert!(launch_verdict(installed_daemon_path(), &ok, &chain).is_ok());
         let mut group = ok;
         group.mode = 0o775;
         assert_eq!(
-            launch_verdict(installed_daemon_path(), &group).unwrap_err(),
+            launch_verdict(installed_daemon_path(), &group, &chain).unwrap_err(),
             "installed_binary_untrusted"
         );
         let mut user = ok;
         user.uid = 501;
-        assert!(launch_verdict(installed_daemon_path(), &user).is_err());
+        assert!(launch_verdict(installed_daemon_path(), &user, &chain).is_err());
         let mut link = ok;
         link.symlink = true;
         link.regular = false;
-        assert!(launch_verdict(installed_daemon_path(), &link).is_err());
+        assert!(launch_verdict(installed_daemon_path(), &link, &chain).is_err());
         assert_eq!(
-            launch_verdict(Path::new("/tmp/repo/apps/nmd/target/debug/nmd"), &ok).unwrap_err(),
+            launch_verdict(
+                Path::new("/tmp/repo/apps/nmd/target/debug/nmd"),
+                &ok,
+                &chain
+            )
+            .unwrap_err(),
             "checkout_binary_refused"
         );
+    }
+
+    #[test]
+    fn launch_refuses_a_user_owned_group_writable_or_symlink_parent() {
+        let file = BinaryMeta {
+            uid: 0,
+            mode: 0o755,
+            symlink: false,
+            regular: true,
+            nlink: 1,
+        };
+        let mut user_owned = trusted_chain();
+        user_owned[0].uid = 501;
+        assert_eq!(
+            launch_verdict(installed_daemon_path(), &file, &user_owned).unwrap_err(),
+            "installed_binary_untrusted"
+        );
+        let mut group_writable = trusted_chain();
+        group_writable[0].mode = 0o775;
+        assert_eq!(
+            launch_verdict(installed_daemon_path(), &file, &group_writable).unwrap_err(),
+            "installed_binary_untrusted"
+        );
+        let mut parent_link = trusted_chain();
+        parent_link[0].symlink = true;
+        parent_link[0].directory = false;
+        assert_eq!(
+            launch_verdict(installed_daemon_path(), &file, &parent_link).unwrap_err(),
+            "installed_binary_untrusted"
+        );
+        let mut ancestor = trusted_chain();
+        ancestor[1].mode = 0o775;
+        assert_eq!(
+            launch_verdict(installed_daemon_path(), &file, &ancestor).unwrap_err(),
+            "installed_binary_untrusted"
+        );
+        assert!(launch_verdict(installed_daemon_path(), &file, &[]).is_err());
     }
 }

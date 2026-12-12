@@ -24,7 +24,7 @@ use crate::output::{current_euid, error_line};
 
 use super::phase::{recoverable, Supervisor, PHASE_DIRECT};
 use super::plist::{
-    is_checkout_build, is_installed_daemon_path, launch_verdict, BinaryMeta, SOCKET_PATH,
+    is_checkout_build, is_installed_daemon_path, launch_verdict, BinaryMeta, DirMeta, SOCKET_PATH,
 };
 use super::rollback::{rollback, Host, RollbackReport};
 use super::trust::{reexec_argv, RealFs, TrustEnv};
@@ -75,7 +75,31 @@ fn verify_installed(exe: &Path) -> Result<(), &'static str> {
             regular: file_type.is_file(),
             nlink: meta.nlink(),
         },
+        &ancestor_metas(exe)?,
     )
+}
+
+fn ancestor_metas(path: &Path) -> Result<Vec<DirMeta>, &'static str> {
+    let mut current = path
+        .parent()
+        .ok_or("installed_binary_untrusted")?
+        .to_path_buf();
+    let mut metas = Vec::new();
+    loop {
+        let meta = fs::symlink_metadata(&current).map_err(|_| "installed_binary_untrusted")?;
+        let kind = meta.file_type();
+        metas.push(DirMeta {
+            uid: meta.uid(),
+            mode: meta.mode() & 0o777,
+            symlink: kind.is_symlink(),
+            directory: kind.is_dir(),
+        });
+        match current.parent() {
+            Some(parent) if parent != current => current = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    Ok(metas)
 }
 
 enum CommandKind {

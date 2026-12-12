@@ -1186,6 +1186,92 @@ class DaemonInstallTests(unittest.TestCase):
                 "/opt/nmd")
         self.assertEqual(str(caught.exception), "checkout_binary_refused")
 
+    def _stage_home(self):
+        home = self.base / "stage-home"
+        source = home / "apps/nmd/target/release/nmd"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"front-door")
+        return home, source
+
+    def test_directory_trust_rejects_user_group_write_and_symlink(self):
+        def info(mode, uid):
+            return type("Stat", (), {"st_mode": mode, "st_uid": uid})()
+        self.assertFalse(d._installed_directory_trusted(info(stat.S_IFDIR | 0o755, 501)))
+        self.assertFalse(d._installed_directory_trusted(info(stat.S_IFDIR | 0o775, 0)))
+        self.assertFalse(d._installed_directory_trusted(info(stat.S_IFDIR | 0o757, 0)))
+        self.assertFalse(d._installed_directory_trusted(info(stat.S_IFLNK | 0o777, 0)))
+        self.assertTrue(d._installed_directory_trusted(info(stat.S_IFDIR | 0o755, 0)))
+
+    def test_stage_refuses_a_user_owned_parent(self):
+        home, source = self._stage_home()
+        parent = self.base / "user-nmd"
+        parent.mkdir(mode=0o755)
+        dest = parent / "nmd"
+        with patch.object(d, "INSTALLED_DAEMON_BINARY", dest):
+            with self.assertRaises(d.DaemonError) as caught:
+                d.stage_installed_binary(home)
+        self.assertEqual(str(caught.exception), "installed_binary_untrusted")
+        self.assertFalse(dest.exists())
+        self.assertEqual(source.read_bytes(), b"front-door")
+
+    def test_stage_refuses_a_group_writable_parent(self):
+        home, source = self._stage_home()
+        parent = self.base / "group-nmd"
+        parent.mkdir(mode=0o755)
+        os.chmod(parent, 0o775)
+        dest = parent / "nmd"
+        with patch.object(d, "INSTALLED_DAEMON_BINARY", dest):
+            with self.assertRaises(d.DaemonError) as caught:
+                d.stage_installed_binary(home)
+        self.assertEqual(str(caught.exception), "installed_binary_untrusted")
+        self.assertFalse(dest.exists())
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode) & 0o777, 0o775)
+        self.assertEqual(source.read_bytes(), b"front-door")
+
+    def test_stage_refuses_a_parent_symlink(self):
+        home, source = self._stage_home()
+        real = self.base / "real-nmd"
+        real.mkdir(mode=0o755)
+        link = self.base / "link-nmd"
+        link.symlink_to(real)
+        dest = link / "nmd"
+        with patch.object(d, "INSTALLED_DAEMON_BINARY", dest):
+            with self.assertRaises(d.DaemonError) as caught:
+                d.stage_installed_binary(home)
+        self.assertEqual(str(caught.exception), "installed_binary_untrusted")
+        self.assertFalse(dest.exists())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(source.read_bytes(), b"front-door")
+
+    def test_stage_does_not_create_under_an_untrusted_ancestor(self):
+        home, _source = self._stage_home()
+        base = self.base / "open-ancestor"
+        base.mkdir(mode=0o755)
+        os.chmod(base, 0o777)
+        dest = base / "nmd" / "nmd"
+        with patch.object(d, "INSTALLED_DAEMON_BINARY", dest):
+            with self.assertRaises(d.DaemonError) as caught:
+                d.stage_installed_binary(home)
+        self.assertEqual(str(caught.exception), "installed_binary_untrusted")
+        self.assertFalse((base / "nmd").exists())
+
+    def test_a_created_install_directory_is_private_and_root_owned(self):
+        parent = self.base / "trusted-base" / "nmd"
+        parent.parent.mkdir(mode=0o755)
+        chown = []
+
+        def fake_chown(path, uid, gid):
+            chown.append((Path(path), uid, gid))
+
+        with patch.object(d, "_require_installed_ancestors"), \
+                patch.object(d.os, "chown", side_effect=fake_chown), \
+                patch.object(d, "_installed_directory_trusted", return_value=True):
+            d._prepare_installed_parent(parent)
+        self.assertTrue(parent.is_dir())
+        self.assertFalse(parent.is_symlink())
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode) & 0o777, 0o755)
+        self.assertEqual(chown, [(parent, 0, 0)])
+
     def test_missing_installed_binary_does_not_write_a_plist(self):
         with patch.object(d.os, "geteuid", return_value=0), \
                 patch.object(d, "installed_binary_ready", return_value=False), \
