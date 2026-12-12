@@ -209,8 +209,10 @@ ROLLBACK_POLICY = {
 }
 
 # Phase C persistent-daemon policy: the daemon replaces the one-shot absolute
-# deadline with continuous supervision. The one-shot ROLLBACK_POLICY above keeps
-# describing `sudo nmd macos takeover` sessions exactly as before.
+# deadline with continuous supervision. An explicit
+# `takeover-start --rollback-after` is a test timer only. It does not set
+# on_boot and it is not applied to a later boot. The one-shot ROLLBACK_POLICY
+# above keeps describing `sudo nmd macos takeover` sessions exactly as before.
 DAEMON_POLICY = {
     "absolute_deadline": False,
     "snapshot_before_every_start_including_boot": True,
@@ -237,6 +239,11 @@ DAEMON_POLICY = {
     # An unfinished restore is retried. A finished one does not start again.
     "retries_incomplete_rollback": True,
     "vps_tcp_is_critical_health_check": True,
+    # A bare TCP connect to the tailnet SOCKS address can succeed while mihomo
+    # still dials that address out the LAN default interface. The dial check
+    # is critical on its own.
+    "mihomo_socks_dial_is_critical_health_check": True,
+    "opt_in_rollback_after_does_not_set_on_boot": True,
     "independent_rollback_stops_recorded_mihomo": True,
     "startup_validation_confined_to_workdir": True,
     "implemented_in_this_repository": True,
@@ -701,6 +708,24 @@ def _documentation_server(host: str) -> bool:
         "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))
 
 
+_INTERFACE_PIN_KEYS = {"interface-name", "dialer-interface", "exclude-interface", "device"}
+
+
+def find_interface_pin_keys(value: object, path: str = "$") -> list[str]:
+    """Paths of stored keys that would pin a proxy or TUN to an interface."""
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            child = f"{path}.{key}"
+            if key in _INTERFACE_PIN_KEYS:
+                found.append(child)
+            found.extend(find_interface_pin_keys(item, child))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found.extend(find_interface_pin_keys(item, f"{path}[{index}]"))
+    return found
+
+
 def find_hardcoded_utun(value: object, path: str = "$") -> list[str]:
     found: list[str] = []
     if isinstance(value, str):
@@ -821,6 +846,9 @@ def validate_experiment_profile(profile: dict) -> list[str]:
     elif domain_fix.get("isolated_mihomo_check_on_user_machine") != "passed_not_rerun_here":
         errors.append("isolated mihomo check must stay marked as not rerun here")
     errors.extend(f"hardcoded tun interface at {item}" for item in find_hardcoded_utun(profile))
+    errors.extend(
+        f"stored profile must not pin an interface at {item}"
+        for item in find_interface_pin_keys(profile))
     errors.extend(validate_rollback_policy(profile.get("rollback_policy")))
     if profile.get("unverified_claims") != UNVERIFIED_CLAIMS:
         errors.append("unverified claims must stay false")

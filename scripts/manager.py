@@ -31,13 +31,22 @@ import nmd_platform
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "https://github.com/zzzhty/network-monitor-and-diagnostics.git"
 ASSETS = ("mihomo.deb", "geoip.metadb", "GeoSite.dat")
+PKEXEC = Path("/usr/bin/pkexec")
 SERVICE_COMMANDS = {"status", "check", "verify", "logs", "start", "stop",
                     "diagnostics", "restart", "enable", "disable", "setup", "cutover",
-                    "rollback", "test-stop"}
+                    "rollback", "test-stop", "mihomo-update", "geo-update"}
 MUTATING_COMMANDS = SERVICE_COMMANDS - {"status", "check", "verify", "logs", "diagnostics"}
 
 
 class ManagerError(Exception):
+    pass
+
+
+class ManagerBusy(ManagerError):
+    pass
+
+
+class GraphicalAuthorizationError(ManagerError):
     pass
 
 
@@ -130,7 +139,7 @@ def _lock_handle(handle):
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ManagerError("另一个安装/更新/管理操作正在运行，请稍后重试。") from exc
+            raise ManagerBusy("另一个安装/更新/管理操作正在运行，请稍后重试。") from exc
         return
     import msvcrt
     handle.seek(0, os.SEEK_END)
@@ -143,7 +152,7 @@ def _lock_handle(handle):
     except OSError as exc:
         if getattr(exc, "winerror", None) in (32, 33) or exc.errno in (
                 errno.EACCES, errno.EDEADLK, errno.EAGAIN):
-            raise ManagerError("另一个安装/更新/管理操作正在运行，请稍后重试。") from exc
+            raise ManagerBusy("另一个安装/更新/管理操作正在运行，请稍后重试。") from exc
         raise
 
 
@@ -308,7 +317,22 @@ def network_command(root, command):
     run("bash", root / "local-setup.sh", command, "--sources-dir", source_directory(root))
 
 
-def apply(root):
+def apply_with_polkit(root):
+    # Invoke the same managed deployment script as the CLI. Use the system's
+    # interactive policy for the executable, with no terminal prompt fallback.
+    argv = [str(PKEXEC), "--disable-internal-agent", str(root / "local-setup.sh"),
+            "apply", "--sources-dir", str(source_directory(root))]
+    try:
+        subprocess.run(argv, check=True, stdin=subprocess.DEVNULL)
+    except FileNotFoundError as exc:
+        raise GraphicalAuthorizationError("deployment_authorization_unavailable") from exc
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode in (126, 127):
+            raise GraphicalAuthorizationError("deployment_authorization_incomplete") from exc
+        raise
+
+
+def apply(root, *, graphical=False):
     """Make this checkout the running revision. One transaction on every platform.
 
     Pending is written before activation. A failed activation stays pending
@@ -319,14 +343,14 @@ def apply(root):
     # Pending is written before privileged work. A failed download, sudo,
     # validation, or service operation remains visible and retryable.
     setting(root, "pendingApply", "true")
-    lines = activate(root)
+    lines = activate(root, graphical=graphical)
     setting(root, "appliedRevision", git(root, "rev-parse", "HEAD"))
     setting(root, "pendingApply", "false")
     for line in lines:
         print(line, flush=True)
 
 
-def activate(root):
+def activate(root, *, graphical=False):
     """Bring the installed runtime in line with this revision.
 
     Returns lines to print after the revision is recorded. Raising leaves
@@ -335,9 +359,40 @@ def activate(root):
     if nmd_platform.name() == "macos":
         return _activate_macos_daemon(root)
     ensure_assets(root)
-    network_command(root, "apply")
+    if graphical:
+        apply_with_polkit(root)
+    else:
+        network_command(root, "apply")
     network_command(root, "verify")
     return ()
+
+
+def apply_from_dashboard(root, node):
+    """Share the manager transaction and select only after verified deployment."""
+    import egress_sources
+    applied = False
+    try:
+        if nmd_platform.name() != "linux" or not _euid() or scope_of(root) != "user":
+            return {"status": "failed", "applied": False, "error": "deployment_unavailable"}
+        managed(root)
+        with lock(root / ".git" / "nmd.lock"):
+            if node is not None:
+                store = egress_sources.Store(source_directory(root))
+                if node not in egress_sources.inventory(store.load()):
+                    return {"status": "failed", "applied": False, "error": "node_not_found"}
+            apply(root, graphical=True)
+            applied = True
+            if node is not None:
+                egress_sources.select(store, node)
+    except GraphicalAuthorizationError as exc:
+        error = str(exc)
+    except ManagerBusy:
+        error = "deployment_busy"
+    except (ManagerError, egress_sources.SourceError, OSError, ValueError, subprocess.CalledProcessError):
+        error = "deployment_selection_failed" if applied else "deployment_failed"
+    else:
+        return {"status": "succeeded", "applied": True}
+    return {"status": "failed", "applied": applied, "error": error}
 
 
 def _activate_macos_daemon(root):
@@ -466,7 +521,7 @@ def update(root, check_only):
                     print("当前安装仍待应用；运行 nmd apply。已安装常驻守护时，会先做只读预检，"
                       "通过后才执行 daemon restart。", flush=True)
                 else:
-                    print("当前安装仍待系统部署；运行 nmd apply 显式应用。", flush=True)
+                    print("当前安装仍待系统部署；运行 nmd apply 部署配置。它不升级已有的 /usr/bin/mihomo。", flush=True)
             return
         if previous != target:
             # Validate a candidate without replacing the working installation.
@@ -489,7 +544,10 @@ def update(root, check_only):
             except subprocess.CalledProcessError:
                 _restore_pending(root, previous_pending)
                 raise
-        print("代码更新完成；没有应用网络配置或重启服务。需要时运行 nmd apply。", flush=True)
+        print("代码更新完成。没有部署网络配置，没有更换 mihomo，也没有重启服务。", flush=True)
+        if nmd_platform.name() != "macos":
+            print("要部署当前配置，运行 nmd apply。要升级本机核心和地理数据，运行 nmd mihomo-update。"
+                  "要只升级地理数据，运行 nmd geo-update。", flush=True)
         if nmd_platform.name() == "macos" and setting(root, "desktopInstalled") == "true":
             print("桌面壳仍是已安装的那一份；这次更新没有重装 ~/Applications 里的应用，"
                   "菜单名和目录大小写也不会变。需要时运行 nmd desktop install"
@@ -1188,7 +1246,7 @@ NMD macOS：默认只做监控和诊断，不接管流量
 
 安装、更新、应用
   bootstrap --manager-only             建立管理安装。macOS 必须带 --manager-only
-  update [--check]                     快进代码。不部署网络，不重载守护
+  update [--check]                     快进代码。不部署网络，不重载守护，不更换 mihomo
   apply / refresh                      记录当前版本。已安装守护时先补齐缺少的地理数据，
                                        再做只读预检，通过后才 daemon restart。
                                        restart 等于先 stop 再 start。下载或预检失败不 stop。
@@ -1220,8 +1278,10 @@ NMD macOS：默认只做监控和诊断，不接管流量
                                        才可能马上接管。
                                        on-boot、init、onboard 成功 JSON 里的 loaded_daemon: false
                                        表示这条命令没有去加载守护，不表示守护处于未加载
-  macos daemon install|uninstall|start|stop|restart|status|takeover-start|takeover-stop
+  macos daemon install|uninstall|start|stop|restart|status|takeover-start [--rollback-after DURATION]|takeover-stop
                                        root supervisor 与用户 daemon。这些动作不改 on_boot。
+                                       takeover-start --rollback-after 5m 只给这一次接管定时，
+                                       到期走同一回退，原因是 rollback_after。不写入 on_boot。
                                        restart 等于先 stop 再 start。stop 失败不 start。
                                        未加载的 root job 会在 start 里 bootstrap 已安装的 plist。
                                        用户 LaunchAgent 不在这次 restart 里。预检失败则不 stop。
@@ -1229,7 +1289,7 @@ NMD macOS：默认只做监控和诊断，不接管流量
   macos accept                         2 分钟验收：独立 root 回退进程就绪后才改网络
   macos takeover|rollback              实验性 sudo 前台接管。见 docs/macos-mihomo-tailscale.md
 
-Linux 的网络部署与 systemd 生命周期在 macOS 不支持。
+Linux 的网络部署与 systemd 生命周期在 macOS 不支持。mihomo-update 与 geo-update 也只在 Linux。Darwin 核心仍是仓库里的固定版本。
 子命令一览：nmd macos
 """
 
@@ -1241,7 +1301,7 @@ nmd macos 子命令。这是实验路径，不是默认监控。总览见 nmd he
   preflight [--tier readonly|daemon|takeover] [--json|--summary]
   daemon init --inputs FILE [--mihomo PATH]
   daemon on-boot [on|off|status]
-  daemon install|uninstall|start|stop|restart|status|takeover-start|takeover-stop
+  daemon install|uninstall|start|stop|restart|status|takeover-start [--rollback-after DURATION]|takeover-stop
   accept --inputs FILE --state-dir DIR
   takeover --inputs FILE
   rollback [--state-dir DIR]
@@ -1410,107 +1470,178 @@ def macos_status_index(root):
         print(line, flush=True)
 
 
-def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    command = argv[0] if argv else "help"
-    platform = nmd_platform.name()
-    if command == "demo":
-        raise ManagerError("没有 demo 命令。合成数据用 nmd gui --dry-run，或 nmd monitor status --dry-run。")
-    if command == "daemon":
+
+_ABSENT_COMMANDS = {
+    "demo": "没有 demo 命令。合成数据用 nmd gui --dry-run，或 nmd monitor status --dry-run。",
+    "daemon": (
+        "没有顶层 daemon 命令。macOS 的 root 管理器是 nmd macos daemon。"
+        "Linux 的 mihomo 仍用顶层 start、stop、restart。本命令没有加载 launchd。"),
+}
+
+_MONITOR_SERVICE_ACTIONS = {
+    "install", "uninstall", "start", "stop", "restart", "enable", "disable",
+    "logs", "service-status",
+}
+
+_WINDOWS_REJECTED = set(SERVICE_COMMANDS) | set(MUTATING_COMMANDS) | {
+    "apply", "refresh", "install-cli", "adopt", "desktop", "source", "channel",
+}
+
+# Shared diagnostic commands. macOS adds the experimental controller and apply.
+_DIAGNOSTIC_COMMANDS = {"monitor", "gui", "machine", "help", "--help", "-h", "version"}
+_MACOS_COMMANDS = _DIAGNOSTIC_COMMANDS | {
+    "desktop", "bootstrap", "update", "apply", "refresh", "macos", "onboard", "status",
+}
+
+
+def _dispatch_onboard(argv):
+    from nmd_onboard import main as onboard_main
+    raise SystemExit(onboard_main(argv))
+
+
+def _windows_answered(command):
+    """Reject Linux-only commands. True when Windows help was printed."""
+    if command in _WINDOWS_REJECTED:
         raise ManagerError(
-            "没有顶层 daemon 命令。macOS 的 root 管理器是 nmd macos daemon。"
-            "Linux 的 mihomo 仍用顶层 start、stop、restart。本命令没有加载 launchd。")
-    if command == "onboard":
-        from nmd_onboard import main as onboard_main
-        raise SystemExit(onboard_main(argv[1:]))
-    service_actions = {"install", "uninstall", "start", "stop", "restart", "enable", "disable", "logs", "service-status"}
-    if platform == "windows":
-        rejected = set(SERVICE_COMMANDS) | set(MUTATING_COMMANDS) | {
-            "apply", "refresh", "install-cli", "adopt", "desktop", "source", "channel"}
-        if command in rejected:
-            raise ManagerError(
-                "此命令仅支持 Linux。Windows 只运行本机采集和诊断；"
-                "网络部署、出口来源、systemd 和桌面壳安装不在此平台。")
-        if command in {"help", "--help", "-h"}:
-            print("NMD Windows：本机采集与诊断（不接管流量）\n"
-                  "  monitor config-check --config FILE\n"
-                  "  monitor run --config FILE [--state-dir DIR] [--once]  前台采集\n"
-                  "  monitor status [--state-dir DIR] [--dry-run]  --dry-run 只打印合成快照\n"
-                  "  monitor install    登记当前用户的计划任务，不启动、不设登录触发\n"
-                  "  monitor enable     登录时启动；不立即采集\n"
-                  "  monitor disable    取消登录触发；不停止正在运行的采集\n"
-                  "  monitor start|stop|restart|service-status|logs|uninstall\n"
-                  "  gui [--port PORT] [--dry-run]  面板可编辑监控配置；--dry-run 只用合成数据\n"
-                  "  machine capabilities | machine status\n"
-                  "  bootstrap          当前用户安装（不要加 --system）\n"
-                  "  update [--check]   快进更新代码，不部署网络、不重启任务\n"
-                  "  install / uninstall\n"
-                  "Linux 的 mihomo、Tailscale、VPS 与 systemd 在 Windows 不支持。\n"
-                  "计划任务在登录后运行，不等同于开机即采集。详见 docs/windows.md。")
+            "此命令仅支持 Linux。Windows 只运行本机采集和诊断；"
+            "网络部署、出口来源、systemd 和桌面壳安装不在此平台。")
+    if command in {"help", "--help", "-h"}:
+        print("NMD Windows：本机采集与诊断（不接管流量）\n"
+              "  monitor config-check --config FILE\n"
+              "  monitor run --config FILE [--state-dir DIR] [--once]  前台采集\n"
+              "  monitor status [--state-dir DIR] [--dry-run]  --dry-run 只打印合成快照\n"
+              "  monitor install    登记当前用户的计划任务，不启动、不设登录触发\n"
+              "  monitor enable     登录时启动；不立即采集\n"
+              "  monitor disable    取消登录触发；不停止正在运行的采集\n"
+              "  monitor start|stop|restart|service-status|logs|uninstall\n"
+              "  gui [--port PORT] [--dry-run]  面板可编辑监控配置；--dry-run 只用合成数据\n"
+              "  machine capabilities | machine status\n"
+              "  bootstrap          当前用户安装（不要加 --system）\n"
+              "  update [--check]   快进更新代码，不部署网络、不重启任务\n"
+              "  install / uninstall\n"
+              "Linux 的 mihomo、Tailscale、VPS 与 systemd 在 Windows 不支持。\n"
+              "计划任务在登录后运行，不等同于开机即采集。详见 docs/windows.md。")
+        return True
+    return False
+
+
+def _other_platform_answered(command, argv, platform):
+    """Reject commands this platform does not run. True when already answered."""
+    # User-level shell lifecycle, code update, and an explicit apply that
+    # reloads an installed daemon after preflight. That reload can roll
+    # back an active takeover. Linux network deploy and systemd stay
+    # unsupported. `macos` is the experimental takeover controller.
+    allowed = _MACOS_COMMANDS if platform == "macos" else _DIAGNOSTIC_COMMANDS
+    if platform == "macos" and command in MACOS_LIFECYCLE_REJECTION:
+        raise ManagerError(MACOS_LIFECYCLE_REJECTION[command])
+    if (command not in allowed
+            or (command == "monitor" and len(argv) > 1 and argv[1] in _MONITOR_SERVICE_ACTIONS)):
+        raise ManagerError("此命令仅支持 Linux；macOS 仅支持源码诊断 CLI、只读诊断 GUI"
+                           "（「设置与帮助」页可编辑监控配置）、"
+                           "管理安装（bootstrap --manager-only）、代码更新、"
+                           "nmd apply / refresh（预检通过后才重载已安装的常驻守护）、"
+                           "用户级桌面壳与常驻守护（nmd macos daemon）；"
+                           "不管理 Linux 网络部署或 systemd。")
+    if command in {"help", "--help", "-h"}:
+        print(MACOS_HELP, end="")
+        return True
+    if command == "version":
+        if argv[1:]:
+            raise ManagerError("version 不接受额外参数。")
+        print(git(ROOT, "rev-parse", "HEAD"))
+        return True
+    if platform == "macos" and command == "status":
+        if argv[1:]:
+            raise ManagerError("status 不接受额外参数。")
+        macos_status_index(ROOT)
+        return True
+    return False
+
+
+def _dispatch_sources(argv, platform):
+    import json
+    import egress_sources
+    try:
+        installed = (ROOT / ".git").is_dir() and setting(ROOT, "home") == str(ROOT)
+        if installed:
+            managed(ROOT)
+        egress_sources.main(argv[1:], directory=source_directory(ROOT), allow_directory_override=not installed)
+    except (egress_sources.SourceError, OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        code = str(exc) if isinstance(exc, egress_sources.SourceError) else "source_operation_failed"
+        print(json.dumps({"schema_version": 1, "error": code}), file=sys.stderr)
+        raise SystemExit(1)
+    return
+
+
+def _dispatch_update(argv, platform):
+    parser = argparse.ArgumentParser(prog="nmd update")
+    parser.add_argument("--home", type=Path, default=ROOT,
+                        help="明确选择已有管理安装（旧版本迁移时由新版源码运行）")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args(argv[1:])
+    update(args.home.expanduser().resolve(), args.check)
+    return
+
+
+def _dispatch_adopt(argv, platform):
+    parser = argparse.ArgumentParser(prog="nmd adopt")
+    parser.add_argument("--home", type=Path, default=ROOT)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--user", action="store_true")
+    group.add_argument("--system", action="store_true")
+    args = parser.parse_args(argv[1:])
+    adopt(args.home.expanduser().resolve(), "system" if args.system else "user")
+
+
+def _dispatch_diagnostics(argv, platform):
+    command = argv[0]
+    # Observability also works in an uninstalled checkout, without sudo.
+    from observability import main as observe, run_synthetic_if_requested
+    try:
+        if run_synthetic_if_requested(argv):
             return
-    if platform not in ("linux", "windows"):
-        allowed = {"monitor", "gui", "machine", "help", "--help", "-h", "version"}
-        if platform == "macos":
-            # User-level shell lifecycle, code update, and an explicit apply that
-            # reloads an installed daemon after preflight. That reload can roll
-            # back an active takeover. Linux network deploy and systemd stay
-            # unsupported. `macos` is the experimental takeover controller.
-            allowed |= {"desktop", "bootstrap", "update", "apply", "refresh", "macos", "onboard", "status"}
-        if platform == "macos" and command in MACOS_LIFECYCLE_REJECTION:
-            raise ManagerError(MACOS_LIFECYCLE_REJECTION[command])
-        if (command not in allowed
-                or (command == "monitor" and len(argv) > 1 and argv[1] in service_actions)):
-            raise ManagerError("此命令仅支持 Linux；macOS 仅支持源码诊断 CLI、只读诊断 GUI"
-                               "（「设置与帮助」页可编辑监控配置）、"
-                               "管理安装（bootstrap --manager-only）、代码更新、"
-                               "nmd apply / refresh（预检通过后才重载已安装的常驻守护）、"
-                               "用户级桌面壳与常驻守护（nmd macos daemon）；"
-                               "不管理 Linux 网络部署或 systemd。")
-        if command in {"help", "--help", "-h"}:
-            print(MACOS_HELP, end="")
-            return
-        if command == "version":
-            if argv[1:]:
-                raise ManagerError("version 不接受额外参数。")
-            print(git(ROOT, "rev-parse", "HEAD"))
-            return
-        if platform == "macos" and command == "status":
-            if argv[1:]:
-                raise ManagerError("status 不接受额外参数。")
-            macos_status_index(ROOT)
-            return
-    if command in {"source", "channel"}:
+        kwargs = {"sources_dir": None}
+        if platform == "linux":
+            kwargs["sources_dir"] = source_directory(ROOT)
+        if (platform == "linux"
+                and (ROOT / ".git").is_dir() and setting(ROOT, "home") == str(ROOT)):
+            scope = scope_of(ROOT)
+            kwargs = {"state_dir": Path(setting(ROOT, "stateDir")),
+                      "config_file": Path(setting(ROOT, "configDir")) / "monitor.json",
+                      "sources_dir": source_directory(ROOT)}
+            if (scope == "system" and not any(arg in {"--help", "-h"} for arg in argv)
+                    and not (command == "machine" and argv[1:] == ["capabilities"])):
+                import pwd
+                try:
+                    account = pwd.getpwnam("nmd-monitor")
+                except KeyError:
+                    raise ManagerError("系统 monitor 尚未安装；管理员先运行 nmd monitor install。")
+                if _euid() != account.pw_uid:
+                    raise ManagerError("系统监控数据仅限 nmd-monitor UID；GUI/读取请由管理员以该身份运行，或使用个人模式。不会放宽权限。")
+            if (command == "gui" and scope == "user" and _euid()
+                    and ROOT.stat().st_uid == _euid() and os.access(PKEXEC, os.X_OK)):
+                kwargs["deploy"] = lambda node: apply_from_dashboard(ROOT, node)
+        elif (platform == "windows"
+                and (ROOT / ".git").is_dir() and setting(ROOT, "home") == str(ROOT)):
+            kwargs = {"state_dir": Path(setting(ROOT, "stateDir")),
+                      "config_file": Path(setting(ROOT, "configDir")) / "monitor.json",
+                      "sources_dir": None}
+        elif (platform == "macos" and command == "gui"
+                and (ROOT / ".git").is_dir() and setting(ROOT, "home") == str(ROOT)):
+            # Manager-only install: the dashboard edits the recorded config
+            # file; uninstalled checkouts use the XDG default on their own.
+            kwargs["config_file"] = Path(setting(ROOT, "configDir")) / "monitor.json"
+        observe(argv, **kwargs)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         import json
-        import egress_sources
-        try:
-            installed = (ROOT / ".git").is_dir() and setting(ROOT, "home") == str(ROOT)
-            if installed:
-                managed(ROOT)
-            egress_sources.main(argv[1:], directory=source_directory(ROOT), allow_directory_override=not installed)
-        except (egress_sources.SourceError, OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
-            code = str(exc) if isinstance(exc, egress_sources.SourceError) else "source_operation_failed"
-            print(json.dumps({"schema_version": 1, "error": code}), file=sys.stderr)
-            raise SystemExit(1)
-        return
-    if command == "update":
-        parser = argparse.ArgumentParser(prog="nmd update")
-        parser.add_argument("--home", type=Path, default=ROOT,
-                            help="明确选择已有管理安装（旧版本迁移时由新版源码运行）")
-        parser.add_argument("--check", action="store_true")
-        args = parser.parse_args(argv[1:])
-        update(args.home.expanduser().resolve(), args.check)
-        return
-    if command == "adopt":
-        parser = argparse.ArgumentParser(prog="nmd adopt")
-        parser.add_argument("--home", type=Path, default=ROOT)
-        group = parser.add_mutually_exclusive_group(required=True)
-        group.add_argument("--user", action="store_true")
-        group.add_argument("--system", action="store_true")
-        args = parser.parse_args(argv[1:])
-        adopt(args.home.expanduser().resolve(), "system" if args.system else "user")
-        return
-    if command == "monitor" and len(argv) == 2 and argv[1] in {
-            "install", "uninstall", "start", "stop", "restart", "enable", "disable", "logs", "service-status"}:
+        print(json.dumps({"schema_version": 1, "error": type(exc).__name__,
+                          "message": "diagnostics operation failed; check config, state permissions, or collector lock"}))
+        raise SystemExit(1)
+    return
+
+
+def _dispatch_monitor(argv, platform):
+    if len(argv) == 2 and argv[1] in _MONITOR_SERVICE_ACTIONS:
         managed(ROOT)
         with lock(ROOT / ".git/nmd.lock"):
             if argv[1] == "install":
@@ -1528,112 +1659,100 @@ def main(argv=None):
                 install_scope.check_monitor(ROOT, scope_of(ROOT), Path(setting(ROOT, "configDir")))
                 install_scope.service(scope_of(ROOT), "status" if argv[1] == "service-status" else argv[1])
         return
-    if command == "desktop":
-        if not argv[1:] or argv[1] in {"-h", "--help", "help"}:
-            print("用法: nmd desktop install|uninstall|status 或 nmd desktop autostart on|off\n"
-                  "用户级桌面壳(Linux/macOS);构建需要 Rust 工具链。详见 docs/desktop.md。", flush=True)
-            return
-        managed(ROOT)
-        with lock(ROOT / ".git" / "nmd.lock"):
-            desktop_main(ROOT, argv[1:])
+
+    _dispatch_diagnostics(argv, platform)
+
+
+def _dispatch_desktop(argv, platform):
+    if not argv[1:] or argv[1] in {"-h", "--help", "help"}:
+        print("用法: nmd desktop install|uninstall|status 或 nmd desktop autostart on|off\n"
+              "用户级桌面壳(Linux/macOS);构建需要 Rust 工具链。详见 docs/desktop.md。", flush=True)
         return
-    if command == "macos":
-        # Darwin-only by construction: on Linux the platform gate above never
-        # opens this path, and the controller itself re-execs under sudo —
-        # so never let another platform fall through into that re-exec.
-        if platform != "macos":
-            print(f"未知命令: {command}", file=sys.stderr)
-            raise SystemExit(2)
-        if len(argv) > 1 and argv[1] in MACOS_WRONG_PREFIX:
-            print(MACOS_WRONG_PREFIX[argv[1]], file=sys.stderr)
-            raise SystemExit(2)
-        if argv[1:2] == ["preflight"]:
-            from macos_preflight import main as preflight_main
-            raise SystemExit(preflight_main(argv[2:]))
-        if argv[1:2] == ["geodata"]:
-            from macos_geodata import main as geodata_main
-            raise SystemExit(geodata_main(argv[2:]))
-        if argv[1:2] == ["daemon"]:
-            from nmd_daemon import cli_daemon
-            raise SystemExit(cli_daemon(argv[2:]))
-        if len(argv) == 1 or argv[1] in {"help", "-h", "--help"}:
-            print(MACOS_SUBCOMMANDS, end="")
-            return
-        if argv[1] not in {"accept", "takeover", "rollback",
-                           "rollback-watch", "rollback-sentinel"}:
-            print(MACOS_SUBCOMMANDS, end="", file=sys.stderr)
-            raise SystemExit(2)
-        from macos_takeover import main as takeover_cli
-        raise SystemExit(takeover_cli(argv[1:]))
-    if command in {"monitor", "gui", "machine"}:
-        # Observability also works in an uninstalled checkout, without sudo.
-        from observability import main as observe, run_synthetic_if_requested
-        try:
-            if run_synthetic_if_requested(argv):
-                return
-            kwargs = {"sources_dir": None}
-            if platform == "linux":
-                kwargs["sources_dir"] = source_directory(ROOT)
-            if (platform == "linux"
-                    and (ROOT / ".git").is_dir() and setting(ROOT, "home") == str(ROOT)):
-                scope = scope_of(ROOT)
-                kwargs = {"state_dir": Path(setting(ROOT, "stateDir")),
-                          "config_file": Path(setting(ROOT, "configDir")) / "monitor.json",
-                          "sources_dir": source_directory(ROOT)}
-                if (scope == "system" and not any(arg in {"--help", "-h"} for arg in argv)
-                        and not (command == "machine" and argv[1:] == ["capabilities"])):
-                    import pwd
-                    try:
-                        account = pwd.getpwnam("nmd-monitor")
-                    except KeyError:
-                        raise ManagerError("系统 monitor 尚未安装；管理员先运行 nmd monitor install。")
-                    if _euid() != account.pw_uid:
-                        raise ManagerError("系统监控数据仅限 nmd-monitor UID；GUI/读取请由管理员以该身份运行，或使用个人模式。不会放宽权限。")
-            elif (platform == "windows"
-                    and (ROOT / ".git").is_dir() and setting(ROOT, "home") == str(ROOT)):
-                kwargs = {"state_dir": Path(setting(ROOT, "stateDir")),
-                          "config_file": Path(setting(ROOT, "configDir")) / "monitor.json",
-                          "sources_dir": None}
-            elif (platform == "macos" and command == "gui"
-                    and (ROOT / ".git").is_dir() and setting(ROOT, "home") == str(ROOT)):
-                # Manager-only install: the dashboard edits the recorded config
-                # file; uninstalled checkouts use the XDG default on their own.
-                kwargs["config_file"] = Path(setting(ROOT, "configDir")) / "monitor.json"
-            observe(argv, **kwargs)
-        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-            import json
-            print(json.dumps({"schema_version": 1, "error": type(exc).__name__,
-                              "message": "diagnostics operation failed; check config, state permissions, or collector lock"}))
-            raise SystemExit(1)
+    managed(ROOT)
+    with lock(ROOT / ".git" / "nmd.lock"):
+        desktop_main(ROOT, argv[1:])
+    return
+
+
+def _dispatch_macos(argv, platform):
+    command = argv[0]
+    # Darwin-only by construction: on Linux the platform gate above never
+    # opens this path, and the controller itself re-execs under sudo —
+    # so never let another platform fall through into that re-exec.
+    if platform != "macos":
+        print(f"未知命令: {command}", file=sys.stderr)
+        raise SystemExit(2)
+    if len(argv) > 1 and argv[1] in MACOS_WRONG_PREFIX:
+        print(MACOS_WRONG_PREFIX[argv[1]], file=sys.stderr)
+        raise SystemExit(2)
+    if argv[1:2] == ["preflight"]:
+        from macos_preflight import main as preflight_main
+        raise SystemExit(preflight_main(argv[2:]))
+    if argv[1:2] == ["geodata"]:
+        from macos_geodata import main as geodata_main
+        raise SystemExit(geodata_main(argv[2:]))
+    if argv[1:2] == ["daemon"]:
+        from nmd_daemon import cli_daemon
+        raise SystemExit(cli_daemon(argv[2:]))
+    if len(argv) == 1 or argv[1] in {"help", "-h", "--help"}:
+        print(MACOS_SUBCOMMANDS, end="")
         return
-    if command == "bootstrap":
-        parser = argparse.ArgumentParser(description="克隆独立 NMD 安装；默认个人模式，系统模式需 --system")
-        parser.add_argument("--system", action="store_true")
-        parser.add_argument("--home", type=Path)
-        parser.add_argument("--repository", default=os.environ.get("NMD_REPOSITORY", REPOSITORY))
-        parser.add_argument("--bin-dir", type=Path)
-        parser.add_argument("--manager-only", action="store_true", help="仅安装管理命令，暂不部署系统")
-        parser.add_argument("--no-path", action="store_true", help="不修改 shell PATH 文件")
-        bootstrap(parser.parse_args(argv[1:]))
-        return
-    if command in ("help", "--help", "-h"):
-        print("通道管理：nmd channel --help（兼容 nmd source；私有配置、显式刷新和选择）\n独立诊断：nmd monitor --help | nmd gui --help | nmd machine capabilities\n合成数据：nmd monitor status --dry-run | nmd gui --dry-run\n\n"
-              "  onboard                 交互终端逐项填写。端口直接回车为 1080。确认前不下载、不写配置。\n"
-              "                         非终端请用 onboard --server ADDR --port 1080 或 --inputs FILE。\n"
-              "                         Tailscale 缺失则停止（仓库没有安装器）。\n"
-              "                         mihomo 缺失时只跑 fetch-assets.sh 下载 deb，不 dpkg、不 setup、不 apply。\n"
-              "                         /usr/bin/mihomo 仍不可执行则不写端点文件。不要 sudo\n\n"
-              "NMD 生命周期：\n  install      安装当前 scope 的 monitor 单元（不自动启动）\n"
-              "  update --check  拉取 main 并查看可用更新\n  update       校验、快进更新代码（不 apply）\n"
-              "  apply / refresh  重新应用当前版本，不拉取远端\n"
-              "  monitor install/start/stop/restart/enable/disable/logs/service-status/uninstall\n"
-              "               管理已记录 scope 的采集器（独立于 mihomo）\n"
-              "  uninstall    卸载采集器和命令链接；保留配置、历史与代码\n"
-              "  desktop install/uninstall/status/autostart on|off\n"
-              "               用户级桌面壳（Linux/macOS，构建需 Rust；见 docs/desktop.md）\n"
-              "  version      查看管理安装版本\n  install-cli  修复已安装的命令链接\n", flush=True)
-        run("bash", ROOT / "local-setup.sh", "help")
-        return
+    if argv[1] not in {"accept", "takeover", "rollback",
+                       "rollback-watch", "rollback-sentinel"}:
+        print(MACOS_SUBCOMMANDS, end="", file=sys.stderr)
+        raise SystemExit(2)
+    from macos_takeover import main as takeover_cli
+    raise SystemExit(takeover_cli(argv[1:]))
+
+
+def _dispatch_bootstrap(argv, platform):
+    parser = argparse.ArgumentParser(description="克隆独立 NMD 安装；默认个人模式，系统模式需 --system")
+    parser.add_argument("--system", action="store_true")
+    parser.add_argument("--home", type=Path)
+    parser.add_argument("--repository", default=os.environ.get("NMD_REPOSITORY", REPOSITORY))
+    parser.add_argument("--bin-dir", type=Path)
+    parser.add_argument("--manager-only", action="store_true", help="仅安装管理命令，暂不部署系统")
+    parser.add_argument("--no-path", action="store_true", help="不修改 shell PATH 文件")
+    bootstrap(parser.parse_args(argv[1:]))
+    return
+
+
+def _dispatch_linux_help(argv, platform):
+    print("通道管理：nmd channel --help（兼容 nmd source；私有配置、显式刷新和选择）\n独立诊断：nmd monitor --help | nmd gui --help | nmd machine capabilities\n合成数据：nmd monitor status --dry-run | nmd gui --dry-run\n\n"
+          "  onboard                 交互终端逐项填写。端口直接回车为 1080。确认前不下载、不写配置。\n"
+          "                         非终端请用 onboard --server ADDR --port 1080 或 --inputs FILE。\n"
+          "                         Tailscale 缺失则停止（仓库没有安装器）。\n"
+          "                         mihomo 缺失时只跑 fetch-assets.sh 下载 deb，不 dpkg、不 setup、不 apply。\n"
+          "                         /usr/bin/mihomo 仍不可执行则不写端点文件。不要 sudo\n\n"
+          "NMD 生命周期：\n  install      安装当前 scope 的 monitor 单元（不自动启动）\n"
+          "\n更新（mihomo-update 结束时会再跑 geo-update）：\n"
+          "  update [--check]  只快进这份管理安装里的代码。--check 只查看，不切换版本。\n"
+          "                    不部署配置，不更换 /usr/bin/mihomo，不重启服务。\n"
+          "                    “待应用”只表示网络配置还没按当前代码部署。\n"
+          "  apply / refresh   部署当前来源、配置和 DNS，并重启正在运行的 mihomo。不拉取远端。\n"
+          "                    已有 /usr/bin/mihomo 时不替换它。checkout 里缺资产时会先下载，\n"
+          "                    再把其中的地理数据装进 /etc/mihomo。出口或配置有改动时用这一条。\n"
+          "  mihomo-update     只升级本机核心。先核对发布页 SHA-256，通过后才停服务、\n"
+          "                    更换 /usr/bin/mihomo、再启动，然后自动执行 geo-update。\n"
+          "                    不改配置，不改 sources.json。默认 GitHub latest。\n"
+          "                    一次要固定标签时设置 NMD_MIHOMO_VERSION=vX.Y.Z。\n"
+          "  geo-update        只升级地理数据。先核对 .sha256sum，通过后才停服务、更换\n"
+          "                    geoip.metadb 与 GeoSite.dat、再启动。不更换 mihomo。\n"
+          "                    要单独更新地理数据时用这一条，不必 apply。\n"
+          "  VPS               家里的 nmd 不登录 VPS。vps-setup 在那台机器装上同名命令：\n"
+          "                    nmd mihomo-update 与 nmd geo-update。sudo vps-setup 仍是完整安装。\n"
+          "  monitor install/start/stop/restart/enable/disable/logs/service-status/uninstall\n"
+          "               管理已记录 scope 的采集器（独立于 mihomo）\n"
+          "  uninstall    卸载采集器和命令链接；保留配置、历史与代码\n"
+          "  desktop install/uninstall/status/autostart on|off\n"
+          "               用户级桌面壳（Linux/macOS，构建需 Rust；见 docs/desktop.md）\n"
+          "  version      查看管理安装版本\n  install-cli  修复已安装的命令链接\n", flush=True)
+    run("bash", ROOT / "local-setup.sh", "help")
+    return
+
+
+def _dispatch_lifecycle(argv, platform):
+    command = argv[0]
     known = SERVICE_COMMANDS | {"update", "install", "apply", "refresh", "version", "install-cli", "uninstall"}
     if command not in known:
         print(f"未知命令: {command}", file=sys.stderr)
@@ -1670,6 +1789,40 @@ def main(argv=None):
         if command == "status":
             installation_status(ROOT)
         network_command(ROOT, command)
+
+
+# Platform gates run first. This table is the dispatch after a command is allowed.
+# Lifecycle remains the fallback for install, apply, and the recorded service commands.
+_COMMAND_TABLE = (
+    (("source", "channel"), _dispatch_sources),
+    (("update",), _dispatch_update),
+    (("adopt",), _dispatch_adopt),
+    (("monitor",), _dispatch_monitor),
+    (("desktop",), _dispatch_desktop),
+    (("macos",), _dispatch_macos),
+    (("gui", "machine"), _dispatch_diagnostics),
+    (("bootstrap",), _dispatch_bootstrap),
+    (("help", "--help", "-h"), _dispatch_linux_help),
+)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    command = argv[0] if argv else "help"
+    platform = nmd_platform.name()
+    if command in _ABSENT_COMMANDS:
+        raise ManagerError(_ABSENT_COMMANDS[command])
+    if command == "onboard":
+        _dispatch_onboard(argv[1:])
+    if platform == "windows" and _windows_answered(command):
+        return
+    if platform not in ("linux", "windows") and _other_platform_answered(command, argv, platform):
+        return
+    for names, handler in _COMMAND_TABLE:
+        if command in names:
+            handler(argv, platform)
+            return
+    _dispatch_lifecycle(argv, platform)
 
 
 if __name__ == "__main__":

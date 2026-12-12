@@ -19,7 +19,8 @@ deleting files already in the state directory.
 The rollback contract implemented here is the one recorded in
 docs/macos-mihomo-tailscale.md: snapshot first, stop our process, confirm
 scutil has no 198.18 after the native DNS cleanup, then restore the Tailscale
-exit node, allow-lan, accept-dns, and per-service NIC DNS. Two restores
+exit node, allow-lan, accept-dns, and per-service NIC DNS. The global
+nameserver set is then compared with the snapshot. Two restores
 racing in the same second serialize on a lock file; the second one sees the
 restored values and does not mutate again.
 
@@ -41,6 +42,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -68,6 +70,9 @@ CRITICAL_THRESHOLD = 3  # 连续 3 次关键故障才回退。
 READY_TIMEOUT_SECONDS = 60
 READY_POLL_SECONDS = 2
 CLEANUP_TIMEOUT_SECONDS = 15
+# configd / mDNSResponder can lag tailscale set and networksetup by about
+# as long as the 198.18 cleanup window.
+RESOLVER_MATCH_SECONDS = CLEANUP_TIMEOUT_SECONDS
 COMMAND_TIMEOUT = 10
 
 MIHOMO_CANDIDATES = (
@@ -299,6 +304,15 @@ def read_state(argv, timeout=COMMAND_TIMEOUT, runner=None):
     if error:
         raise TakeoverError(error)
     return code, text
+
+
+def native_dns_is_ready(runner):
+    """True when scutil lists a nameserver in the native TUN range.
+
+    A missing or unreadable listing is not ready. Callers keep their own wait.
+    """
+    dns_code, dns_text = read_state(["/usr/sbin/scutil", "--dns"], runner=runner)
+    return macos_prepare._parse_scutil_dns(dns_code, dns_text, None)["has_198_18"] is True
 
 
 def validate_minutes(value):
@@ -546,7 +560,9 @@ def wake_decision(*, woke, deadline_due, mihomo_alive, observed,
 
 # macOS ships /tmp, /var and /etc as root-owned symlinks into /private.
 # Any other symlink on a config or state path is an attacker-controlled
-# redirect. The walk uses lstat and never Path.resolve().
+# redirect. The walk uses lstat and never Path.resolve(). Interpreter
+# elevation does not loosen this walk: it resolves a short trusted chain
+# first, then the real file is checked here.
 _SYSTEM_ALIAS = {
     "/tmp": "/private/tmp",
     "/var": "/private/var",
@@ -938,6 +954,126 @@ def scutil_has_no_198_18(runner=None, deadline_seconds=CLEANUP_TIMEOUT_SECONDS,
             return True
         if now() >= stop_at:
             return False
+        sleep(1)
+
+
+def _normalize_nameserver(value):
+    """Canonical IP, or the original token when it is not an address.
+
+    ``%zone`` is not part of the address. IPv6 compares in compressed form,
+    so an expanded address and the same address with a zone suffix match.
+    A non-address is kept for the comparison and sanitized before it is
+    written into a failure record.
+    """
+    if not isinstance(value, str):
+        return None
+    host = value.split("%", 1)[0].strip()
+    if not host:
+        return None
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        return value
+
+
+def _publish_nameservers(values):
+    """Nameservers safe to store on a failure record.
+
+    Addresses stay in compressed form. Anything that is not an IP goes
+    through ``sanitize_cli_detail``, so a raw token is not written out.
+    """
+    if values is None:
+        return None
+    published = []
+    for item in sorted(values):
+        if not isinstance(item, str) or not item:
+            continue
+        try:
+            published.append(ipaddress.ip_address(item).compressed)
+        except ValueError:
+            cleaned = sanitize_cli_detail(item)
+            if cleaned:
+                published.append(cleaned)
+    return published
+
+
+def _global_nameserver_set(resolvers):
+    """Nameservers on ``scope == "global"`` rows. Scoped rows are ignored."""
+    found = set()
+    if not isinstance(resolvers, list):
+        return found
+    for row in resolvers:
+        if not isinstance(row, dict) or row.get("scope") != "global":
+            continue
+        servers = row.get("nameservers")
+        if not isinstance(servers, list):
+            continue
+        for item in servers:
+            normalized = _normalize_nameserver(item)
+            if normalized:
+                found.add(normalized)
+    return found
+
+
+def _expected_global_nameservers(snapshot):
+    """Global nameservers to require, or None when the snapshot cannot say.
+
+    None means ``dns.resolvers`` was not recorded, DNS was not observed, or
+    the snapshot has no ``scope_classification`` of ``section_and_flag``.
+    Pins written before that marker still say ``schema_version`` 1 and marked
+    every ``if_index`` resolver scoped. Comparing those rows with a live
+    parse would fail forever. An observed resolver list whose global rows
+    have no nameservers is an empty set: the live global set has to be empty
+    too.
+    """
+    dns = snapshot.get("dns") if isinstance(snapshot, dict) else None
+    if not isinstance(dns, dict) or dns.get("status") != "observed":
+        return None
+    if dns.get("scope_classification") != macos_prepare.SCOPE_CLASSIFICATION:
+        return None
+    if "resolvers" not in dns or not isinstance(dns.get("resolvers"), list):
+        return None
+    return _global_nameserver_set(dns["resolvers"])
+
+
+def _read_global_nameservers(runner):
+    """The live global set, or None when ``scutil --dns`` cannot be read."""
+    try:
+        code, text = read_state(["/usr/sbin/scutil", "--dns"], runner=runner)
+    except TakeoverError:
+        return None
+    parsed = macos_prepare._parse_scutil_dns(code, text, None)
+    if parsed.get("status") != "observed":
+        return None
+    return _global_nameserver_set(parsed.get("resolvers"))
+
+
+def confirm_global_resolvers(snapshot, *, runner=None, sleep=None, now=None,
+                             deadline_seconds=RESOLVER_MATCH_SECONDS):
+    """``(outcome, expected, observed)`` after the NIC DNS restore.
+
+    ``outcome`` is ``match``, ``unobserved``, or ``failed``. Scoped resolvers
+    are not part of the comparison. ``unobserved`` is a snapshot that did
+    not record an observed resolver list, or one whose ``dns`` object has no
+    ``scope_classification`` of ``section_and_flag``. An observed empty
+    global set has to match an empty live set. An unreadable listing, or a
+    global set that still differs when the window ends, is ``failed``.
+    ``observed`` is the last live set, or None when that read could not be
+    trusted.
+    """
+    expected = _expected_global_nameservers(snapshot)
+    if expected is None:
+        return "unobserved", None, None
+    sleep = sleep or time.sleep
+    now = now or time.monotonic
+    stop_at = now() + deadline_seconds
+    live = None
+    while True:
+        live = _read_global_nameservers(runner)
+        if live is not None and live == expected:
+            return "match", expected, live
+        if now() >= stop_at:
+            return "failed", expected, live
         sleep(1)
 
 
@@ -1494,6 +1630,19 @@ def rollback(state_dir, *, runner=None, mutator=None, sleep=None, now=None,
         dns = snapshot.get("dns") if isinstance(snapshot.get("dns"), dict) else {}
         steps.extend(restore_service_dns(dns.get("services") or [],
                                          runner=runner, mutator=mutator))
+        confirmed, expected, observed = confirm_global_resolvers(
+            snapshot, runner=runner, sleep=sleep, now=now)
+        if confirmed == "match":
+            steps.append("global_resolvers_match")
+        elif confirmed == "failed":
+            steps.append("global_resolvers:failed")
+            failures.append({
+                "step": "global_resolvers",
+                "error": "global_resolvers_unreadable" if observed is None
+                else "global_resolvers_mismatch",
+                "expected": _publish_nameservers(expected),
+                "observed": None if observed is None else _publish_nameservers(observed),
+            })
     result = "rollback_incomplete" if _rollback_incomplete(steps) else "rollback_restored"
     payload = {"result": result, "steps": steps, "snapshot": chosen.name}
     if failures:
@@ -2001,24 +2150,112 @@ def _lexical_join(base, raw):
     return current
 
 
+# Long enough for uv's file shim, version-prefix directory, and bin/python3.
+# Anything longer is refused so a cycle cannot spin.
+_INTERPRETER_LINK_HOPS = 8
+
+
+def _append_lexical(base, names):
+    """Append already-lexical components. ``.`` and ``..`` are not names."""
+    current = Path(base)
+    for name in names:
+        if name in ("", ".", ".."):
+            raise TakeoverError("unsafe_path_component")
+        current = current / name
+    return current
+
+
+def _expand_interpreter_symlink(path):
+    """Expand the first trusted symlink that is not a macOS system alias.
+
+    Returns ``(path, None)`` when nothing is left to follow, or
+    ``(expanded, link_stat)`` after one hop. The hop is ``lstat`` plus
+    ``readlink`` plus a lexical join. ``Path.resolve()`` is not used.
+    Components past that symlink wait for the next walk of the joined path.
+
+    Non-symlink rules match ``assert_private_ancestors``. ``/tmp``, ``/var``,
+    and ``/etc`` stay in the path when they are the root-owned aliases, so
+    the final check still sees them. A symlink at one of those paths with
+    any other target is refused instead of followed.
+    """
+    path = _absolute_lexical(path)
+    try:
+        root_info = os.lstat("/")
+    except OSError as exc:
+        raise TakeoverError("path_unusable") from exc
+    if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
+        raise TakeoverError("unsafe_path_component")
+    if not _ancestor_writable_ok(Path("/"), root_info):
+        raise TakeoverError("unsafe_path_parent")
+    current = Path("/")
+    parts = path.parts[1:]
+    if not parts:
+        raise TakeoverError("untrusted_exec_path")
+    for index, name in enumerate(parts):
+        if name in ("", ".", ".."):
+            raise TakeoverError("unsafe_path_component")
+        current = current / name
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError as exc:
+            raise TakeoverError("untrusted_exec_path") from exc
+        except OSError as exc:
+            raise TakeoverError("path_unusable") from exc
+        if stat.S_ISLNK(info.st_mode):
+            if _trusted_system_alias(current, info):
+                continue
+            if current.as_posix() in _SYSTEM_ALIAS:
+                raise TakeoverError("unsafe_path_symlink")
+            if not _owner_allowed(info.st_uid):
+                raise TakeoverError("untrusted_exec_path")
+            try:
+                raw = os.readlink(current)
+            except OSError as exc:
+                raise TakeoverError("untrusted_exec_path") from exc
+            target = _lexical_join(current.parent, raw)
+            return _append_lexical(target, parts[index + 1:]), info
+        last = index == len(parts) - 1
+        if stat.S_ISDIR(info.st_mode):
+            if not _ancestor_writable_ok(current, info):
+                raise TakeoverError("unsafe_path_parent")
+            if last:
+                raise TakeoverError("untrusted_exec_path")
+            continue
+        if last and stat.S_ISREG(info.st_mode):
+            if stat.S_IMODE(info.st_mode) & 0o022:
+                raise TakeoverError("unsafe_path_parent")
+            return path, None
+        raise TakeoverError("unsafe_path_component")
+    raise TakeoverError("untrusted_exec_path")
+
+
 def _trusted_interpreter():
-    """The interpreter already running, or its one direct regular target."""
+    """The real interpreter behind a short chain of trusted symlinks.
+
+    uv on macOS is two hops: ``~/.local/bin/python3`` is a file symlink into
+    ``.../cpython-3.13-macos-aarch64-none/bin/python3.13``, and that version
+    prefix is itself a symlink to the patch release. One ``readlink`` leaves
+    the directory symlink in the path, and ``assert_private_ancestors``
+    refuses it.
+
+    Each hop must be owned by root, the current euid, or the sudo user, the
+    same set ``_owner_allowed`` already uses for the interpreter file. The
+    hop limit stops a cycle. The regular file at the end still has to pass
+    ``_trusted_regular``. Config, state, and geodata paths do not use this.
+    """
     path = Path(sys.executable)
     if not path.is_absolute():
         raise TakeoverError("untrusted_exec_path")
-    try:
-        info = path.lstat()
-    except OSError as exc:
-        raise TakeoverError("untrusted_exec_path") from exc
-    if stat.S_ISLNK(info.st_mode):
-        if info.st_uid not in (0, os.geteuid()):
+    seen = set()
+    while True:
+        expanded, info = _expand_interpreter_symlink(path)
+        if info is None:
+            return _trusted_regular(expanded, root_only=False)
+        ident = (info.st_dev, info.st_ino)
+        if ident in seen or len(seen) >= _INTERPRETER_LINK_HOPS:
             raise TakeoverError("untrusted_exec_path")
-        try:
-            raw = os.readlink(path)
-        except OSError as exc:
-            raise TakeoverError("untrusted_exec_path") from exc
-        path = _lexical_join(path.parent, raw)
-    return _trusted_regular(path, root_only=False)
+        seen.add(ident)
+        path = expanded
 
 
 def _trusted_script(path):
@@ -2080,18 +2317,144 @@ def _spawn_sentinel(state_dir, pin, deadline_unix, watchdog_pid):
 # --- takeover ----------------------------------------------------------------
 
 
-def _watch_checks(inputs, runner=None, tcp=None, exists=None):
-    """Read-only health checks; a critical one failing thrice rolls back."""
+_DIAL_FAIL = re.compile(
+    r"dial\s+(?:tcp|udp)\s+(\[[^\]]+\]|\d{1,3}(?:\.\d{1,3}){3}):(\d+)\s*:\s*([^\n]*)",
+    re.IGNORECASE)
+_DIAL_FAIL_TOKENS = ("timeout", "timed out", "refused", "unreachable", "reset", "no route")
+OVERSEAS_PROBE_HOST = "1.1.1.1"
+OVERSEAS_PROBE_PORT = 443
+_LOG_READ_LIMIT = 1024 * 1024
+
+
+class MihomoLogCursor:
+    """Bytes appended to mihomo's log after this cursor was created.
+
+    The offset is the file size at construction, so a previous run's dial
+    errors are not replayed. A missing file reads as empty. A symlink or a
+    non-regular file is unreadable (None) and is not followed.
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.offset = 0
+        self._mark()
+
+    def _mark(self):
+        try:
+            info = self.path.lstat()
+        except OSError:
+            return
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return
+        self.offset = info.st_size
+
+    def read_new(self):
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return ""
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return None
+        if info.st_size < self.offset:
+            self.offset = 0
+        if info.st_size == self.offset:
+            return ""
+        flags = os.O_RDONLY | os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(self.path, flags)
+        except OSError:
+            return None
+        try:
+            os.lseek(fd, self.offset, os.SEEK_SET)
+            blob = os.read(fd, _LOG_READ_LIMIT)
+        finally:
+            os.close(fd)
+        self.offset += len(blob)
+        return blob.decode("utf-8", "replace")
+
+
+def socks_dial_failed(text, server, port):
+    """True when new log text shows a failed dial to the configured SOCKS address.
+
+    A success line such as ``--> addr:port match`` does not match. The address
+    is compared as an IP, so an IPv6 log line in brackets still matches.
+    """
+    if not isinstance(text, str) or not text:
+        return False
+    try:
+        expected = ipaddress.ip_address(server)
+        expected_port = int(port)
+    except (TypeError, ValueError):
+        return False
+    for match in _DIAL_FAIL.finditer(text):
+        raw, seen_port, detail = match.group(1), match.group(2), match.group(3).lower()
+        if raw.startswith("[") and raw.endswith("]"):
+            raw = raw[1:-1]
+        try:
+            seen = ipaddress.ip_address(raw)
+            parsed_port = int(seen_port)
+        except ValueError:
+            continue
+        if seen != expected or parsed_port != expected_port:
+            continue
+        if any(token in detail for token in _DIAL_FAIL_TOKENS):
+            return True
+    return False
+
+
+def live_overseas_probe(tcp=None):
+    """TCP to a non-CN address. During an active TUN this is dialed via SOCKS.
+
+    1.1.1.1 is outside the tailnet route exclusion, so the kernel hands it to
+    mihomo instead of bypassing the TUN the way a bare connect to the SOCKS
+    IP does. Tests inject their own probe and never call this.
+    """
+    probe = tcp or macos_readonly.tcp_connect
+    try:
+        outcome = probe(OVERSEAS_PROBE_HOST, OVERSEAS_PROBE_PORT, 5)
+    except Exception:
+        return False
+    return isinstance(outcome, dict) and outcome.get("status") == "ok"
+
+
+def _watch_checks(inputs, runner=None, tcp=None, exists=None, log_read=None, overseas=None):
+    """Read-only health checks; a critical one failing thrice rolls back.
+
+    ``vps_socks_tcp`` is a bare connect to the tailnet SOCKS address. That
+    connect is not bound to an interface, so it can succeed while mihomo
+    still dials the same address out the LAN default interface.
+    ``mihomo_socks_dial`` reads only the log bytes appended since the cursor
+    was marked and, when supplied, probes an overseas address through mihomo.
+    """
     checks = []
     if runner is not None:
         checks.append(("tailscale_status", True,
                        lambda: _tailscale_ok(runner, exists)))
-    if tcp is not None and inputs:
+    host = port = None
+    if inputs:
         host, port = inputs["server"], inputs["port"]
-        def vps_tcp():
+    if tcp is not None and host is not None:
+        def vps_tcp(host=host, port=port):
             outcome = tcp(host, port, 5)
-            return outcome.get("status") == "ok"
+            return isinstance(outcome, dict) and outcome.get("status") == "ok"
         checks.append(("vps_socks_tcp", True, vps_tcp))
+    if host is not None and (log_read is not None or overseas is not None):
+        def dial(host=host, port=port):
+            try:
+                if log_read is not None:
+                    text = log_read()
+                    if text is None or socks_dial_failed(text, host, port):
+                        return False
+                if overseas is not None and not overseas():
+                    return False
+            except Exception:
+                return False
+            return True
+        checks.append(("mihomo_socks_dial", True, dial))
     return checks
 
 
@@ -2117,11 +2480,95 @@ def _write_heartbeat(path):
     macos_prepare._atomic_private_write(path.parent, path.name, stamp)
 
 
+class _RaisedValidation:
+    """Foreground ``mihomo -t`` rejected by the mutation gate."""
+
+    def __init__(self, code):
+        self.code = code
+
+
+class PinnedTakeover:
+    """Config, snapshot, and pin prepared before any network change.
+
+    ``code`` is None when the pin is written. Any other code means the caller
+    must stop. The filesystem work already done stays on the object so each
+    caller can keep its own result record.
+    """
+
+    def __init__(self):
+        self.code = None
+        self.detail = None
+        self.conflict = None
+        self.iface = None
+        self.config_dir = None
+        self.config_path = None
+        self.staged = []
+        self.missing = []
+        self.summary = None
+        self.snapshot_path = None
+        self.snapshot_name = None
+
+
+def prepare_pinned_takeover(*, runner, inputs, profile, state_dir, mihomo,
+                            geodata_dir, exists, geo_auto_update=True,
+                            strict_snapshot=False, validate=None):
+    """Discover the interface, write the config, validate, snapshot, and pin.
+
+    No route, DNS, proxy, or Tailscale change. ``validate`` is
+    ``(mihomo, config_path, work_dir) -> (ok, detail)`` and defaults to
+    ``run_mihomo_validate``. Geodata is staged before the config-file check.
+    """
+    plan = PinnedTakeover()
+    plan.iface = macos_prepare.discover_tailnet_interface(runner)
+    if not plan.iface:
+        plan.code = "no_interface"
+        return plan
+    text = macos_prepare.render_config(
+        profile, inputs, geo_auto_update=geo_auto_update,
+        tailscale_interface=plan.iface)
+    plan.config_dir = ensure_workdir(Path(state_dir) / "takeover")
+    plan.config_path = plan.config_dir / "config.yaml"
+    macos_prepare._atomic_private_write(plan.config_dir, "config.yaml", text.encode())
+    plan.staged, plan.missing = stage_geodata(plan.config_dir, geodata_dir)
+    if not config_is_direct_regular(plan.config_dir, plan.config_path):
+        plan.code = "config_not_confined"
+        return plan
+    check = validate or run_mihomo_validate
+    outcome = check(mihomo, plan.config_path, plan.config_dir)
+    if isinstance(outcome, _RaisedValidation):
+        plan.code = "validate_raised"
+        plan.detail = outcome.code
+        return plan
+    ok, detail = outcome
+    if not ok:
+        plan.code = "validate_failed"
+        plan.detail = detail
+        return plan
+    _snapshot, summary, snapshot_path = macos_prepare.collect_snapshot(
+        "macos", state_dir, runner=runner, exists=exists)
+    plan.summary = summary if isinstance(summary, dict) else {}
+    plan.snapshot_path = snapshot_path
+    plan.snapshot_name = Path(snapshot_path).name if snapshot_path else None
+    import macos_preflight
+    conflict = macos_preflight.snapshot_conflict(
+        plan.summary, snapshot_name=plan.snapshot_name, strict=bool(strict_snapshot))
+    if conflict is not None:
+        plan.code = "preflight"
+        plan.conflict = conflict
+        return plan
+    if not macos_preflight.observed_exit_snapshot(plan.summary):
+        plan.code = "prefs_unavailable"
+        return plan
+    write_pin(state_dir, plan.snapshot_name)
+    return plan
+
+
 def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
              mihomo_path=None, state_dir=None, runner=None, mutator=None,
              spawner=None, tcp=None, exists=None, sleep=None, now=None,
              wall=None, geodata_dir=None, external_rollback=False,
-             geo_auto_update=True, arm_watchdog=None):
+             geo_auto_update=True, arm_watchdog=None, overseas=None,
+             log_read=None):
     """Drive one bounded run: preflight, cutover, watchdog, rollback, record.
 
     Every exit path after the cutover begins goes through the finally block:
@@ -2143,8 +2590,14 @@ def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
         if injected_now:
             return now()
         return time.time()
+    live_tcp = tcp is None
     if tcp is None:
         tcp = macos_readonly.tcp_connect
+    if overseas is None:
+        # An injected TCP double is the SOCKS probe. The overseas probe is a
+        # separate callable so a test that fails the SOCKS port once per cycle
+        # is not also charged for 1.1.1.1.
+        overseas = live_overseas_probe if live_tcp else (lambda: True)
     mihomo = first_mihomo(exists=exists, override=mihomo_path)
     injected_mutator = mutator is not None
     if mutator is None:
@@ -2186,51 +2639,54 @@ def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
     def step(name):
         record["steps"].append(name)
 
-    # 1. Config generation + self-contained mihomo -t, before any network change.
-    text = macos_prepare.render_config(profile, inputs, geo_auto_update=geo_auto_update)
-    config_dir = ensure_workdir(state_dir / "takeover")
-    config_path = config_dir / "config.yaml"
-    macos_prepare._atomic_private_write(config_dir, "config.yaml", text.encode())
-    staged, missing = stage_geodata(config_dir, geodata_source)
-    record["geodata_staged"] = staged
-    record["geodata_missing"] = missing
+    # 1. Discover, write, validate, snapshot, and pin. No network change.
+    # A missing interface stops here: no pin, no exit-node clear, no mihomo.
+    def validate_config(mihomo_path, config_path, config_dir):
+        if not injected_mutator:
+            return run_mihomo_validate(mihomo_path, config_path, config_dir)
+        try:
+            mutator(validate_argv(mihomo_path, config_dir, config_path))
+        except TakeoverError as exc:
+            return _RaisedValidation(str(exc))
+        return True, None
+
+    plan = prepare_pinned_takeover(
+        runner=runner, inputs=inputs, profile=profile, state_dir=state_dir,
+        mihomo=mihomo, geodata_dir=geodata_source, exists=exists,
+        geo_auto_update=geo_auto_update, strict_snapshot=bool(external_rollback),
+        validate=validate_config)
+    if plan.code == "no_interface":
+        record["result"] = "tailnet_interface_unavailable"
+        return record
+    record["tailnet_interface"] = plan.iface
+    record["geodata_staged"] = plan.staged
+    record["geodata_missing"] = plan.missing
+    config_dir = plan.config_dir
+    config_path = plan.config_path
     step("config_written")
-    if not config_is_direct_regular(config_dir, config_path):
+    if plan.code == "config_not_confined":
         record["result"] = "config_invalid"
         record["detail"] = "config_not_confined"
         return record
-    check = validate_argv(mihomo, config_dir, config_path)
-    if injected_mutator:
-        try:
-            mutator(check)
-        except TakeoverError as exc:
-            record["result"] = f"config_invalid:{exc}"
-            return record
-    else:
-        ok, detail = run_mihomo_validate(mihomo, config_path, config_dir)
-        if not ok:
-            record["result"] = "config_invalid"
-            record["detail"] = detail
-            return record
+    if plan.code == "validate_raised":
+        record["result"] = f"config_invalid:{plan.detail}"
+        return record
+    if plan.code == "validate_failed":
+        record["result"] = "config_invalid"
+        record["detail"] = plan.detail
+        return record
     step("mihomo_t_passed")
 
-    # 2. Pre-start snapshot + preconditions. This file is the restore source.
-    _, summary, snapshot_path = macos_prepare.collect_snapshot(
-        "macos", state_dir, runner=runner, exists=exists)
-    ready = summary if isinstance(summary, dict) else {}
-    record["snapshot"] = str(snapshot_path) if snapshot_path else None
-    snapshot_name = Path(record["snapshot"]).name if record.get("snapshot") else None
-    import macos_preflight
-    conflict = macos_preflight.snapshot_conflict(
-        ready, snapshot_name=snapshot_name, strict=bool(external_rollback))
-    if conflict is not None:
-        record["result"] = conflict["result"]
-        record["preflight"] = conflict["preflight"]
+    # 2. The snapshot file is the restore source. Pinning happened inside prepare.
+    record["snapshot"] = str(plan.snapshot_path) if plan.snapshot_path else None
+    snapshot_name = plan.snapshot_name
+    if plan.code == "preflight":
+        record["result"] = plan.conflict["result"]
+        record["preflight"] = plan.conflict["preflight"]
         return record
-    if not macos_preflight.observed_exit_snapshot(ready):
+    if plan.code == "prefs_unavailable":
         record["result"] = "snapshot_prefs_unavailable"
         return record
-    write_pin(state_dir, snapshot_name)
     pin_holder[0] = snapshot_name
     step("snapshot_taken")
     deadline_unix = None
@@ -2268,8 +2724,10 @@ def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
         with contextlib.suppress(ValueError):
             previous[sig] = signal.signal(sig, request_stop)
 
-    process = MihomoProcess(launch_argv(mihomo, config_dir, config_path),
-                            str(config_dir / "mihomo.log"))
+    log_path = config_dir / "mihomo.log"
+    # Mark the log before the child opens it, so only this run's dials count.
+    log_cursor = MihomoLogCursor(log_path)
+    process = MihomoProcess(launch_argv(mihomo, config_dir, config_path), str(log_path))
 
     def finish():
         for sig, handler in previous.items():
@@ -2370,9 +2828,7 @@ def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
             if external_rollback and _mutation_blocked(state_dir, snapshot_name):
                 record["result"] = _engaged_result(deadline_unix)
                 return record
-            dns_code, dns_text = read_state(["/usr/sbin/scutil", "--dns"], runner=runner)
-            parsed = macos_prepare._parse_scutil_dns(dns_code, dns_text, None)
-            if parsed["has_198_18"] is True:
+            if native_dns_is_ready(runner):
                 break
             if not process.alive():
                 record["result"] = "mihomo_exited_early"
@@ -2389,7 +2845,9 @@ def takeover(*, inputs, profile=None, minutes=DEFAULT_MINUTES,
         # TCP connect success is not an application success; it only says the
         # configured SOCKS port accepted a handshake. The deadline is wall time
         # once this loop starts, so a sleep does not add time to the session.
-        checks = _watch_checks(inputs, runner=runner, tcp=tcp, exists=exists)
+        reader = log_read if log_read is not None else log_cursor.read_new
+        checks = _watch_checks(inputs, runner=runner, tcp=tcp, exists=exists,
+                               log_read=reader, overseas=overseas)
         failures = 0
         deadline_mark[0] = wall_sample() + minutes * 60
         while True:

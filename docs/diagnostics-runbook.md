@@ -1,6 +1,6 @@
 # NMD 诊断与切换运维 Runbook
 
-本页面向 Linux 日常运维与 macOS 源码诊断，按当前代码说明观察、配置、运行动作和恢复。
+本页面向 Linux 日常运维与 macOS 源码诊断，说明观察、配置、运行动作和恢复。
 安装与部署细节仍由 [主 runbook](../runbook.md)、[来源契约](egress-sources.md)、
 [诊断 MVP](mvp.md) 和 [macOS 说明](macos.md) 管理。本文的实测范围见第 6 节；
 出现命令不等于已做真实主机演练。
@@ -32,30 +32,35 @@
 | `nmd monitor service-status` / `logs` | R，但会创建/打开管理锁 | 查询 systemd / journal，不启停服务 | 管理者；不是诊断 SQLite 快照 |
 | `nmd check` | R，但创建临时配置/provider/日志，可能含私有来源；正常退出清理 | 调用本地 mihomo 校验，不覆盖运行配置；需现有资产 | 管理者；不要传播临时原始内容 |
 | `nmd verify`、可选 `nmd diagnostics` | R/N，仅探测 | 真实 DNS/HTTPS/出口或配置的设备探测；不部署、不 PUT selector | 管理者；仅在允许外网探测时使用 |
-| `nmd source list` / `nodes` / `export`、`nmd channel auto status` | R，脱敏离线视图 | 不测速/切换 | 管理者；未安装源码可使用显式私有 sources-dir |
+| `nmd source list` / `nodes` / `export`、`nmd channel auto status` | R，脱敏离线视图。list、nodes、status、auto status 默认可读分节；export 为缩进 JSON。脚本加 `--json` 取单行 JSON | 不测速/切换 | 管理者；未安装源码可使用显式私有 sources-dir |
 | `nmd source status [--offline]` | R | 默认 GET 回环 selector；offline 不查控制器，active 不能当实时值 | 管理者 |
 | `nmd source delay <完整节点ID>` | R/N，仅测速 | 经本地控制器触发核心真实联网；固定 URL/超时，不改变 selector | 管理者；失败码不能单独证明节点故障 |
+| `nmd source bench` | C/N，顺序测速、保存选择、暂停已启用的策略 | 逐个切换已部署节点，通过回环 HTTP 代理测速。结束时尝试恢复测速前保存的节点 | 管理者；随后核对实际出口。恢复条件见 [顺序速率](egress-sources.md#顺序速率) |
 | `nmd update --check` | C，写管理锁、Git 对象与远端引用 | git fetch；不切换当前代码、不 apply | 管理者；不是零写入预览 |
-| `nmd update` | C，同上并快进代码、成功后记录 pendingApply | 不自动 apply 或重启 monitor。快进失败则版本不变，pendingApply 恢复为更新前的值 | 管理者；无自动代码回滚 |
+| `nmd update` | C，同上并快进代码、成功后记录 pendingApply | 不自动 apply、不更换 mihomo、不重启 monitor。快进失败则版本不变，pendingApply 恢复为更新前的值 | 管理者；无自动代码回滚 |
+| `nmd mihomo-update` | N，按发布资产的 SHA-256 校验并替换核心，再执行地理数据更新 | 每阶段校验通过后才停止、替换并重启原先在运行的服务。若核心阶段成功而地理数据更新失败，保留新核心 | 系统权限；本机与 VPS 的入口及恢复边界见 [mihomo 核心更新](../runbook.md#mihomo-核心更新) |
+| `nmd geo-update` | N，按 `.sha256sum` 校验并更新地理数据 | 只替换 `/etc/mihomo` 的 `geoip.metadb` 与 `GeoSite.dat`，保留原服务启停状态 | 系统权限；可单独重试 |
 | `nmd source add/update/remove`、`nmd channel rename` | C，来源与缓存 | 不即时探测、部署或切换 | 管理者；删除/连接变化可能丢缓存，见第 3 节 |
 | `nmd source refresh <id> --fixture <YAML>` / `--confirm` | C，成功写缓存 | fixture 离线；confirm 用 HTTPS，2 MiB / 20s 预算且不跟随重定向；Linux GUI「更新订阅」按钮走同一 confirm 后端 | 管理者；失败保留旧缓存与选择 |
 | `nmd source select <节点ID> --defer` | C，保存期望，暂停已启用策略 | 不即时 PUT | 管理者；再选可覆盖保存值 |
 | `nmd channel auto enable/disable/set-candidates/resume` | C，写策略 | 不即时 PUT；下一采集周期可能恢复探测与切换 | 管理者；disable 关闭，set-candidates 保留 enabled/paused 并重置评估 |
 | `nmd install` / `monitor install` | C，安装/修复采集单元与配置 | 不 start/enable，不部署网络 | 管理者；uninstall 保留配置与历史 |
 | `nmd monitor start/stop/restart/enable/disable` | N，本地采集服务 | start/restart 后会写历史，并按配置探测/自动评估；enable 不等于 start 或 lingering | 管理者；对应停止/启动操作仍需检查状态 |
-| `nmd gui` | N，启动回环 HTTP 服务 | 不启动采集器；Linux 浏览页面会轮询 sources 并 GET 本地控制器；按钮另可保存通道/策略、更新订阅、测速或切换 | 诊断数据 UID；停止进程关闭面板，不撤销按钮已完成的动作 |
+| `nmd gui` | N，启动独立的回环 HTTP 服务 | Linux 页面会轮询来源和本地控制器，提供通道、策略、刷新、测速、排查与切换。macOS 和 Windows 面板可保存监控配置 | 诊断数据 UID；关闭独立面板不影响采集器 |
+| 面板「应用配置」 / 「应用并切换」 | C/N，共用 Linux `nmd apply` 部署流程 | 系统授权后部署并验证，选择了目标时再切换并读回 | Linux 个人安装，需桌面 polkit 认证代理。见 [从面板应用配置](egress-sources.md#从面板应用配置) |
 | `nmd monitor status --dry-run` / `nmd gui --dry-run` | C，创建临时合成 SQLite；后者另有 N 本地监听 | 不采集本机、不读私有来源，正常退出清理 | 无 sudo；不是零文件写入 |
 | `nmd monitor run --config FILE --state-dir DIR [--once]` | C/N，前台采集并写历史 | 读取本机元数据；主动探测由 config 决定；Linux 的 sources-dir 可启用自动评估 | 数据所属 UID；Ctrl-C 停止，已有历史保留 |
 | `nmd source select <节点ID> --confirm` | C/N，保存并 PUT selector | 改变已部署节点的运行出口，回读确认；不重启服务 | 管理者；回切需重新确认原节点 |
 | `nmd onboard` | C，用户自己的端点文件或 `daemon.json`；失败不写 | 无参数或 `--interactive` 只在交互终端逐项询问，确认前不下载、不写。Linux：Tailscale 缺失则停。mihomo 缺失时只下载 `fetch-assets.sh` 的 deb，不 dpkg、不 setup、不 apply、不改 DNS。macOS：不下载 Tailscale；mihomo 只在用户可写目录放入单独固定版本的官方 Darwin 二进制；已有版本不兼容则停止。不加载守护，不把 `on_boot` 改成 true，不接管 | 不要 sudo。非终端请用 `--server`/`--inputs`。Windows 直接拒绝。占位地址不写 |
-| `nmd apply` / 顶层 `nmd refresh` | C/N，系统部署 | Linux：可下载资产、更新配置/DNS/服务。macOS：先记录待应用；已安装常驻守护且这次重载需要地理数据时，先补齐缺少的文件，再做只读预检，通过后才 `nmd macos daemon restart`（先 stop 再 start）。下载或预检失败不 stop、不 sudo。进行中的接管会被 stop 回退；`on_boot` 为 true 时，新的一次开机可能开始接管。该标志由 `nmd macos daemon on-boot` 修改，apply 不改它。与 source refresh 不同 | Linux 为 root；失败保留现场，见第 4 节。macOS 未安装守护时不执行 sudo |
+| `nmd apply` / 顶层 `nmd refresh` | C/N，先记录待应用，成功后记录已应用版本 | Linux 用现有核心部署配置并验证。macOS 已安装常驻守护时，准备和预检通过后重载 root 管理器，可能回退正在进行的接管。开机策略与失败处理见 [macOS 说明](macos.md#6-记录版本) | Linux 系统权限；首次部署见 [运维手册](../runbook.md#首次部署与续接)。macOS 未安装守护时仅记录版本 |
 | 顶层 `start/stop/restart/enable/disable` | N，mihomo 生命周期 | 不等于 monitor 服务；启停可影响流量 | root；stop 保留 Tailscale |
 | `nmd cutover/rollback/test-stop` | N/B，旧模式切换或停机演练 | 真实 exit node/服务影响；test-stop 尽力恢复但恢复可能失败 | root；有来源注册表时 cutover/rollback 拒绝 |
 
 源码边界：[manager.py](../scripts/manager.py)、[local-setup.sh](../local-setup.sh)、
 [egress_sources.py](../scripts/egress_sources.py)、[observability.py](../scripts/observability.py)。
 `machine capabilities` 描述平台能力；实际面板还须看 `/api/capabilities` 的有效能力。
-Linux GUI 有保存 Channel、重命名、更新订阅、策略、测速、选择六类 POST 路由；macOS 和 `--dry-run` 拒绝这些写/控制请求。
+Linux 的[通道操作与固定探测](egress-sources.md#验收与回退)受平台和回环 API 限制。
+macOS 常驻守护的接管停止与下次出口设置走独立入口，见 [常驻守护](macos-mihomo-tailscale.md#常驻守护phase-c)。
 
 ## 2. 从已有证据开始
 
@@ -124,19 +129,16 @@ system 模式按第 1 节分别选择管理者和诊断数据 UID；不要把所
 | `auto_switch_failed` | 切换失败，包含 PUT 前的节点未部署等拒绝 | 按事件 reason 定位；该事件本身不代表已经发出 PUT |
 | pending_verify | 仅在 selection_outcome_unknown_read_status_before_retry 后记录待确认目标 | 先读实际出口；自动侧协调回读，不盲目重试或回退 |
 
-内部当前按固定 mihomo 版本将节点失败/超时响应与传输、鉴权、协议/畸形响应分开；
-实现与回归见 [Controller.delay / auto_evaluate](../scripts/egress_sources.py)、
-[test_auto_state](../tests/test_auto_state.py)。这不改变 CLI 的安全错误码。
+内部根据 mihomo 健康检查响应区分节点失败和控制器故障。实现与回归见
+[Controller.delay / auto_evaluate](../scripts/egress_sources.py)、[test_auto_state](../tests/test_auto_state.py)。
 `controller_unreachable` / `auto_error` 连续同类同细节通常按 300 秒抑制重复记录；
 正常周期后再次失败会立即记录，时钟倒退也不能靠“最多一条”推断没有新问题。
 
 若确有其他可用且已部署的缓存节点，可 N 手动选择接管；它会暂停自动策略。
 自动策略只控制本机 selector，不能证明整机所有流量或业务均可用。
 
-Linux 回环 GUI 的「一键排查」按钮把本节矩阵自动化为一次固定分层探测电池并返回固定
-结论码（分层目标、决策树与限制见[来源契约](egress-sources.md#一键分层排查gui)）；
-它只覆盖固定公共目标，是对本节人工流程的快速分诊，不替代本节矩阵，GUI 本身不可达时
-仍按本节 CLI 流程排查。
+Linux 回环 GUI 的「一键排查」按钮执行一组固定探测，返回分层结果和结论码。
+目标和结论条件见 [来源契约](egress-sources.md#一键分层排查gui)。面板不可达时按本节 CLI 流程排查。
 
 ### 3.4 no_data、stale 与空窗
 
@@ -174,15 +176,14 @@ Linux 的 `nmd status` 显示 scope、管理目录、版本与待应用状态，
 
 ### 3.6 macOS 能力缺失
 
-macOS 支持源码 help/version、monitor config-check/run/status、gui（两者都可加 `--dry-run`）、machine
-capabilities/status，以及管理安装（bootstrap --manager-only）、代码更新 update 与
-用户级桌面壳 desktop（见 desktop.md）；source/channel、网络管理、systemd 动作与
-monitor 安装仍提前拒绝。这里“只读诊断”指不管理网络/系统服务，前台采集仍会写私有历史。
+macOS 的诊断命令包括 `nmd monitor config-check`、`run`、`status`、`nmd gui` 及
+`nmd machine capabilities` / `status`。只有 `nmd monitor status` 和 `nmd gui` 接受 `--dry-run`。
+管理安装、桌面壳与实验性常驻守护的入口见 [macOS 使用说明](macos.md)。
 
 需要一次本机观测时，源码命令必须包括配置，例如
 `./nmd monitor run --config examples/monitor-local.json --state-dir <私有目录> --once`。
-该示例 probes 为空，不做主动目标探测，但会读取本机元数据并写 SQLite；不属于本次
-文档校验的执行项目。完整前置条件见 [macOS 单次观测](macos.md#可选显式本机单次观测)。
+该示例读取本机元数据并写 SQLite，`probes` 为空。完整前置条件见
+[macOS 单次观测](macos.md#可选显式本机单次观测)。
 服务字段 unsupported_platform、缺命令/不可观测字段应保持 unknown，不猜测健康。
 
 ## 4. 恢复与回滚边界

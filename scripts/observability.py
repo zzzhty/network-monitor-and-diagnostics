@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional local diagnostic CLI and dashboard with local egress control, independent of deployment."""
+"""Local diagnostics, egress control and explicitly authorized Linux deployment."""
 import argparse
 import contextlib
 from contextlib import contextmanager
@@ -20,11 +20,11 @@ import nmd_platform
 
 ROOT = Path(__file__).resolve().parents[1]
 # Fixed local controls and save-only Channel metadata share the source backend.
-# GUI subscription refresh reuses the CLI --confirm path; deployment stays CLI-only.
 NODE_ID = re.compile(r"nmd-[a-z][a-z0-9-]{0,31}-[a-f0-9]{20}")
+DEPLOY_PATH = "/api/egress/apply"
 POST_ROUTES = {"/api/egress/select", "/api/egress/delay", "/api/egress/diagnose", "/api/auto",
                "/api/channels", "/api/channels/rename", "/api/channels/refresh", "/api/config",
-               "/api/daemon/takeover/stop"}
+               "/api/daemon/takeover/stop", "/api/daemon/takeover/exit", DEPLOY_PATH}
 MAX_BODY_BYTES = 4096
 # A full 16-probe config stays well under this; load_config caps the file at 64 KiB.
 MAX_CONFIG_BODY_BYTES = 16384
@@ -46,18 +46,30 @@ class DashboardServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, port, state_dir, sources_dir=None, config_path=None,
-                 daemon_client=None):
+                 daemon_client=None, daemon_config_path=None, exit_reader=None,
+                 exit_ttl=5.0, deploy=None):
         self.state_dir = Path(state_dir)
         self.sources_dir = (Path(sources_dir) if sources_dir is not None
                             and nmd_platform.name() == "linux" else None)
+        self.deploy = deploy if self.sources_dir is not None else None
+        self._deployment_lock = threading.Lock()
+        self._deployment = {"schema_version": 1, "status": "idle"}
         # Monitor-config editing is the one non-Linux write: the user's own file.
         # Nothing is spawned, probed or deployed on save. Linux keeps CLI/systemd.
         self.config_path = (Path(config_path) if config_path is not None
                             and nmd_platform.name() in ("macos", "windows") else None)
         # Daemon mode (Phase C): the dashboard lives inside the user daemon and
         # relays exactly one privileged action over the bridge — stopping the
-        # takeover. Starting one stays on the sudo CLI.
+        # takeover. Starting one stays on the sudo CLI. The exit catalog is a
+        # read of `tailscale status` plus a write of takeover.inputs only.
         self.daemon_client = daemon_client
+        self.daemon_config_path = (Path(daemon_config_path)
+                                   if daemon_config_path is not None else None)
+        self.exit_reader = exit_reader
+        self.exit_ttl = exit_ttl
+        self._exit_cache = None
+        self._exit_at = -1e12
+        self._exit_lock = threading.Lock()
         self.on_config_saved = None
         # Never offer a wildcard or user-supplied bind address in this MVP.
         super().__init__(("127.0.0.1", port), DashboardHandler)
@@ -67,6 +79,7 @@ class DashboardServer(ThreadingHTTPServer):
         enabled = nmd_platform.name() == 'linux' and self.sources_dir is not None
         config_enabled = self.config_path is not None
         value.update(local_egress_control=enabled, channel_management=enabled,
+                     network_mutations=self.deploy is not None,
                      config_management=config_enabled, read_only_gui=not (enabled or config_enabled))
         if self.daemon_client is not None:
             daemon_view = self.daemon_client.status_cached()
@@ -74,6 +87,81 @@ class DashboardServer(ThreadingHTTPServer):
                          takeover_active=bool(daemon_view.get("takeover_active")),
                          daemon_boot_policy=daemon_view.get("on_boot"))
         return value
+
+    def deployment_status(self):
+        with self._deployment_lock:
+            return dict(self._deployment)
+
+    def start_deployment(self, node):
+        with self._deployment_lock:
+            if self._deployment["status"] == "running":
+                return None
+            self._deployment = {"schema_version": 1, "status": "running", "node": node}
+            try:
+                # A browser disconnect must not interrupt the manager transaction.
+                threading.Thread(target=self._finish_deployment, args=(node,), daemon=False).start()
+            except RuntimeError:
+                self._deployment.update(status="failed", applied=False, error="deployment_failed")
+            return dict(self._deployment)
+
+    def _finish_deployment(self, node):
+        try:
+            result = self.deploy(node)
+        except Exception:
+            # The HTTP response must not contain private paths, sources or command output.
+            result = {"status": "failed", "applied": False, "error": "deployment_failed"}
+        with self._deployment_lock:
+            self._deployment = {"schema_version": 1, "node": node, **result}
+
+    def exit_config_enabled(self):
+        """Takeover SOCKS edits exist only inside the user daemon."""
+        return self.daemon_client is not None and self.daemon_config_path is not None
+
+    def _exit_listing(self):
+        import macos_prepare
+        now = time.monotonic()
+        with self._exit_lock:
+            if self._exit_cache is not None and now - self._exit_at < self.exit_ttl:
+                cached = self._exit_cache
+            else:
+                cached = None
+        if cached is not None:
+            return macos_prepare.public_exit_listing(cached)
+        reader = self.exit_reader or macos_prepare.read_advertised_exit_nodes
+        try:
+            listing = reader()
+        except Exception:
+            listing = {"availability": "unavailable", "reason": "tailscale_unavailable",
+                       "nodes": [], "skipped": 0}
+        listing = macos_prepare.public_exit_listing(listing)
+        with self._exit_lock:
+            self._exit_cache = listing
+            self._exit_at = time.monotonic()
+        return listing
+
+    def _configured_exit(self):
+        import nmd_daemon
+        try:
+            config = nmd_daemon.load_daemon_config(
+                self.daemon_config_path, expected_uid=os.geteuid())
+        except nmd_daemon.DaemonError as exc:
+            return None, str(exc)
+        inputs = config["takeover"]["inputs"]
+        return {"proxy_name": inputs["proxy_name"], "server": inputs["server"],
+                "port": inputs["port"]}, None
+
+    def exit_catalog(self):
+        """Advertised Tailscale exits plus the saved SOCKS target.
+
+        Hostnames come from the live status document. The saved choice is
+        only server, port, and proxy_name. socks_port on every node is null.
+        """
+        listing = self._exit_listing()
+        configured, error = self._configured_exit()
+        return {"schema_version": 1, "availability": listing["availability"],
+                "reason": listing["reason"], "nodes": listing["nodes"],
+                "skipped": listing["skipped"], "configured": configured,
+                "config_error": error}
 
     def read_config_status(self):
         """Current config plus existence; a missing file still edits defaults."""
@@ -168,6 +256,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except Exception:
                 # System GUI's service UID cannot read root-private sources.
                 self.json_response(503, {"schema_version": 1, "error": "sources_unavailable", "active": None})
+        elif path == DEPLOY_PATH:
+            if self.server.deploy is None:
+                self.json_response(404, {"error": "not_found"})
+            else:
+                self.json_response(200, self.server.deployment_status())
         elif path == "/api/config":
             if self.server.config_path is None:
                 self.json_response(405, {"error": "read_only"})
@@ -188,6 +281,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.json_response(503, {"schema_version": 1, "error": "daemon_unavailable"})
             else:
                 self.json_response(200, view)
+        elif path == "/api/daemon/exits":
+            if not self.server.exit_config_enabled():
+                self.json_response(404, {"error": "not_found"})
+                return
+            self.json_response(200, self.server.exit_catalog())
         elif path in {"/", "/app.js", "/style.css", "/logo.png"}:
             name, mime = {
                 "/": ("index.html", "text/html; charset=utf-8"),
@@ -294,7 +392,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                  "config": saved})
 
     def _daemon_stop_post(self, body):
-        """The panel's only privileged action: stop the takeover, never start."""
+        """Stop a macOS daemon takeover through the existing bridge."""
         if body != {}:
             self.json_response(400, {"error": "invalid_body"})
             return
@@ -309,8 +407,58 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         self.json_response(200, {"result": "stop_requested", "daemon": reply})
 
+    def _takeover_exit_post(self, body):
+        """Save the next takeover's SOCKS target. Does not start one.
+
+        The body is server, port, and an optional proxy_name. on_boot is not
+        a field. A Tailscale exit-node id is not accepted and is not passed
+        to `tailscale set`.
+        """
+        if (not isinstance(body, dict) or set(body) - {"server", "port", "proxy_name"}
+                or not {"server", "port"} <= set(body)):
+            self.json_response(400, {"error": "invalid_body"})
+            return
+        import nmd_daemon
+        try:
+            loaded = nmd_daemon.update_takeover_inputs(self.server.daemon_config_path, body)
+        except nmd_daemon.DaemonError as exc:
+            self.json_response(409, {"schema_version": 1, "error": str(exc)})
+            return
+        except OSError:
+            self.json_response(503, {"schema_version": 1, "error": "config_unavailable"})
+            return
+        inputs = loaded["takeover"]["inputs"]
+        self.json_response(200, {
+            "result": "exit_saved",
+            "on_boot": loaded["takeover"]["on_boot"],
+            "takeover_started": False,
+            "inputs": {"proxy_name": inputs["proxy_name"], "server": inputs["server"],
+                       "port": inputs["port"]},
+        })
+
+    def _deployment_post(self, host):
+        if self.server.deploy is None:
+            self.json_response(405, {"error": "read_only"})
+            return
+        if self.headers.get("Origin") != "http://" + host:
+            self.json_response(403, {"error": "origin_not_allowed"})
+            return
+        body = self._read_json_body()
+        if body is None:
+            return
+        node = body.get("node")
+        if body and (set(body) != {"node"} or not isinstance(node, str) or not NODE_ID.fullmatch(node)):
+            self.json_response(400, {"error": "invalid_body"})
+            return
+        result = self.server.start_deployment(node)
+        if result is None:
+            self.json_response(409, {"error": "deployment_busy"})
+        else:
+            self.json_response(202 if result["status"] == "running" else 503, result)
+
     def do_POST(self):
-        if self._guard() is None:
+        host = self._guard()
+        if host is None:
             return
         path = self._clean_path()
         if path is None:
@@ -318,12 +466,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path not in POST_ROUTES:
             self.json_response(405, {"error": "method_not_allowed"})
             return
+        if path == DEPLOY_PATH:
+            self._deployment_post(host)
+            return
         if path == "/api/config":
             if self.server.config_path is None:
                 self.json_response(405, {"error": "read_only"})
                 return
         elif path == "/api/daemon/takeover/stop":
             if self.server.daemon_client is None:
+                self.json_response(405, {"error": "read_only"})
+                return
+        elif path == "/api/daemon/takeover/exit":
+            if not self.server.exit_config_enabled():
                 self.json_response(405, {"error": "read_only"})
                 return
         else:
@@ -339,6 +494,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._config_post(body)
             elif path == "/api/daemon/takeover/stop":
                 self._daemon_stop_post(body)
+            elif path == "/api/daemon/takeover/exit":
+                self._takeover_exit_post(body)
             else:
                 self._egress_post(path, body)
 
@@ -351,7 +508,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 
 def print_json(value):
-    print(json.dumps(value, ensure_ascii=False, allow_nan=False))
+    print(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False))
 
 
 @contextmanager
@@ -379,11 +536,14 @@ def demo_state():
 
 
 def serve_dashboard(port, state_dir, sources_dir=None, config_path=None,
-                    daemon_client=None, collector_note="collector runs separately"):
+                    daemon_client=None, collector_note="collector runs separately",
+                    daemon_config_path=None, exit_reader=None, deploy=None):
     if not 0 <= port <= 65535:
         raise ValueError('invalid_port')
     with DashboardServer(port, state_dir, sources_dir, config_path=config_path,
-                         daemon_client=daemon_client) as server:
+                         daemon_client=daemon_client,
+                         daemon_config_path=daemon_config_path,
+                         exit_reader=exit_reader, deploy=deploy) as server:
         capabilities = server.capabilities()
         mode = ("daemon" if capabilities.get("daemon")
                 else "local egress control" if capabilities["local_egress_control"]
@@ -453,7 +613,7 @@ def run_synthetic_if_requested(argv):
     return run_synthetic(parser, parser.parse_args(argv))
 
 
-def main(argv=None, state_dir=None, config_file=None, sources_dir=None):
+def main(argv=None, state_dir=None, config_file=None, sources_dir=None, deploy=None):
     parser = cli_parser(state_dir, config_file, sources_dir)
     args = parser.parse_args(argv)
     if run_synthetic(parser, args):
@@ -489,7 +649,10 @@ def main(argv=None, state_dir=None, config_file=None, sources_dir=None):
         config_path = args.config
         if config_path is None and nmd_platform.name() in ("macos", "windows"):
             config_path = nmd_monitor.default_config_path()
-        serve_dashboard(args.port, args.state_dir, sources_dir, config_path=config_path)
+        options = {"config_path": config_path}
+        if deploy is not None:
+            options["deploy"] = deploy
+        serve_dashboard(args.port, args.state_dir, sources_dir, **options)
 
 
 if __name__ == "__main__":

@@ -2,16 +2,17 @@
 
 Offline, deterministic generation of a mihomo-loadable YAML config from the
 experiment profile plus user inputs, and a read-only pre-start system-state
-snapshot for a future idempotent rollback. No sudo, no process start (except
-the read-only observation commands listed here), no route, DNS, proxy, or
-Tailscale mutation, and nothing auto-enabled. mihomo is never run from this
-module: config validation is structural plus the offline rule engine, and the
-real-machine ``mihomo -t`` check is a later phase's step.
+snapshot for idempotent rollback. No sudo, no process start (except the
+read-only observation commands listed here), no route, DNS, proxy, or
+Tailscale mutation, and nothing auto-enabled. Config validation here is
+structural plus the offline rule engine.
 
 The snapshot file keeps real values (exit node id, resolvers, gateways) and is
 private to the NMD state directory, the same trust domain as the egress source
 registry. Anything printed to stdout goes through ``summarize_snapshot`` and
 keeps the established redaction: counts, booleans, and fingerprints only.
+mihomo is never run from this module. The foreground takeover and the daemon
+run ``mihomo -t`` before starting the process.
 """
 
 from __future__ import annotations
@@ -31,12 +32,20 @@ import macos_coexist
 import macos_readonly
 
 SCHEMA_VERSION = 1
+# How ``_parse_scutil_dns`` assigns ``scope``. Snapshots written before this
+# marker exist used a different rule (any ``if_index`` was scoped) and still
+# say ``schema_version`` 1. Rollback treats a missing marker as unobserved.
+SCOPE_CLASSIFICATION = "section_and_flag"
 PHASE_A_IMPLEMENTED = ("config_generation", "pre_start_snapshot")
 # Drift guard: the readonly module keeps the canonical remaining list.
 PHASE_2_REMAINING = ()
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PROXY_NAME = "VPS"
+# Direct outbound used only in a runtime config, bound to the interface that
+# currently carries 100.64.0.0/10. Never a stored profile name.
+TAILSCALE_DIRECT = "Tailscale-Direct"
+MAGIC_DNS = "100.100.100.100"
 PLACEHOLDER_INPUTS = {
     "proxy_name": DEFAULT_PROXY_NAME,
     "server": macos_coexist.PLACEHOLDER_SOCKS_HOST,
@@ -47,7 +56,7 @@ _TAILNET4 = ipaddress.ip_network(macos_coexist.TAILNET_ROUTE_EXCLUSIONS[0])
 _TAILNET6 = ipaddress.ip_network(macos_coexist.TAILNET_ROUTE_EXCLUSIONS[1])
 _FAKE_IP = ipaddress.ip_network("198.18.0.0/16")
 _PROXY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
-_RESERVED_PROXY_NAMES = {"DIRECT", "REJECT"}
+_RESERVED_PROXY_NAMES = {"DIRECT", "REJECT", TAILSCALE_DIRECT}
 
 # Guardrails first in the generated rule list. macOS omits PROCESS-NAME rules.
 GUARDRAIL_RULES = (
@@ -60,7 +69,7 @@ GUARDRAIL_RULES = (
 _HEADER = (
     "# NMD macOS mihomo 实验配置 — Phase A 生成，勿手改\n"
     "# 203.0.113.20 是文档占位，不是实机地址\n"
-    "# 本配置未做实机验证；实机启动前先运行 mihomo -t（后续阶段步骤）。\n"
+    "# 接管在启动前运行 mihomo -t。生成这份文件时不执行该检查。\n"
 )
 
 # --- snapshot: read-only commands, allowlisted before any spawn -------------
@@ -111,7 +120,7 @@ snapshot status is not_applicable and no command runs.
 def _proxy_name(value):
     if not isinstance(value, str) or not _PROXY_NAME.fullmatch(value):
         raise ValueError("invalid_proxy_name")
-    if value.upper() in _RESERVED_PROXY_NAMES:
+    if value.upper() in {name.upper() for name in _RESERVED_PROXY_NAMES}:
         raise ValueError("invalid_proxy_name")
     return value
 
@@ -153,28 +162,88 @@ def validate_inputs(value):
             "server": server, "port": port}
 
 
-def guardrail_rules():
-    """Constant guardrail entries: Tailscale control planes and the tailnet."""
-    return list(GUARDRAIL_RULES)
+def guardrail_rules(tailnet_policy="DIRECT"):
+    """Tailscale control planes stay DIRECT. The tailnet prefix policy varies.
+
+    The stored profile and the unbound example keep ``DIRECT``. A runtime
+    config that has discovered the tailnet interface sends those prefixes
+    through the interface-bound direct proxy instead.
+    """
+    if tailnet_policy not in ("DIRECT", TAILSCALE_DIRECT):
+        raise ValueError("invalid_tailnet_policy")
+    rules = []
+    for rule in GUARDRAIL_RULES:
+        if rule.startswith(("IP-CIDR,100.64.0.0/10,", "IP-CIDR6,fd7a:115c:a1e0::/48,")):
+            kind, prefix, _policy, extra = rule.split(",", 3)
+            rules.append(f"{kind},{prefix},{tailnet_policy},{extra}")
+        else:
+            rules.append(rule)
+    return rules
 
 
-def build_rules(profile):
+def build_rules(profile, tailnet_policy="DIRECT"):
     """Guardrails plus the profile rules, with the domain fix placed correctly."""
     rules = profile["rules"]
     if not isinstance(rules, list) or any(not isinstance(rule, str) for rule in rules):
         raise ValueError("invalid_profile_rules")
     return macos_coexist.insert_overseas_domain_rules(
-        guardrail_rules() + rules, profile["egress"]["group"])
+        guardrail_rules(tailnet_policy) + rules, profile["egress"]["group"])
 
 
-def build_mihomo_document(profile, inputs, *, geo_auto_update=True):
+def _runtime_interface_name(value):
+    """A discovered interface token. Not a name taken from a stored profile."""
+    if (not isinstance(value, str) or not macos_readonly._INTERFACE_NAME.fullmatch(value)
+            or value.lower() in {"lo", "lo0"}):
+        raise ValueError("invalid_tailscale_interface")
+    return value
+
+
+def build_mihomo_document(profile, inputs, *, geo_auto_update=True,
+                          tailscale_interface=None):
     """The mihomo document with a fixed key order; deterministic by construction.
 
     The short acceptance run turns geo auto-update off so a copied geodata
     directory is not refreshed from the network during those two minutes.
     Every other caller keeps the previous default.
+
+    ``tailscale_interface`` is the interface that currently carries
+    100.64.0.0/10, discovered at start. It is not read from the profile.
+    Mihomo 1.19 binds a proxy dial with ``interface-name``; there is no
+    separate ``dialer-interface`` key, and an unknown key would fail
+    ``mihomo -t``. The same name is applied to the SOCKS proxy, to a direct
+    proxy for the tailnet prefixes and MagicDNS, and to ``tun.exclude-interface``.
+    Without it, the document stays the unbound example: no interface pin.
     """
+    iface = None if tailscale_interface is None else _runtime_interface_name(tailscale_interface)
     dns_mode = profile["dns_mode"]["selected"]
+    tailnet_policy = TAILSCALE_DIRECT if iface else "DIRECT"
+    tun = {
+        "enable": True,
+        "stack": "mixed",
+        "auto-route": True,
+        "auto-detect-interface": True,
+        "dns-hijack": ["any:53"],
+        "dns-mode": dns_mode,
+        "route-exclude-address": list(macos_coexist.TAILNET_ROUTE_EXCLUSIONS),
+    }
+    if iface:
+        # Keep Tailscale's own packets off the TUN. The name is the live one.
+        tun["exclude-interface"] = [iface]
+    socks = {
+        "name": inputs["proxy_name"],
+        "type": "socks5",
+        "server": inputs["server"],
+        "port": inputs["port"],
+        "udp": True,
+    }
+    proxies = [socks]
+    if iface:
+        socks["interface-name"] = iface
+        proxies.append({
+            "name": TAILSCALE_DIRECT,
+            "type": "direct",
+            "interface-name": iface,
+        })
     return {
         "mode": "rule",
         "log-level": "info",
@@ -183,15 +252,7 @@ def build_mihomo_document(profile, inputs, *, geo_auto_update=True):
         "unified-delay": True,
         "geo-auto-update": bool(geo_auto_update),
         "geo-update-interval": 72,
-        "tun": {
-            "enable": True,
-            "stack": "mixed",
-            "auto-route": True,
-            "auto-detect-interface": True,
-            "dns-hijack": ["any:53"],
-            "dns-mode": dns_mode,
-            "route-exclude-address": list(macos_coexist.TAILNET_ROUTE_EXCLUSIONS),
-        },
+        "tun": tun,
         "dns": {
             "enable": True,
             "listen": "127.0.0.1:1053",
@@ -200,32 +261,88 @@ def build_mihomo_document(profile, inputs, *, geo_auto_update=True):
             "fake-ip-range": "198.18.0.1/16",
             "fake-ip-filter": ["+.tailscale.com", "+.tailscale.io", "+.ts.net",
                                "+.lan", "+.local", "+.home.arpa", "localhost.*"],
-            "nameserver-policy": {"+.ts.net": "100.100.100.100"},
+            "nameserver-policy": {
+                "+.ts.net": MAGIC_DNS if iface is None else f"{MAGIC_DNS}#{iface}",
+            },
             "nameserver": ["223.5.5.5", "119.29.29.29"],
         },
         "sniffer": {
             "enable": True,
             "sniff": {"TLS": {"ports": [443, 8443]}, "HTTP": {"ports": [80]}},
         },
-        "proxies": [{
-            "name": inputs["proxy_name"],
-            "type": "socks5",
-            "server": inputs["server"],
-            "port": inputs["port"],
-            "udp": True,
-        }],
+        "proxies": proxies,
         "proxy-groups": [{
             "name": profile["egress"]["group"],
             "type": "select",
             "proxies": [inputs["proxy_name"]],
         }],
-        "rules": build_rules(profile),
+        "rules": build_rules(profile, tailnet_policy),
     }
 
 
-def validate_document(document, exit_group):
-    """Empty list means the document is structurally sound for later ``-t``."""
+_RUNTIME_UTUN_PATHS = (
+    "$.proxies[0].interface-name",
+    "$.proxies[1].interface-name",
+    "$.tun.exclude-interface[0]",
+    "$.dns.nameserver-policy.+.ts.net",
+)
+
+
+def _runtime_bind_errors(document, iface):
+    """The discovered name may appear only on the runtime bind points."""
     errors = []
+    proxies = document.get("proxies") or []
+    socks = proxies[0] if proxies else {}
+    if socks.get("interface-name") != iface:
+        errors.append("socks interface-name must be the discovered tailnet interface")
+    if socks.get("dialer-interface", iface) != iface:
+        errors.append("socks dialer-interface must be the discovered tailnet interface")
+    if len(proxies) != 2:
+        errors.append("runtime config has the socks proxy and Tailscale-Direct")
+    else:
+        direct = proxies[1]
+        if (direct.get("name") != TAILSCALE_DIRECT or direct.get("type") != "direct"
+                or direct.get("interface-name") != iface):
+            errors.append("Tailscale-Direct must bind the discovered tailnet interface")
+        if direct.get("dialer-interface", iface) != iface:
+            errors.append("Tailscale-Direct dialer-interface must be the discovered interface")
+    tun = document.get("tun") or {}
+    if tun.get("exclude-interface") != [iface]:
+        errors.append("tun exclude-interface must be the discovered tailnet interface")
+    policy = (document.get("dns") or {}).get("nameserver-policy") or {}
+    expected_dns = f"{MAGIC_DNS}#{iface}"
+    if policy.get("+.ts.net") != expected_dns:
+        errors.append("MagicDNS must bind the discovered tailnet interface")
+    for value in policy.values():
+        if isinstance(value, str) and "#" in value and value != expected_dns:
+            errors.append("nameserver policy must not bind a different interface")
+    rules = document.get("rules") or []
+    for prefix in ("IP-CIDR,100.64.0.0/10,", "IP-CIDR6,fd7a:115c:a1e0::/48,"):
+        expected = f"{prefix}{TAILSCALE_DIRECT},no-resolve"
+        if [rule for rule in rules if isinstance(rule, str) and rule.startswith(prefix)] != [expected]:
+            errors.append("tailnet prefixes must use Tailscale-Direct")
+    utun_name = bool(macos_coexist._UTUN_LITERAL.fullmatch(iface))
+    for path in macos_coexist.find_hardcoded_utun(document):
+        if utun_name and path in _RUNTIME_UTUN_PATHS:
+            continue
+        errors.append(f"hardcoded tun interface at {path}")
+    return errors
+
+
+def validate_document(document, exit_group, *, tailscale_interface=None):
+    """Empty list means the document is structurally sound for later ``-t``.
+
+    A stored profile never reaches this with an interface name. Pass the
+    name discovered at start to allow that one runtime bind. Any other pin,
+    including a utun literal in the profile, is still rejected.
+    """
+    errors = []
+    iface = None
+    if tailscale_interface is not None:
+        try:
+            iface = _runtime_interface_name(tailscale_interface)
+        except ValueError:
+            errors.append("runtime interface is not a discovered name")
     if not macos_coexist.mihomo_would_load(document):
         errors.append("document is not a bare mihomo shape")
     errors.extend(macos_coexist.validate_rule_order(document.get("rules") or [], exit_group))
@@ -240,9 +357,7 @@ def validate_document(document, exit_group):
             errors.append(f"tun must not pin {key}")
     proxies = document.get("proxies") or []
     if not proxies or proxies[0].get("type") != "socks5" or proxies[0].get("udp") is not True:
-        errors.append("the single proxy must be socks5 with udp")
-    if proxies and "interface-name" in proxies[0]:
-        errors.append("the proxy must not pin an interface")
+        errors.append("the first proxy must be socks5 with udp")
     groups = document.get("proxy-groups") or []
     if not groups or groups[0].get("name") != exit_group:
         errors.append("the first proxy group must be the exit group")
@@ -250,10 +365,21 @@ def validate_document(document, exit_group):
         errors.append("the exit group must select exactly the proxy")
     if tun.get("dns-mode") not in ("native", "disabled"):
         errors.append("tun dns-mode must be native or disabled")
-    for value in document.get("dns", {}).get("nameserver-policy", {}).values():
-        if isinstance(value, str) and "#" in value:
-            errors.append("nameserver policy must not bind an interface")
-    errors.extend(macos_coexist.find_hardcoded_utun(document))
+    if iface is None:
+        if len(proxies) != 1:
+            errors.append("the unbound document has one socks proxy")
+        if proxies and ("interface-name" in proxies[0] or "dialer-interface" in proxies[0]):
+            errors.append("the proxy must not pin an interface")
+        if "exclude-interface" in tun:
+            errors.append("tun must not exclude an interface unless it was discovered")
+        for value in document.get("dns", {}).get("nameserver-policy", {}).values():
+            if isinstance(value, str) and "#" in value:
+                errors.append("nameserver policy must not bind an interface")
+        errors.extend(
+            f"hardcoded tun interface at {path}"
+            for path in macos_coexist.find_hardcoded_utun(document))
+    else:
+        errors.extend(_runtime_bind_errors(document, iface))
     return errors
 
 
@@ -319,17 +445,77 @@ def dump_yaml(document):
     return "\n".join(lines) + "\n"
 
 
-def render_config(profile, inputs, *, geo_auto_update=True):
-    """Validate the whole chain, then return header + YAML text."""
+def render_config(profile, inputs, *, geo_auto_update=True, tailscale_interface=None):
+    """Validate the whole chain, then return header + YAML text.
+
+    Omit ``tailscale_interface`` for the committed example. Takeover passes
+    the name returned by :func:`discover_tailnet_interface`.
+    """
     errors = macos_coexist.validate_experiment_profile(profile)
     if errors:
         raise ValueError("invalid_experiment_profile: " + "; ".join(errors))
     normalized = validate_inputs(inputs)
-    document = build_mihomo_document(profile, normalized, geo_auto_update=geo_auto_update)
-    errors = validate_document(document, profile["egress"]["group"])
+    document = build_mihomo_document(
+        profile, normalized, geo_auto_update=geo_auto_update,
+        tailscale_interface=tailscale_interface)
+    errors = validate_document(
+        document, profile["egress"]["group"], tailscale_interface=tailscale_interface)
     if errors:
         raise ValueError("invalid_document: " + "; ".join(errors))
     return _HEADER + dump_yaml(document)
+
+
+def select_tailnet_interface(rows, tailnet=None):
+    """The interface that carries this tailnet aggregate.
+
+    ``rows`` are ``(network, interface)`` from the read-only route parser.
+    The default aggregate is ``100.64.0.0/10``. Pass ``_TAILNET6`` to prefer
+    one ``fd7a:115c:a1e0::/48``. A unique aggregate wins over a longer prefix
+    listed earlier. A broader network such as ``fd00::/8`` is not a choice.
+    Two aggregates, or longer prefixes on different interfaces, are no choice.
+    """
+    if tailnet is None:
+        tailnet = _TAILNET4
+    if not rows:
+        return None
+    owners = []
+    for network, iface in rows:
+        if network.version != tailnet.version or network.prefixlen < tailnet.prefixlen:
+            continue
+        if not network.subnet_of(tailnet):
+            continue
+        if not macos_readonly._INTERFACE_NAME.fullmatch(iface):
+            continue
+        owners.append((network.prefixlen, iface))
+    if not owners:
+        return None
+    aggregate = {iface for prefixlen, iface in owners if prefixlen == tailnet.prefixlen}
+    if len(aggregate) == 1:
+        return next(iter(aggregate))
+    if aggregate:
+        return None
+    ifaces = {iface for _prefixlen, iface in owners}
+    if len(ifaces) != 1:
+        return None
+    return next(iter(ifaces))
+
+
+def discover_tailnet_interface(runner):
+    """Return the interface that currently carries 100.64.0.0/10.
+
+    Read-only ``netstat``. A default route is not that interface, even when
+    it is the only route that could forward a tailnet address. Missing,
+    unreadable, or ambiguous results return None so the caller can stop
+    before any network change. The name is whatever the table says; it is
+    not chosen from a fixed list.
+    """
+    try:
+        code, text, error = runner(["/usr/sbin/netstat", "-rn", "-f", "inet"], 2)
+    except (OSError, ValueError, TypeError):
+        return None
+    if error or code != 0 or not isinstance(text, str):
+        return None
+    return select_tailnet_interface(macos_readonly._parse_routes(text, 4) or [])
 
 
 def _inside_repository(path, repo_root):
@@ -573,18 +759,229 @@ def exit_node_cli_value(prefs, status):
     return None
 
 
+# Advertised exit nodes are candidates for the takeover SOCKS server.
+# Selecting one does not enable Tailscale's exit-node feature. The catalog
+# never invents a SOCKS port: status JSON does not carry one.
+_EXIT_REASONS = {
+    "tailscale_missing", "tailscale_unavailable", "command_failed", "timeout",
+    "invalid_text", "invalid_json", "invalid_status", "output_too_large",
+    "pre_parse_truncation", "command_not_run", "permission_denied",
+    "tool_missing", "launch_error", "truncated", "no_advertised_exits",
+    "no_usable_tailnet_address",
+}
+_EXIT_NODE_CAP = 256
+
+
+def _exit_catalog(availability, reason, nodes=None, skipped=0):
+    return {"availability": availability, "reason": reason,
+            "nodes": list(nodes or []), "skipped": skipped}
+
+
+def _display_name(value):
+    """A hostname or MagicDNS name safe to show. No addresses, no keys."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.endswith("."):
+        text = text[:-1]
+    if not text or len(text) > 253 or ".." in text:
+        return None
+    labels = text.split(".")
+    if any(not _EXIT_HOSTNAME.fullmatch(label) for label in labels):
+        return None
+    return text
+
+
+def _tailnet_exit_ip(peer):
+    """Prefer a tailnet IPv4. Public or unspecified addresses are not usable."""
+    found = []
+    for raw in peer.get("TailscaleIPs") or []:
+        ip = _ip_or_none(raw)
+        if ip is None or ip.is_unspecified or ip.is_loopback or ip.is_multicast:
+            continue
+        if ip in _TAILNET4 or ip in _TAILNET6:
+            found.append(ip)
+    for ip in found:
+        if ip.version == 4:
+            return ip
+    return found[0] if found else None
+
+
+def _clean_exit_node(node):
+    if not isinstance(node, dict):
+        return None
+    server = node.get("server")
+    ip = _ip_or_none(server)
+    if ip is None or not (ip in _TAILNET4 or ip in _TAILNET6):
+        return None
+    hostname = _display_name(node.get("hostname"))
+    dns_name = _display_name(node.get("dns_name"))
+    magic = node.get("magic_dns")
+    if magic is not None and not (isinstance(magic, str) and _EXIT_HOSTNAME.fullmatch(magic)):
+        magic = None
+    return {
+        "server": str(ip),
+        "hostname": hostname,
+        "dns_name": dns_name,
+        "magic_dns": magic,
+        "online": node.get("online") is True,
+        "tailscale_exit_active": node.get("tailscale_exit_active") is True,
+        # Status does not advertise a proxy port. Never fill one in.
+        "socks_port": None,
+    }
+
+
+def advertised_exit_nodes(status):
+    """Peers that advertise a Tailscale exit, as takeover SOCKS candidates.
+
+    ``ExitNodeOption`` means the peer offers Tailscale's exit-node feature.
+    The returned ``server`` is that peer's tailnet IP, the address a later
+    takeover can dial as SOCKS. ``Self`` is not a candidate. A peer with no
+    usable tailnet IP is counted in ``skipped`` and omitted. ``socks_port``
+    is always null.
+    """
+    if not isinstance(status, dict):
+        return _exit_catalog("unavailable", "invalid_status")
+    peers = status.get("Peer")
+    if not isinstance(peers, dict):
+        return _exit_catalog("unavailable", "invalid_status")
+    suffix = status.get("MagicDNSSuffix")
+    nodes = []
+    skipped = 0
+    for peer in peers.values():
+        if not isinstance(peer, dict) or peer.get("ExitNodeOption") is not True:
+            continue
+        ip = _tailnet_exit_ip(peer)
+        if ip is None:
+            skipped += 1
+            continue
+        nodes.append({
+            "server": str(ip),
+            "hostname": _display_name(peer.get("HostName")),
+            "dns_name": _display_name(peer.get("DNSName")),
+            "magic_dns": _magic_dns_base(peer.get("DNSName"), suffix),
+            "online": peer.get("Online") is True,
+            "tailscale_exit_active": peer.get("ExitNode") is True,
+            "socks_port": None,
+        })
+    nodes.sort(key=lambda row: (
+        not row["online"],
+        (row["hostname"] or row["magic_dns"] or row["dns_name"] or row["server"]).lower(),
+        row["server"]))
+    deduped = []
+    seen = set()
+    for row in nodes:
+        if row["server"] in seen:
+            continue
+        seen.add(row["server"])
+        deduped.append(row)
+    if len(deduped) > _EXIT_NODE_CAP:
+        skipped += len(deduped) - _EXIT_NODE_CAP
+        deduped = deduped[:_EXIT_NODE_CAP]
+    if not deduped and skipped == 0:
+        return _exit_catalog("empty", "no_advertised_exits")
+    if not deduped:
+        return _exit_catalog("empty", "no_usable_tailnet_address", skipped=skipped)
+    return _exit_catalog("ok", None, deduped, skipped)
+
+
+def public_exit_listing(listing):
+    """Whitelist a catalog before it reaches the panel. Ports stay null."""
+    blank = _exit_catalog("unavailable", "invalid_status")
+    if not isinstance(listing, dict):
+        return blank
+    availability = listing.get("availability")
+    reason = listing.get("reason")
+    if availability not in ("ok", "empty", "unavailable"):
+        return blank
+    if reason is not None and reason not in _EXIT_REASONS:
+        return blank
+    skipped = listing.get("skipped", 0)
+    if type(skipped) is not int or isinstance(skipped, bool) or not 0 <= skipped <= 10000:
+        return blank
+    raw_nodes = listing.get("nodes")
+    if not isinstance(raw_nodes, list):
+        return blank
+    nodes = []
+    seen = set()
+    for node in raw_nodes[:_EXIT_NODE_CAP]:
+        cleaned = _clean_exit_node(node)
+        if cleaned is None or cleaned["server"] in seen:
+            continue
+        seen.add(cleaned["server"])
+        nodes.append(cleaned)
+    if availability == "ok" and not nodes:
+        return _exit_catalog("empty", "no_usable_tailnet_address", skipped=skipped)
+    return _exit_catalog(availability, reason, nodes, skipped)
+
+
+def read_advertised_exit_nodes(*, runner=None, exists=None):
+    """Read ``tailscale status --json`` and list advertised exits.
+
+    Missing binary or a failed command is an empty unavailable catalog.
+    No ``tailscale set`` and no network change. Non-macOS hosts simply
+    find no candidate binary and return ``tailscale_missing``.
+    """
+    exists = exists or os.path.exists
+    path = _first_tailscale(exists)
+    if path is None:
+        return _exit_catalog("unavailable", "tailscale_missing")
+    runner = runner or execute
+    try:
+        code, text, error = runner([path, "status", "--json"], _TAILSCALE_TIMEOUT)
+    except (OSError, ValueError, TypeError):
+        return _exit_catalog("unavailable", "tailscale_unavailable")
+    if error or code != 0 or not isinstance(text, str) or not text:
+        reason = error if isinstance(error, str) and error in _EXIT_REASONS else "command_failed"
+        return _exit_catalog("unavailable", reason)
+    try:
+        document = json.loads(text)
+    except ValueError:
+        return _exit_catalog("unavailable", "invalid_json")
+    return advertised_exit_nodes(document)
+
+
+def _dns_configuration_section(header):
+    """Scope for one ``scutil --dns`` section header, or None if it is not one.
+
+    ``DNS configuration`` is global even when a resolver in it has
+    ``if_index``. The scoped-queries header is scoped. Any other
+    ``DNS configuration (...)`` header is ``other`` and stays out of the
+    global nameserver comparison. An unknown header must not keep the
+    previous section.
+    """
+    if header == "DNS configuration":
+        return "global"
+    if header == "DNS configuration (for scoped queries)":
+        return "scoped"
+    if header.startswith("DNS configuration (") and header.endswith(")"):
+        return "other"
+    return None
+
+
 def _parse_scutil_dns(code, text, error):
     if error or code != 0:
         return {"status": "unavailable", "reason": error or "command_failed",
-                "resolvers": [], "has_198_18": None}
+                "resolvers": [], "has_198_18": None,
+                "scope_classification": SCOPE_CLASSIFICATION}
     resolvers, current = [], None
+    # Real ``scutil --dns`` puts MagicDNS in "DNS configuration" and still
+    # prints if_index for that utun. Only the scoped-queries section, or a
+    # flags list that contains Scoped, is a scoped resolver. A later
+    # ``DNS configuration (...)`` header that is neither of those is its
+    # own non-global section.
+    section = "global"
     for line in text.splitlines():
         stripped = line.strip()
+        classified = _dns_configuration_section(stripped)
+        if classified is not None:
+            section = classified
+            continue
         match = re.fullmatch(r"resolver #(\d+)", stripped)
         if match:
             if current is not None:
                 resolvers.append(current)
-            current = {"scope": "global", "nameservers": [], "search_domains": [],
+            current = {"scope": section, "nameservers": [], "search_domains": [],
                        "if_index": None}
             continue
         if current is None:
@@ -597,10 +994,15 @@ def _parse_scutil_dns(code, text, error):
         if match:
             current["search_domains"].append(match.group(1))
             continue
+        match = re.fullmatch(r"flags\s*:\s*(.*)", stripped)
+        if match:
+            flags = [part.strip() for part in match.group(1).split(",")]
+            if "Scoped" in flags:
+                current["scope"] = "scoped"
+            continue
         match = re.fullmatch(r"if_index\s*:\s*(\d+)(?:\s+\(.*\))?", stripped)
         if match:
             current["if_index"] = int(match.group(1))
-            current["scope"] = "scoped"
     if current is not None:
         resolvers.append(current)
     has_198_18 = None
@@ -612,7 +1014,8 @@ def _parse_scutil_dns(code, text, error):
             has_198_18 = None
     return {"status": "observed" if resolvers else "unavailable",
             "reason": None if resolvers else "no_resolvers",
-            "resolvers": resolvers, "has_198_18": has_198_18}
+            "resolvers": resolvers, "has_198_18": has_198_18,
+            "scope_classification": SCOPE_CLASSIFICATION}
 
 
 def _parse_services(code, text, error):
@@ -734,26 +1137,6 @@ def _parse_ps(code, text, error):
     return result, None
 
 
-def _expand_v4(destination):
-    """netstat prints compressed CIDRs like 100.64/10; expand for matching."""
-    parts = destination.split("/")
-    if len(parts) != 2:
-        return None
-    address, bits = parts
-    if bits.isdigit() and 0 <= int(bits) <= 32:
-        octets = address.split(".")
-        if 1 <= len(octets) <= 4 and all(part.isdigit() and 0 <= int(part) <= 255 for part in octets):
-            address = ".".join(octets + ["0"] * (4 - len(octets)))
-            try:
-                return ipaddress.ip_network(f"{address}/{bits}", strict=False)
-            except ValueError:
-                return None
-    try:
-        return ipaddress.ip_network(destination, strict=False)
-    except ValueError:
-        return None
-
-
 def _parse_routes(code, text, error, family):
     rows = {"status": "unavailable", "reason": error or "command_failed",
             "default": [], "tailnet": {"interface": None, "status": "unknown"}}
@@ -779,16 +1162,14 @@ def _parse_routes(code, text, error, family):
         if destination in ("default", "0.0.0.0", "::/0"):
             rows["default"].append({"family": family, "interface": interface,
                                     "gateway": gateway})
-            continue
-        network = None
-        if family == 4:
-            network = _expand_v4(destination)
-        else:
-            with contextlib.suppress(ValueError):
-                network = ipaddress.ip_network(destination, strict=False)
-        if network is not None and (network.overlaps(_TAILNET4) or network.overlaps(_TAILNET6)):
-            if rows["tailnet"]["interface"] is None:
-                rows["tailnet"] = {"interface": interface, "status": "observed"}
+    if isinstance(text, str) and family in (4, 6):
+        # Netif column from the read-only parser. A unique aggregate wins
+        # over an earlier broader route or a longer prefix on another interface.
+        tailnet = _TAILNET4 if family == 4 else _TAILNET6
+        chosen = select_tailnet_interface(
+            macos_readonly._parse_routes(text, family) or [], tailnet)
+        if chosen:
+            rows["tailnet"] = {"interface": chosen, "status": "observed"}
     rows["status"] = "observed"
     rows["reason"] = None
     return rows

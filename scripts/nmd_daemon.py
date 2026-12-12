@@ -2,7 +2,8 @@
 
 Two cooperating processes. The root supervisor (launchd, KeepAlive) owns the
 mihomo takeover: fresh snapshot before every start — including boot — health
-cycles with no absolute deadline, immediate panic rollback when our process
+cycles with no absolute deadline unless that one start was given
+--rollback-after, immediate panic rollback when our process
 dies, and an idempotent restore that reuses the Phase B primitives verbatim.
 The user daemon owns the dashboard and the monitor collector. The two talk
 over one root-owned UNIX socket with a closed command set; takeover.start is
@@ -45,10 +46,10 @@ RECOVER_BACKOFF_SECONDS = 30
 MTIME_POLL_SECONDS = 15
 IDLE_POLL_SECONDS = 1.0
 SUPPRESS_BOOT_RESULTS = ("stopped", "critical_failures", "mihomo_exited",
-                         "takeover_error", "preflight_failed")
+                         "takeover_error", "preflight_failed", "rollback_after")
 
 HELP = """\
-usage: nmd macos daemon install|uninstall|start|stop|restart|status|takeover-start|takeover-stop
+usage: nmd macos daemon install|uninstall|start|stop|restart|status|takeover-start [--rollback-after DURATION]|takeover-stop
        nmd macos daemon init --inputs INPUTS.json [--mihomo PATH]
        nmd macos daemon on-boot [on|off|status]
        sudo python3 scripts/nmd_daemon.py supervise --config daemon.json --state-dir DIR
@@ -78,6 +79,13 @@ failure does not bootout a supervisor that is still restoring. A later
 stop while the phase is needs_rollback retries the restore once and
 succeeds only if that retry is rollback_restored. A missing socket is
 not a stop failure: there is no supervisor left to wait for.
+
+takeover-start --rollback-after DURATION rolls that one takeover back after
+the duration, on the same restore path as a stop. The recorded reason is
+rollback_after, not manual_stop. DURATION is 5m, 90s, 1h, 1h30m, 5m30s, or
+a bare number of seconds, from 60 through 28800. Omitting the flag leaves
+this start, and every later start, without a deadline. The flag is not
+written to daemon.json and does not change on_boot.
 """
 
 
@@ -192,6 +200,58 @@ def write_daemon_config(path, value):
     payload = json.dumps(validated, ensure_ascii=False, indent=2, sort_keys=True).encode() + b"\n"
     macos_prepare._atomic_private_write(path.parent, path.name, payload)
     return path
+
+
+def _exit_inputs(raw, current):
+    """Normalize a panel or caller update. Unknown keys are refused.
+
+    ``proxy_name`` may be omitted; the saved name is kept so a server/port
+    edit does not rename the mihomo proxy. There is no default port: the
+    caller must send one. Tailscale advertisements do not supply a port.
+    """
+    if not isinstance(raw, dict):
+        raise DaemonError("invalid_body")
+    if set(raw) - {"server", "port", "proxy_name"} or not {"server", "port"} <= set(raw):
+        raise DaemonError("invalid_body")
+    merged = {"server": raw["server"], "port": raw["port"]}
+    if "proxy_name" in raw:
+        merged["proxy_name"] = raw["proxy_name"]
+    elif isinstance(current, dict) and "proxy_name" in current:
+        merged["proxy_name"] = current["proxy_name"]
+    try:
+        inputs = macos_prepare.validate_inputs(merged)
+    except ValueError as exc:
+        raise DaemonError(str(exc)) from None
+    if inputs["server"] == macos_coexist.PLACEHOLDER_SOCKS_HOST:
+        raise DaemonError("placeholder_inputs")
+    return inputs
+
+
+def update_takeover_inputs(path, raw):
+    """Replace takeover.inputs only. on_boot and every other field stay.
+
+    Does not start a takeover, clear an exit node, or load launchd.
+    Existing files that only have server/port/proxy_name stay valid.
+    """
+    path = Path(path)
+    config = load_daemon_config(path, expected_uid=os.geteuid())
+    before = config["takeover"]
+    inputs = _exit_inputs(raw, before["inputs"])
+    _prepare_config_replace(path)
+    updated = {
+        "schema_version": config["schema_version"],
+        "dashboard": dict(config["dashboard"]),
+        "takeover": dict(before, inputs=inputs),
+    }
+    if updated["takeover"]["on_boot"] is not before["on_boot"]:
+        raise DaemonError("invalid_on_boot")
+    write_daemon_config(path, updated)
+    loaded = load_daemon_config(path, expected_uid=os.geteuid())
+    if loaded["takeover"]["on_boot"] is not before["on_boot"]:
+        raise DaemonError("invalid_on_boot")
+    if loaded["takeover"]["inputs"] != inputs:
+        raise DaemonError("invalid_inputs")
+    return loaded
 
 
 def _require_trusted_path(path):
@@ -427,8 +487,11 @@ class DaemonIPCClient:
                 raise DaemonError("stop_timeout") from exc
             raise
 
-    def start_takeover(self):
-        return self._call({"cmd": "takeover.start"})
+    def start_takeover(self, rollback_after_seconds=None):
+        message = {"cmd": "takeover.start"}
+        if rollback_after_seconds is not None:
+            message["rollback_after_seconds"] = rollback_after_seconds
+        return self._call(message)
 
 
 # --- root supervisor ----------------------------------------------------------
@@ -468,11 +531,6 @@ def boot_id():
     return _linux_boot_id()
 
 
-def stage_geodata(target_dir, source_dir=None):
-    """Delegate to the shared no-follow copy used by the foreground controller."""
-    return macos_takeover.stage_geodata(target_dir, source_dir)
-
-
 def run_mihomo_validate(mihomo, config_path, work_dir, timeout=30):
     """Delegate to the shared allowlisted ``-d`` validation."""
     return macos_takeover.run_mihomo_validate(mihomo, config_path, work_dir, timeout)
@@ -484,8 +542,11 @@ class RootSupervisor:
     def __init__(self, config, state_dir, *, runner=None, mutator=None,
                  spawner=None, tcp=None, exists=None, sleep=None, now=None,
                  wall=None, boottime=None, socket_path=SOCKET_PATH, validator=None,
-                 geodata_dir=None):
+                 geodata_dir=None, config_path=None):
         self.config = validate_daemon_config(config)
+        # When set, each start re-reads takeover.inputs from this file.
+        # on_boot stays the value this process loaded.
+        self.config_path = None if config_path is None else Path(config_path)
         takeover = self.config["takeover"]
         state_dir = Path(state_dir)
         if not state_dir.is_absolute():
@@ -517,10 +578,17 @@ class RootSupervisor:
                 return macos_takeover.execute_mutating(argv, mihomo_path=mihomo)
         self.mutator = mutator
         self.spawner = spawner
+        live_tcp = tcp is None
         if tcp is None:
             import macos_readonly
             tcp = macos_readonly.tcp_connect
         self.tcp = tcp
+        # Tests inject tcp and a separate overseas callable. Production uses
+        # the live probe, which is not the bare SOCKS connect.
+        self.overseas = macos_takeover.live_overseas_probe if live_tcp else (lambda: True)
+        self._log_cursor = None
+        self.rollback_deadline_unix = None
+        self.tailnet_interface = None
         self.exists = exists or (lambda path: Path(path).is_file() and os.access(path, os.X_OK))
         self.mihomo = mihomo
         self.tailscale = macos_takeover.first_tailscale(self.exists)
@@ -547,9 +615,14 @@ class RootSupervisor:
         return self.state_dir / SESSION_FILE
 
     def _persist_session(self):
+        # The deadline belongs to the in-progress test only. A finished phase
+        # keeps it out of the file so the next start does not inherit it.
+        active = self.phase in (PHASE_STARTING, PHASE_ACTIVE)
         payload = {"schema_version": DAEMON_SCHEMA_VERSION, "label": LABEL,
                    "boot_id": self.boot, "phase": self.phase, "result": self.result,
                    "snapshot_name": self.snapshot_name, "started_at": self.started_at,
+                   "rollback_deadline_unix": self.rollback_deadline_unix if active else None,
+                   "tailnet_interface": self.tailnet_interface if active else None,
                    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())}
         macos_prepare._create_private_parents(self.state_dir)
         macos_prepare._atomic_private_write(
@@ -582,6 +655,7 @@ class RootSupervisor:
         record = {"schema_version": DAEMON_SCHEMA_VERSION, "kind": "nmd_daemon_run",
                   "result": outcome, "phase": self.phase,
                   "boot_id": self.boot, "started_at": self.started_at,
+                  "rollback_deadline_unix": self.rollback_deadline_unix,
                   "mutations": list(self.mutations), "rollback": rollback}
         macos_prepare._atomic_private_write(
             self.state_dir, f"takeover-{stamp}.json",
@@ -599,6 +673,12 @@ class RootSupervisor:
         self.started_at = session.get("started_at")
         name = session.get("snapshot_name")
         self.snapshot_name = name if isinstance(name, str) else None
+        raw_deadline = session.get("rollback_deadline_unix")
+        self.rollback_deadline_unix = (
+            raw_deadline if type(raw_deadline) is int and not isinstance(raw_deadline, bool)
+            else None)
+        raw_iface = session.get("tailnet_interface")
+        self.tailnet_interface = raw_iface if isinstance(raw_iface, str) else None
         self.phase = session.get("phase") if session.get("phase") in _PHASES else PHASE_DIRECT
         if session.get("phase") in (PHASE_ACTIVE, PHASE_STARTING, PHASE_NEEDS_ROLLBACK):
             # starting: we may already have cleared the exit node. active: the
@@ -610,6 +690,12 @@ class RootSupervisor:
             # the moment the restore succeeds.
             pending = session.get("phase") == PHASE_NEEDS_ROLLBACK
             prior = self.result if pending and self.result in SUPPRESS_BOOT_RESULTS else None
+            # A restart still restores immediately. It does not resume the
+            # takeover. If the saved test deadline has already passed, the
+            # result is the safety timer rather than a generic recovery.
+            timer_due = (self.rollback_deadline_unix is not None
+                         and session.get("phase") in (PHASE_ACTIVE, PHASE_STARTING)
+                         and self.wall() >= self.rollback_deadline_unix)
             try:
                 rollback = self._rollback_now()
             except Exception as exc:
@@ -617,7 +703,12 @@ class RootSupervisor:
             self.last_rollback = rollback
             self.phase = (PHASE_ROLLED_BACK if rollback.get("result") == "rollback_restored"
                           else PHASE_NEEDS_ROLLBACK)
-            self.result = prior if prior is not None else "recovered_leftovers"
+            if prior is not None:
+                self.result = prior
+            elif timer_due:
+                self.result = "rollback_after"
+            else:
+                self.result = "recovered_leftovers"
             self.process = None
             self._persist_session()
             self._record_run(self.result, rollback)
@@ -649,61 +740,148 @@ class RootSupervisor:
 
     # -- takeover -------------------------------------------------------------
 
-    def start_takeover(self, reason="manual"):
-        """Fresh snapshot before every start — including boot. Then cutover."""
+    def start_takeover(self, reason="manual", rollback_after_seconds=None):
+        """Fresh snapshot before every start — including boot. Then cutover.
+
+        ``rollback_after_seconds`` is an explicit test timer for this start.
+        It is not read from daemon.json and it does not change on_boot.
+        """
         self._lock.acquire()
         try:
-            return self._start_takeover_locked(reason)
+            return self._start_takeover_locked(reason, rollback_after_seconds)
         finally:
             self._lock.release()
 
-    def _start_takeover_locked(self, reason):
+    def _refresh_inputs_locked(self):
+        """Load takeover.inputs from daemon.json. None means keep memory.
+
+        A missing path is the test and dict-constructed supervisor. A present
+        path is the file the panel updates. Failure returns before any
+        snapshot or ``tailscale set``. on_boot is not replaced.
+        """
+        if self.config_path is None:
+            return None
+        try:
+            loaded = load_daemon_config(self.config_path)
+        except DaemonError as exc:
+            return {"error": "inputs_unreadable", "reason": str(exc)}
+        inputs = loaded["takeover"]["inputs"]
+        if inputs["server"] == macos_coexist.PLACEHOLDER_SOCKS_HOST:
+            return {"error": "placeholder_inputs"}
+        current = self.config["takeover"]
+        if current["inputs"] != inputs:
+            self.config = dict(self.config, takeover=dict(current, inputs=inputs))
+        return None
+
+    def _rollback_after_due_locked(self):
+        deadline = self.rollback_deadline_unix
+        if type(deadline) is not int or isinstance(deadline, bool):
+            return False
+        try:
+            return self.wall() >= deadline
+        except Exception:
+            return False
+
+    def _timer_stop_locked(self, process, mutations):
+        if not self._rollback_after_due_locked():
+            return None
+        rollback = self._finish_locked("rollback_after", process, mutations)
+        return {"result": rollback.get("result", "stopped"), "reason": "rollback_after"}
+
+    def _overseas_ok(self):
+        try:
+            return bool(self.overseas())
+        except Exception:
+            return False
+
+    def _read_mihomo_log(self):
+        cursor = self._log_cursor
+        if cursor is None:
+            return ""
+        return cursor.read_new()
+
+    def _active_wait_seconds(self):
+        interval = self.config["takeover"]["check_interval_seconds"]
+        deadline = self.rollback_deadline_unix
+        if type(deadline) is not int or isinstance(deadline, bool):
+            return interval
+        try:
+            remaining = deadline - self.wall()
+        except Exception:
+            return interval
+        if remaining >= interval:
+            return interval
+        if remaining <= 1:
+            return 1
+        return max(1, int(remaining))
+
+    def _start_takeover_locked(self, reason, rollback_after_seconds=None):
         if self.phase == PHASE_NEEDS_ROLLBACK:
             return {"error": "rollback_pending"}
         if self.phase == PHASE_ACTIVE:
             return {"result": "already_active"}
+        seconds = None
+        if rollback_after_seconds is not None:
+            try:
+                seconds = _bounded_int(
+                    rollback_after_seconds, 60, 8 * 3600, "invalid_rollback_after")
+            except DaemonError as exc:
+                return {"error": str(exc)}
+        # The panel writes daemon.json without restarting this process.
+        # Pick up that SOCKS target here. Do not adopt on_boot from the file.
+        refreshed = self._refresh_inputs_locked()
+        if refreshed:
+            return refreshed
         takeover = self.config["takeover"]
         inputs = takeover["inputs"]
         if inputs["server"] == macos_coexist.PLACEHOLDER_SOCKS_HOST:
             return {"error": "placeholder_inputs"}
+        # Shared pre-network prefix. Fail closed before the exit-node clear.
         profile = takeover["profile"] or json.loads(
             (Path(__file__).resolve().parents[1]
              / "examples/macos-mihomo-coexist.experiment.json").read_text(encoding="utf-8"))
-        text = macos_prepare.render_config(profile, inputs)
         try:
-            config_dir = macos_takeover.ensure_workdir(self.state_dir / "takeover")
+            plan = macos_takeover.prepare_pinned_takeover(
+                runner=self.runner, inputs=inputs, profile=profile,
+                state_dir=self.state_dir, mihomo=self.mihomo,
+                geodata_dir=self.geodata_dir, exists=self.exists,
+                validate=self.validator)
         except macos_takeover.TakeoverError as exc:
-            return {"error": str(exc)}
-        config_path = config_dir / "config.yaml"
-        macos_prepare._atomic_private_write(config_dir, "config.yaml", text.encode())
-        if not macos_takeover.config_is_direct_regular(config_dir, config_path):
+            # Work-dir failures keep their code. Pin failures stay snapshot_failed.
+            code = str(exc)
+            if code in {"invalid_snapshot_name", "state_dir_symlink"}:
+                return {"error": "snapshot_failed", "detail": code}
+            if code in {"work_dir_unusable", "work_dir_symlink", "work_dir_writable",
+                        "unsafe_path_component", "path_unusable", "unsafe_path_parent",
+                        "unsafe_path_symlink"}:
+                return {"error": code}
+            raise
+        if plan.code == "no_interface":
+            return {"error": "tailnet_interface_unavailable"}
+        if plan.code == "config_not_confined":
             return {"error": "mihomo_t_failed", "detail": "config_not_confined"}
-        staged, missing = stage_geodata(config_dir, self.geodata_dir)
-        ok, detail = self.validator(self.mihomo, config_path, config_dir)
-        if not ok:
-            self._record_failed_start("mihomo_t_failed",
-                                      {"detail": detail, "geodata_staged": staged,
-                                       "geodata_missing": missing})
-            return {"error": "mihomo_t_failed", "detail": detail,
-                    "geodata_staged": staged, "geodata_missing": missing}
-        _, summary, snapshot_path = macos_prepare.collect_snapshot(
-            "macos", self.state_dir, runner=self.runner, exists=self.exists)
-        import macos_preflight
-        if macos_preflight.snapshot_conflict(summary, snapshot_name="kept", strict=False):
+        if plan.code == "validate_failed":
+            self._record_failed_start("mihomo_t_failed", {
+                "detail": plan.detail, "geodata_staged": plan.staged,
+                "geodata_missing": plan.missing})
+            return {"error": "mihomo_t_failed", "detail": plan.detail,
+                    "geodata_staged": plan.staged, "geodata_missing": plan.missing}
+        if plan.code == "preflight":
             return {"error": "preflight_failed",
-                    "has_198_18": summary.get("has_198_18"),
-                    "mihomo_running": summary.get("mihomo_running")}
-        if not macos_preflight.observed_exit_snapshot(summary):
-            tail = summary.get("tailscale") if isinstance(summary, dict) else None
+                    "has_198_18": plan.summary.get("has_198_18"),
+                    "mihomo_running": plan.summary.get("mihomo_running")}
+        if plan.code == "prefs_unavailable":
+            tail = plan.summary.get("tailscale")
             prefs = tail.get("prefs") if isinstance(tail, dict) else None
             return {"error": "snapshot_prefs_unavailable", "prefs": prefs}
-        self.snapshot_name = Path(snapshot_path).name if snapshot_path is not None else None
-        try:
-            macos_takeover.write_pin(self.state_dir, self.snapshot_name)
-        except macos_takeover.TakeoverError as exc:
-            return {"error": "snapshot_failed", "detail": str(exc)}
+        staged = plan.staged
+        config_dir = plan.config_dir
+        config_path = plan.config_path
+        self.snapshot_name = plan.snapshot_name
         self._settled.clear()
         self._wake_pending = False
+        self.tailnet_interface = plan.iface
+        self.rollback_deadline_unix = None if seconds is None else int(self.wall()) + seconds
         self.phase = PHASE_STARTING
         self.started_at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
         self._persist_session()
@@ -726,9 +904,11 @@ class RootSupervisor:
             if not macos_takeover.config_is_direct_regular(config_dir, config_path):
                 self._finish_locked("config_not_confined", None, mutations)
                 return {"error": "config_not_confined"}
+            log_path = config_dir / "mihomo.log"
+            self._log_cursor = macos_takeover.MihomoLogCursor(log_path)
             process = macos_takeover.MihomoProcess(
                 macos_takeover.launch_argv(self.mihomo, config_dir, config_path),
-                str(config_dir / "mihomo.log"))
+                str(log_path))
             process.start(spawner=self.spawner)
             macos_takeover.write_owner(
                 self.state_dir, process.pid, self.mihomo, str(config_dir),
@@ -739,10 +919,10 @@ class RootSupervisor:
                 if self._cancel.is_set():
                     rollback = self._finish_locked("manual_stop", process, mutations)
                     return {"result": rollback.get("result", "stopped"), "reason": "manual_stop"}
-                dns_code, dns_text = macos_takeover.read_state(
-                    ["/usr/sbin/scutil", "--dns"], runner=self.runner)
-                parsed = macos_prepare._parse_scutil_dns(dns_code, dns_text, None)
-                if parsed["has_198_18"] is True:
+                timed = self._timer_stop_locked(process, mutations)
+                if timed is not None:
+                    return timed
+                if macos_takeover.native_dns_is_ready(self.runner):
                     break
                 if not process.alive():
                     self._finish_locked("mihomo_exited_early", process, mutations)
@@ -765,11 +945,17 @@ class RootSupervisor:
                 if self._cancel.is_set():
                     rollback = self._finish_locked("manual_stop", process, mutations)
                     return {"result": rollback.get("result", "stopped"), "reason": "manual_stop"}
+                timed = self._timer_stop_locked(process, mutations)
+                if timed is not None:
+                    return timed
                 self._finish_locked("ready_timeout", process, mutations)
                 return {"error": "ready_timeout"}
             if self._cancel.is_set():
                 rollback = self._finish_locked("manual_stop", process, mutations)
                 return {"result": rollback.get("result", "stopped"), "reason": "manual_stop"}
+            timed = self._timer_stop_locked(process, mutations)
+            if timed is not None:
+                return timed
         except Exception as exc:
             if process is not None or mutations:
                 self._finish_locked(f"takeover_error:{type(exc).__name__}", process, mutations)
@@ -788,7 +974,8 @@ class RootSupervisor:
         self.process = process
         self.mutations = mutations
         self.checks = macos_takeover._watch_checks(
-            inputs, runner=self.runner, tcp=self.tcp, exists=self.exists)
+            inputs, runner=self.runner, tcp=self.tcp, exists=self.exists,
+            log_read=self._read_mihomo_log, overseas=self._overseas_ok)
         self.failures = 0
         self.phase = PHASE_ACTIVE
         self.result = None
@@ -796,7 +983,9 @@ class RootSupervisor:
         self._previous_power = (self.wall(), self.now())
         self._persist_session()
         return {"result": "takeover_active", "reason": reason,
-                "geodata_staged": staged}
+                "geodata_staged": staged,
+                "tailnet_interface": self.tailnet_interface,
+                "rollback_after_seconds": seconds}
 
     def _rollback_now(self):
         return macos_takeover.rollback(
@@ -956,6 +1145,8 @@ class RootSupervisor:
         with self._lock:
             if self.phase != PHASE_ACTIVE:
                 return True
+            if self._timer_stop_locked(self.process, self.mutations) is not None:
+                return False
             if self.process is not None and not self.process.alive():
                 self._finish_locked("mihomo_exited", self.process, self.mutations)
                 return False
@@ -980,10 +1171,12 @@ class RootSupervisor:
     # -- interface ------------------------------------------------------------
 
     def dispatch(self, message, uid):
-        if (not isinstance(message, dict) or set(message) != {"cmd"}
-                or not isinstance(message.get("cmd"), str)):
+        if not isinstance(message, dict) or not isinstance(message.get("cmd"), str):
             return {"error": "invalid_command"}
         cmd = message["cmd"]
+        extra = set(message) - {"cmd"}
+        if extra and not (cmd == "takeover.start" and extra == {"rollback_after_seconds"}):
+            return {"error": "invalid_command"}
         if cmd == "status":
             return self.status()
         if cmd == "takeover.stop":
@@ -992,18 +1185,32 @@ class RootSupervisor:
         if cmd == "takeover.start":
             if uid != 0:
                 return {"error": "not_authorized"}
-            return self.start_takeover(reason="ipc")
+            return self.start_takeover(
+                reason="ipc",
+                rollback_after_seconds=message.get("rollback_after_seconds"))
         return {"error": "invalid_command"}
 
     def status(self):
         with self._lock:
+            remaining = None
+            if self.phase in (PHASE_ACTIVE, PHASE_STARTING):
+                deadline = self.rollback_deadline_unix
+                if type(deadline) is int and not isinstance(deadline, bool):
+                    try:
+                        remaining = max(0, int(deadline - self.wall()))
+                    except Exception:
+                        remaining = None
             return {"schema_version": DAEMON_SCHEMA_VERSION, "label": LABEL,
                     "takeover_active": self.phase == PHASE_ACTIVE,
                     "phase": self.phase, "result": self.result,
                     "boot_id": self.boot, "on_boot": self.config["takeover"]["on_boot"],
                     "started_at": self.started_at,
                     "failures": self.failures,
-                    "mihomo_pid": self.process.pid if self.process else None}
+                    "mihomo_pid": self.process.pid if self.process else None,
+                    "tailnet_interface": (self.tailnet_interface
+                                          if self.phase in (PHASE_ACTIVE, PHASE_STARTING)
+                                          else None),
+                    "rollback_after_remaining_seconds": remaining}
 
     def run(self, stop_event=None):
         stop_event = stop_event or threading.Event()
@@ -1018,7 +1225,7 @@ class RootSupervisor:
                 self.observe_power()
                 if self.phase == PHASE_ACTIVE:
                     self._watchdog_once()
-                    interval = self.config["takeover"]["check_interval_seconds"]
+                    interval = self._active_wait_seconds()
                 elif self.phase == PHASE_NEEDS_ROLLBACK:
                     self._retry_rollback()
                     interval = self.config["takeover"]["check_interval_seconds"]
@@ -1385,6 +1592,40 @@ _INIT_COMMAND = "nmd macos daemon init"
 _INIT_INTERVAL = 20
 _INIT_CRITICAL = 3
 _ERROR_TOKEN = re.compile(r"[A-Za-z0-9_]{1,64}\Z")
+_ROLLBACK_AFTER_MIN = 60
+_ROLLBACK_AFTER_MAX = 8 * 3600
+
+
+def parse_rollback_after(text):
+    """Seconds for one explicit test timer. Not a daemon.json field."""
+    if not isinstance(text, str) or not text:
+        raise DaemonError("invalid_rollback_after")
+    if re.fullmatch(r"\d{1,6}", text):
+        seconds = int(text)
+    else:
+        match = re.fullmatch(r"(?:(\d{1,5})h)?(?:(\d{1,5})m)?(?:(\d{1,5})s)?", text)
+        if match is None or not any(match.groups()):
+            raise DaemonError("invalid_rollback_after")
+        seconds = (int(match.group(1) or 0) * 3600
+                   + int(match.group(2) or 0) * 60
+                   + int(match.group(3) or 0))
+    if seconds < _ROLLBACK_AFTER_MIN or seconds > _ROLLBACK_AFTER_MAX:
+        raise DaemonError("invalid_rollback_after")
+    return seconds
+
+
+def _parse_takeover_start_argv(argv):
+    """None when the duration flag is absent.
+
+    A wrong flag shape is ``invalid_arguments`` (usage, exit 2). A
+    well-formed flag with a bad value is ``invalid_rollback_after``.
+    """
+    if len(argv) == 1:
+        return None
+    if (len(argv) != 3 or argv[1] != "--rollback-after"
+            or not isinstance(argv[2], str) or argv[2].startswith("-")):
+        raise DaemonError("invalid_arguments")
+    return parse_rollback_after(argv[2])
 
 
 def _print_json(payload, *, error=False):
@@ -1622,6 +1863,23 @@ def cli_daemon(argv):
         return cli_on_boot(argv[1:])
     if argv[0] == "init":
         return cli_daemon_init(argv[1:])
+    rollback_after = None
+    escalate_argv = None
+    if argv[0] == "takeover-start":
+        # Parse before preflight, sudo, or reexec. A bad duration must not
+        # touch the network or the daemon config.
+        try:
+            rollback_after = _parse_takeover_start_argv(argv)
+        except DaemonError as exc:
+            if str(exc) == "invalid_arguments":
+                sys.stderr.write(HELP)
+                return 2
+            _print_json({"error": str(exc)}, error=True)
+            return 1
+        # sudo replaces this process. The parsed seconds do not survive
+        # execv, so the elevated argv has to carry the same validated flag.
+        escalate_argv = list(argv)
+        argv = ["takeover-start"]
     if len(argv) != 1:
         sys.stderr.write(HELP)
         return 2
@@ -1641,11 +1899,12 @@ def cli_daemon(argv):
             return blocked
         if os.geteuid() != 0:
             try:
-                macos_takeover.reexec_root(Path(__file__).resolve(), ["daemon", *argv])
+                macos_takeover.reexec_root(
+                    Path(__file__).resolve(), ["daemon", *escalate_argv])
             except macos_takeover.TakeoverError as exc:
                 print(json.dumps({"error": str(exc)}), file=sys.stderr)
                 return 2
-        reply = DaemonIPCClient(SOCKET_PATH).start_takeover()
+        reply = DaemonIPCClient(SOCKET_PATH).start_takeover(rollback_after)
         print(json.dumps(reply, ensure_ascii=False, indent=2))
         return 0 if "error" not in reply else 1
     receipt = daemon_receipt(root)
@@ -1873,7 +2132,7 @@ def collector_state_dir(preferred):
     return sibling
 
 
-def run_user_daemon(config, *, monitor_config_path=None):
+def run_user_daemon(config, *, monitor_config_path=None, daemon_config_path=None):
     """Serve the dashboard in the main thread; supervise the collector beside it."""
     import nmd_monitor
     import observability
@@ -1892,6 +2151,7 @@ def run_user_daemon(config, *, monitor_config_path=None):
         return observability.serve_dashboard(
             config["dashboard"]["port"], state_dir,
             config_path=monitor_config, daemon_client=bridge,
+            daemon_config_path=daemon_config_path,
             collector_note="collector supervised by daemon")
     finally:
         stopped.set()
@@ -1934,7 +2194,8 @@ def main(argv=None):
         stopped = threading.Event()
         _install_signal_stop(stopped)
         RootSupervisor(config, state_dir,
-                       geodata_dir=macos_takeover.geodata_dir_for_uid(owner_uid)).run(stopped)
+                       geodata_dir=macos_takeover.geodata_dir_for_uid(owner_uid),
+                       config_path=config_path).run(stopped)
         return 0
     if argv[0] == "run-user":
         config_path = None
@@ -1944,9 +2205,9 @@ def main(argv=None):
         elif rest:
             sys.stderr.write(HELP)
             return 2
-        config = load_daemon_config(
-            config_path if config_path is not None else default_daemon_config_path())
-        run_user_daemon(config)
+        path = Path(config_path if config_path is not None else default_daemon_config_path())
+        config = load_daemon_config(path)
+        run_user_daemon(config, daemon_config_path=path)
         return 0
     sys.stderr.write(HELP)
     return 2

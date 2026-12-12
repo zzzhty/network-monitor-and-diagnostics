@@ -2,7 +2,7 @@
 
 这是一条显式选择的 macOS 实验路径，不自动启用，也不是生产稳定。它不改 Linux 上已经在用的 mihomo 与默认行为，Windows 延期。仓库不因此安装服务、不改系统网络，也不连接真实机器。
 
-记录来自用户本机实测，时间是 2026-11-17（Asia/Shanghai）。本仓库没有重跑这些测试，也没有原始日志。下面不写真实主机地址、用户目录、完整配置、账户或密钥。规则示例用文档占位地址 `203.0.113.20`，并注明它不是实测机器上的地址。
+2026-11-17（Asia/Shanghai）的隔离实验由用户在本机执行，原始日志未收入仓库。仓库实现有独立的只读复跑和回退记录，见下文对应日期。规则示例使用文档占位地址 `203.0.113.20`。
 
 实测表明：mihomo 1.19.34 的 TUN 可以和官方 Tailscale 同时运行。当时清掉了官方 Tailscale 的 exit node，官方 Tailscale 仍负责 tailnet 和 MagicDNS。mihomo 的海外出口是每台 VPS 自己的 SOCKS over tailnet，不是 Tailscale exit node。短时真实应用测试通过，随后在保持唤醒的情况下做了近 8 小时网络探针。
 
@@ -81,16 +81,16 @@ rc 不是 0 时，传输不算完成。HTTP 200 不是 App 登录或聊天通过
 
 ## 开发入口
 
-后续 macOS 工作从下面的纯函数接着做，不从隔离目录里的临时脚本搬进产品。
+实验路径由下列仓库模块实现。
 
-| 顺序 | 模块任务 | 状态 |
+| 顺序 | 模块任务 | 实现与验收范围 |
 | --- | --- | --- |
-| 1 | `scripts/macos_coexist.py` 的规则、探针、代理和 status 白名单 | 仓库实现。不改网络 |
+| 1 | `scripts/macos_coexist.py` 的规则、探针、代理和 status 白名单 | 纯函数，离线验证 |
 | 2 | 只读适配：把完整 stdout 交给 `normalize_tailscale_status` | 已由 `scripts/macos_readonly.py` 接入。不在解析前按输出上限切片 |
 | 3 | 显式打开的 macOS 采样字段，默认关闭 | 已接入。`macos_readonly.enabled` 默认为 false |
 | 4 | 配置生成与启动前快照 | 已接入：`scripts/macos_prepare.py`（Phase A）。离线生成 + 只读快照；不启动进程、不改网络、不用 sudo |
-| 5 | 切网或回退控制器 | 已接入：`scripts/macos_takeover.py`（Phase B）。sudo 前台、绝对截止、幂等回退；未实机运行 |
-| 6 | 常驻守护与开机自启 | 已接入：`scripts/nmd_daemon.py`（Phase C）。root 管理器 + 用户 daemon、无绝对截止、健康/panic 回退、面板归属 daemon；未实机运行 |
+| 5 | 切网或回退控制器 | `scripts/macos_takeover.py`（Phase B）。sudo 前台、绝对截止、幂等回退。验收须覆盖回退与原网恢复 |
+| 6 | 常驻守护与开机自启 | 已接入：`scripts/nmd_daemon.py`（Phase C）。root 管理器 + 用户 daemon、无绝对截止、健康/panic 回退、面板归属 daemon。常驻守护已在实机 Mac 上使用；睡眠唤醒和正式常驻验收仍未核实 |
 
 现有采集器 `scripts/nmd_monitor.py` 的 `_run` 在命令输出超过 65536 字节时返回 `output_too_large` 和空正文，不会把截断前缀解析成健康。Tailscale status 另有一条有界读取，上限是解析器的 1 MiB；超过上限或读到一半时丢掉正文，不解析前缀。仓库里没有先切 2000 字节再解析 Tailscale JSON 的实现。Linux 的 `local-setup.sh` 把完整 JSON 交给解析器，这次不改它。
 
@@ -183,16 +183,16 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 - `system_proxy` 同时带 `sources.scutil` 和 `sources.networksetup`。`disabled_saved_address_is_fault` 为 false。`bypass_reset`、`auto_disable`、`monitoring_prevents_reenable` 为 false。已关闭但保存的本机地址在 `disabled_saved`。失效的已启用代理是高优先级 `dead_proxy`，不能被 Tailscale 连通结果抵消。
 - `vps_tcp` 不保存主机地址，只保存端口、地址类别和指纹。未配置是 `not_configured`。单次 TCP 成功不等于业务稳定。
 
-原第二阶段清单至此全部落地：开机自启已由常驻 daemon 提供（`scripts/nmd_daemon.py`，默认关闭、显式 `nmd macos daemon install` 安装）；配置生成与启动前快照由 `scripts/macos_prepare.py` 提供（离线与只读），单次有界接管由 `scripts/macos_takeover.py` 提供（sudo 前台、绝对截止），常驻接管与面板归属由 daemon 提供（无绝对截止，健康驱动回退与 panic 恢复，策略见 `DAEMON_POLICY`）。daemon 代码同样没有在实机运行。
+原第二阶段清单至此全部落地：开机自启已由常驻 daemon 提供（`scripts/nmd_daemon.py`，默认关闭、显式 `nmd macos daemon install` 安装）；配置生成与启动前快照由 `scripts/macos_prepare.py` 提供（离线与只读），单次有界接管由 `scripts/macos_takeover.py` 提供（sudo 前台、绝对截止），常驻接管与面板归属由 daemon 提供（无绝对截止，健康驱动回退与 panic 恢复，策略见 `DAEMON_POLICY`）。常驻守护已在实机 Mac 上使用；睡眠唤醒和正式常驻验收仍未核实。
 
-Linux 的 `config.yaml`、默认采集命令和 `local-setup.sh` 不改。Windows 仍只做原来的检查，不把这套 macOS 命令搬过去。此次新代码没有在实机运行。过夜 23 秒窗口的根因未定。
+Linux 的 `config.yaml`、默认采集命令和 `local-setup.sh` 不改。Windows 仍只做原来的检查，不把这套 macOS 命令搬过去。过夜 23 秒窗口的根因未定。
 
 ## 配置生成（Phase A）
 
-`scripts/macos_prepare.py` 的 `config` 子命令从实验 profile 加用户输入离线生成一份 mihomo 可加载的 YAML。它不跑 `mihomo -t`（CI 没有 mihomo 二进制；实机 `-t` 是后续阶段步骤），校验全部离线完成：复用 `macos_coexist` 的 `validate_experiment_profile`、`validate_rule_order`、`insert_overseas_domain_rules`、`find_hardcoded_utun` 和 `mihomo_would_load`。
+`scripts/macos_prepare.py` 的 `config` 子命令从实验 profile 加用户输入离线生成一份 mihomo 可加载的 YAML。这个子命令不跑 `mihomo -t`（CI 没有 mihomo 二进制）。离线校验复用 `macos_coexist` 的 `validate_experiment_profile`、`validate_rule_order`、`insert_overseas_domain_rules`、`find_hardcoded_utun` 和 `mihomo_would_load`。前台接管和常驻守护在启动进程前运行 `mihomo -t`，失败则不改网络。
 
 - 输入：profile（默认 `examples/macos-mihomo-coexist.experiment.json`）+ inputs JSON（`server`/`port`，可选 `proxy_name`）。`server` 只接受 Tailnet 字面 IP（100.64.0.0/10 或 fd7a:115c:a1e0::/48）或恰好是文档占位 `203.0.113.20`；占位的锚点是服务器地址——用占位地址时端口须保持示例对 `1080`，真实 Tailnet 地址配任意合法端口（含标准 SOCKS `1080`）；端口 22 拒绝。
-- 相对 Linux `config.yaml` 的 macOS 适配（`validate_document` 逐条断言）：删 `iproute2-*`、`device`、代理 `interface-name`、`mixed-port`/`external-controller`、文档占位网段 DIRECT、`PROCESS-NAME,tailscaled` 与 Ubuntu 联网检测域名；TUN 加 `dns-mode: native`（mihomo ≥ 1.19.33，macOS 默认 disabled 故显式写明）；`nameserver-policy` 不绑定接口。
+- 相对 Linux `config.yaml` 的 macOS 适配（`validate_document` 逐条断言）：删 `iproute2-*`、`device`、`mixed-port`/`external-controller`、文档占位网段 DIRECT、`PROCESS-NAME,tailscaled` 与 Ubuntu 联网检测域名；TUN 加 `dns-mode: native`（mihomo ≥ 1.19.33，macOS 默认 disabled 故显式写明）。存档 profile 和未绑定的示例仍拒绝代理 `interface-name`、`dialer-interface`、`exclude-interface` 以及写死的 utun 名。接管启动时只读 `netstat`，找出当前承载 100.64.0.0/10 的接口，只把这个名字写进当次生成的运行配置：SOCKS 的 `interface-name`、直连代理 `Tailscale-Direct`、`tun.exclude-interface`，以及 MagicDNS `100.100.100.100#` 该接口。100.64.0.0/10 与 fd7a:115c:a1e0::/48 改走 `Tailscale-Direct`。名字不进 profile，也不进仓库里的示例。找不到或不止一个接口时，在清 exit node 之前停下。
 - 真实地址永不进仓库：`--out` 拒绝仓库树内的路径，父目录 0700、文件 0600 原子写；仓库里只有占位版 `examples/macos-mihomo-takeover.inputs.example.json` 与黄金文件 `examples/macos-mihomo-takeover.example.yaml`（用 `--stdout` 刷新，字节级比对入测试）。输出确定性：无时间戳、固定键序。
 
 ```bash
@@ -207,7 +207,7 @@ PYTHONPATH=scripts python3 scripts/macos_prepare.py config \
 - 快照文件保留真实值（exit node id、解析器、网关、代理端点），写在默认 `~/.local/state/nmd-monitor/`（尊重绝对 XDG_STATE_HOME；与来源注册表同一私有信任域）的 `pre-start-<UTC时间戳>.json`，目录 0700、文件 0600 原子写；检查与写入都作用在解析后的真实路径上，符号链接无法把文件重定向进仓库。
 - stdout 只输出 `summarize_snapshot` 的脱敏视图：各段 status、计数、布尔和 exit node id 的 sha256 指纹，不回显任何地址。
 - `takeover_ready` 记录三个前置判断：scutil 无 198.18、无 mihomo 进程、是否选定 exit node；缺哪段读不到就进 notes，不猜。`ps -axo pid=,comm=` 看全部用户，`comm` 是完整路径，匹配时只取 basename。不用 `ucomm` 或 `-c`（短名 16 字节会截断，`-c` 也不是同一列），也不按当前 uid 过滤（会漏掉 root，进程再涨仍会顶到上限）。只读上限是 1MiB，也是共享有界读取器的上限。一台进程较多的 Darwin 27 主机上，默认环境和 `LANG=C LC_ALL=C PATH=/usr/bin:/bin` 各跑两次都是 rc 0、约 20ms、stderr 空、stdout 78965 字节 / 853 行、合法 UTF-8；旧的 64KiB 上限读到 65537 字节后丢掉正文，快照变成 unknown。超过 1MiB 时同样整段丢掉，不把前缀当成完整观察。超时、非零退出、超限或正文不是合法 UTF-8 时，`mihomo_absent` 仍是 null，notes 同时有 `ps_unavailable` 和 `ps_timeout` / `ps_command_failed` / `ps_output_too_large` / `ps_invalid_text` 中对应的一条。这些记号不带进程列表。null 不是「没有 mihomo」，不能当作 ready。stdout 摘要的 `mihomo_running` 这时也是 null，不会写成 false。只有 `ps` 成功且列表里没有 mihomo 时，`mihomo_absent` 才是 true。快照只保留命中的 pid 和 basename。
-- 后续阶段的回退只消费这份文件：复验 scutil 无 198.18 后恢复 exit node、allow-lan、accept-dns，按 services 恢复网卡 DNS（空列表即 Automatic）。exit node 传给官方 CLI 的是对端 Tailscale IP，没有 IP 时用 MagicDNS 基名；不用 prefs 里的 StableNodeID，也不用 `auto:any`。快照另记 `exit_node_cli`，status 当时读不到时回退用这个值。stdout 摘要不回显它。系统代理与 bypass 始终只读不回写。同秒重复回退的幂等风险继续由回退约束承担。
+- 回退只消费这份文件：复验 scutil 无 198.18 后恢复 exit node、allow-lan、accept-dns，按 services 恢复网卡 DNS（空列表即 Automatic）。回退确认的是 scutil DNS 里不再有 198.18，不删除可能残留的 198.18.0/30 路由。网卡 DNS 写回后，再读 `scutil --dns`，最多等 15 秒，只比较 `scope == "global"` 的 nameserver 集合。`DNS configuration` 里带 `if_index` 的解析器仍是全局，MagicDNS 就是这样。只有 `DNS configuration (for scoped queries)` 或 `flags` 含 `Scoped` 的才不参与。其它 `DNS configuration (...)` 标题（例如 service-specific）单独记成非全局，不沿用上一段的 scope，也不参与比较。地址先按 IP 规范化，IPv6 用压缩形式，并去掉 `%zone`。不是 IP 的 token 写进 `failures` 前会先脱敏。快照没有 `dns.resolvers`，当时 DNS 没观察到，或 `dns.scope_classification` 不是 `section_and_flag`，这一步不判失败。升级前的 pin 仍是 `schema_version` 1，并且把带 `if_index` 的解析器写成 `scope: scoped`；没有这个标记就不拿旧分类去对现在的全局集合，回退可以完成。带这个标记时，已经观察到的全局集合包括空集合，必须和现在一致。读不到，或 15 秒后仍不一致，回退结果是 `rollback_incomplete`，`failures` 写下期望和实际的全局 nameserver，常驻守护留在 `needs_rollback`。exit node 传给官方 CLI 的是对端 Tailscale IP，没有 IP 时用 MagicDNS 基名；不用 prefs 里的 StableNodeID，也不用 `auto:any`。快照另记 `exit_node_cli`，status 当时读不到时回退用这个值。stdout 摘要不回显它。系统代理与 bypass 始终只读不回写。同秒重复回退的幂等风险继续由回退约束承担。
 - 非 macOS 平台返回 `not_applicable` 且零命令。只读快照已在 Darwin 上核对过这条 `ps` 的体积。两分钟 accept 已在实机跑过；当时回退把 StableNodeID 传给 `tailscale set --exit-node`，官方 CLI 拒绝，后面的恢复步骤没有继续。这次修正还没有在实机复跑。
 
 ```bash
@@ -230,16 +230,16 @@ LaunchAgent）监督采集线程（配置变更即重载）并常驻面板（复
 之后新拍到的快照。root 启动时先按会话回收残留：
 `active`、`starting` 和 `needs_rollback` 都先回退。回退结果不是
 `rollback_restored`（native DNS 仍有 198.18、快照里没有可读 prefs、现场 prefs 读不到、exit node 无法
-安全写回、或某一块网卡 DNS 失败）时阶段留在 `needs_rollback`，结果是 `rollback_incomplete` 而不是 `rollback_restored`。管理器稍后重试
+安全写回、某一块网卡 DNS 失败，或全局 nameserver 与快照不一致或读不到）时阶段留在 `needs_rollback`，结果是 `rollback_incomplete` 而不是 `rollback_restored`。管理器稍后重试
 这一次恢复，**不会**因此再开一轮接管，`takeover.start` 在此期间返回
 `rollback_pending`。恢复完成后也不自动再接管。原先的 `critical_failures` 等开机抑制结果在这次恢复里保留，不会被改写成 `recovered_leftovers`，因此 `on_boot` 不会在恢复刚完成时再开一轮接管。策略清单见
 `macos_coexist.DAEMON_POLICY`；单次路径的 `ROLLBACK_POLICY` 不变，两者互斥靠
-既有 preflight 双向失败关闭。健康检查含 Tailscale status 和配置里的 VPS SOCKS
-TCP 连接；TCP 成功只说明端口接受了握手，不是应用成功，HTTP 200 不在这项检查里。
+既有 preflight 双向失败关闭。`takeover-start --rollback-after 5m` 是这一次试运行的安全定时，到期走同一回退，结果记为 `rollback_after` 而不是 `manual_stop`。时长写进会话文件的 `rollback_deadline_unix`，状态里能看到剩余秒数。它不写入 `daemon.json`，不把 `on_boot` 改成 true，省略时以后的接管仍然无绝对截止。管理器重启仍按残留立即回退，不把接管续上；若保存的截止时间已经到了，这次回退的结果是 `rollback_after`。健康检查含 Tailscale status、配置里的 VPS SOCKS
+TCP 连接，以及 `mihomo_socks_dial`：新的 mihomo 日志里出现指向该 SOCKS 地址的 dial 超时/拒绝，或经 TUN 的海外探测失败，都算一次关键故障。裸 TCP 连到 SOCKS 地址仍保留，但不再是唯一的关键信号；那次连接不绑接口，路由排除会让它绕过 TUN，所以它成功不能证明 mihomo 自己拨得出去。TCP 成功只说明端口接受了握手，不是应用成功，HTTP 200 不在这项检查里。
 新机器上的顺序见 [macos.md](macos.md) 的「新机器：实验性常驻守护」。入口是 `nmd onboard`：交互终端里逐项填写并确认后才继续；不下载或安装官方 Tailscale；mihomo 缺失时只在当前用户可写的目录放入单独固定版本的官方 Darwin 二进制；已有二进制需要通过 native DNS 版本检查，不兼容就不写配置。不用占位地址。`nmd macos daemon init --inputs FILE` 仍只写 `daemon.json`，不下载，`on_boot` 固定为 JSON false；不要 sudo，不覆盖已有文件。开机策略用 `nmd macos daemon on-boot on|off|status` 读写 `takeover.on_boot`。这条命令只改这个 JSON 布尔值，不加载 LaunchDaemon，也不开始接管。`onboard` 也不会把 `on_boot` 从 false 改成 true。之后的 `daemon start` 或 `nmd apply` 只有在管理器把这次启动当成新的一次开机时才可能马上接管。
 安装/卸载/生命周期：`nmd macos daemon install|uninstall|start|stop|restart|status|
 takeover-start|takeover-stop`（收据独立 `daemonReceipt`，sudo 只用于 root plist 与
-launchctl；这些动作不改 `on_boot`。面板只能停接管，启动需 `takeover-start` 的 uid-0 对端）。`restart`
+launchctl；这些动作不改 `on_boot`。面板可以停接管，也可以把下次接管的 SOCKS 目标写入 `daemon.json` 的 `takeover.inputs`（仍是 `server`、`port`、`proxy_name`）。列表来自 `tailscale status --json` 里 `ExitNodeOption` 为真的对端，展示主机名、MagicDNS 和 Tailscale IP。没有通告、命令不可用，或对端没有 Tailnet 地址时，仍可手写原来的地址和端口。通告不含 SOCKS 端口，面板不假定 1080。保存不改 `on_boot`，不开始接管，也不把该节点设为 Tailscale exit-node。启动仍需 `takeover-start` 的 uid-0 对端；启动时照旧执行 `tailscale set --exit-node=` 清掉 Tailscale 出口，SOCKS 仍绑在当时承载 100.64.0.0/10 的接口上）。`restart`
 等于先 `stop` 再 `start`；`stop` 失败则不 `start`。`stop` 和 `takeover-stop` 只有在回退结果是 `rollback_restored`，或当时没有进行中的接管（`not_active`，或切网前的 `stopped`）时才以退出码 0 结束。回退不完整、解析器仍有 198.18，或等待超时是失败，并且不会 bootout 仍在回退的管理器。阶段已是 `needs_rollback` 时，再次 stop 会再试一次回退；仍未完成则继续失败，不 bootout。成功的 `stop` 才会
 `bootout` 系统任务，`start` 在 `kickstart` 发现任务未加载时用已安装的 plist
 重新 `bootstrap` 再 `kickstart`。卸载同时 `bootout` 当前用户的 LaunchAgent。
@@ -255,8 +255,8 @@ starting 或 needs_rollback，启动会先把那次回退做完。未安装守�
 加载的 root 管理器会被 `apply` 拉起。用户 LaunchAgent 不在这次重载里。
 显式只读入口是 `nmd macos preflight --tier readonly|daemon|takeover`：面板档
 不要求 mihomo；守护档在 start/restart 之前；接管档在改网络之前。`fail` 和
-`unknown` 都不继续。终端里这条命令逐项显示进度并在末尾给中文摘要；管道和
-`--json` 仍是原来的一份 JSON。守护进程内部的预检门禁不读这段终端文字。daemon 代码没有在实机运行。另一终端的
+`unknown` 都不继续。终端里这条命令逐项显示进度并在末尾给中文摘要；管道默认输出 JSON，
+也可显式用 `--json` 或 `--summary`。守护进程内部的预检门禁读取结构化结果。常驻接管待实机验收。另一终端的
 `sudo nmd macos rollback` 不拿管理器的锁：它读 pin，只在 `owned-mihomo.json`
 里的 pid、`ps` 的启动时间、完整 argv（含精确的 `-d` 工作目录）和会话组
 长身份同时对得上时才发信号，再按这份原始快照恢复。pid 被同名进程复用、
@@ -279,7 +279,7 @@ state 目录、mihomo 工作目录和 daemon 配置在写入或读取前按路�
 
 生成配置不写 `geodata-mode`。mihomo 1.19 的 `GEOIP` 因此读 MMDB：`geoip.metadb`，或目录里已有且带 MaxMind 标记的 `Country.mmdb` / `geoip.db`。`geoip.dat` 只在 `geodata-mode` 打开时使用，ensure 不下载它。空文件、网页或截断内容不会被当成已经备好；下载失败时原文件保持不变，并且这次启动、重启或接管不会继续。`GEOSITE` 读 `geosite.dat`（与 `GeoSite.dat` 大小写不敏感）。下载地址与 Linux `fetch-assets.sh` 相同，是 MetaCubeX `meta-rules-dat` `latest` 上的这两个文件，并用旁边的 `.sha256sum` 核对；Linux 脚本本身不改，也不做这项核对。规则没有对应前缀时不下载那个文件。已有合法文件时不访问网络。下载失败不会替换原文件，也不会进入 sudo、stop 或改网络。`preflight` 只报告，并给出这条命令。
 
-一次 takeover 的顺序：确认 state 与 geodata 路径 → 生成配置并写入私有 state 目录 → 按上面的 argv 做 `mihomo -t`（失败即止，零变更）→ Phase A 快照与前置断言（scutil 已无 198.18、无 mihomo 进程）→ 只有 prefs 已观察（含明确的空出口）才把快照文件名写入 `rollback-pin.json` 并清 exit node；prefs 读失败则零网络变更 → 启动自有进程组，并用 `ps -p <pid> -o lstart=,args=` 记下启动时间和完整 argv → 就绪轮询（native DNS 登记）→ watchdog（20 秒周期：Tailscale status + 经系统路径对 VPS SOCKS 的 TCP；TCP 成功不是应用成功；任一关键检查失败的周期记一次故障，连续 3 个故障周期回退；全过的周期重置计数）→ STOP / 到期 / 故障阈任一触发回退。绝对截止默认 10 分钟、上限 8 小时、到期不续期；Ctrl-C（SIGINT/SIGTERM）即回退。回退幂等：flock 序列化同秒重复回退，每步先读现状一致即跳过。独立 `rollback` 先读 pin（没有 pin 才用最新的普通 `pre-start-*.json`，跳过符号链接），再只在启动时间、完整 argv 和 `-d` 工作目录都与记录一致、且该 pid 仍是会话组长时发信号。对不上就不发信号。然后确认 scutil 无 198.18，再恢复 exit node、allow-lan（`=true`/`=false`）、accept-dns 和每块网卡 DNS。exit node 先按当时的 `tailscale status --json` 把 ExitNodeID 对上仍在通告出口的对端，取它的 Tailscale IP；没有 IP 才用 MagicDNS 基名。对不上时用快照里的 `exit_node_cli`，再不行用 prefs 里的 ExitNodeIP。这些都不是 CLI 接受的形式时记 `exit_node_unrestorable`，不把 StableNodeID 发给 `tailscale set`。`tailscale set` 非零时，stderr 的一行写进私有回退结果的 `failures`（凭据形如 `tskey-` 会抹掉），进程输出的 JSON 也带这个 `failures`；这一步失败不会跳过 accept-dns、allow-lan 和后面的网卡 DNS。198.18 还在时报 `rollback_blocked_dirty_dns` 并且不恢复 exit node。快照里没有可读 prefs 时不动 exit node。某一块网卡失败不会跳过后面的网卡，结果是 `rollback_incomplete`。回退不删除 state 目录里的已有文件、pin 或快照。运行记录与心跳写入同一 state 目录（`takeover-*.json`、`watchdog-heartbeat`）。
+一次 takeover 的顺序：确认 state 与 geodata 路径 → 生成配置并写入私有 state 目录 → 按上面的 argv 做 `mihomo -t`（失败即止，零变更）→ Phase A 快照与前置断言（scutil 已无 198.18、无 mihomo 进程）→ 只有 prefs 已观察（含明确的空出口）才把快照文件名写入 `rollback-pin.json` 并清 exit node；prefs 读失败则零网络变更 → 启动自有进程组，并用 `ps -p <pid> -o lstart=,args=` 记下启动时间和完整 argv → 就绪轮询（native DNS 登记）→ watchdog（20 秒周期：Tailscale status + 经系统路径对 VPS SOCKS 的 TCP；TCP 成功不是应用成功；任一关键检查失败的周期记一次故障，连续 3 个故障周期回退；全过的周期重置计数）→ STOP / 到期 / 故障阈任一触发回退。绝对截止默认 10 分钟、上限 8 小时、到期不续期；Ctrl-C（SIGINT/SIGTERM）即回退。回退幂等：flock 序列化同秒重复回退，每步先读现状一致即跳过。独立 `rollback` 先读 pin（没有 pin 才用最新的普通 `pre-start-*.json`，跳过符号链接），再只在启动时间、完整 argv 和 `-d` 工作目录都与记录一致、且该 pid 仍是会话组长时发信号。对不上就不发信号。然后确认 scutil 无 198.18，再恢复 exit node、allow-lan（`=true`/`=false`）、accept-dns 和每块网卡 DNS。exit node 先按当时的 `tailscale status --json` 把 ExitNodeID 对上仍在通告出口的对端，取它的 Tailscale IP；没有 IP 才用 MagicDNS 基名。对不上时用快照里的 `exit_node_cli`，再不行用 prefs 里的 ExitNodeIP。这些都不是 CLI 接受的形式时记 `exit_node_unrestorable`，不把 StableNodeID 发给 `tailscale set`。`tailscale set` 非零时，stderr 的一行写进私有回退结果的 `failures`（凭据形如 `tskey-` 会抹掉），进程输出的 JSON 也带这个 `failures`；这一步失败不会跳过 accept-dns、allow-lan 和后面的网卡 DNS。198.18 还在时报 `rollback_blocked_dirty_dns` 并且不恢复 exit node。快照里没有可读 prefs 时不动 exit node。某一块网卡失败不会跳过后面的网卡，结果是 `rollback_incomplete`。网卡 DNS 写回后再核对全局 nameserver 集合，最多 15 秒。`if_index` 不把 `DNS configuration` 里的解析器算成 scoped；只有 scoped 查询段或 `flags` 含 `Scoped` 的不参与。其它 `DNS configuration (...)` 段也不是全局。快照没有 `dns.resolvers`、当时没观察到，或没有 `scope_classification: section_and_flag` 时不因此失败。带这个标记时，已经观察到的集合（含空集合）对不上，或读不到，同样是 `rollback_incomplete`，`failures` 带上期望和实际集合。不是 IP 的 token 先脱敏再写入。回退不删除 state 目录里的已有文件、pin 或快照。运行记录与心跳写入同一 state 目录（`takeover-*.json`、`watchdog-heartbeat`）。
 
 ```bash
 sudo nmd macos takeover --inputs /path/to/inputs.json --minutes 10 \
@@ -300,7 +300,7 @@ sudo nmd macos rollback --state-dir DIR
 - 控制器还在时自己回滚。停止、SIGINT、SIGTERM、到期，以及它发现 watchdog 消失，都调用现有 `rollback`。SIGKILL 跳过 `finally`，这条不会执行。
 - watchdog 是切网前拉起的独立进程，不在控制器进程组里。它确认 pin 和快照可读之后等待，直到两分钟到期，或者控制器进程消失，然后用这份 pin 调用同一个 `rollback`。它不监视 sentinel，也不处理自己的死亡。
 - sentinel 只监视这个 watchdog。watchdog 还活着，并且还没超过到期后的 45 秒时，sentinel 不改网络。watchdog 中途退出时，sentinel 用同一份 pin 回滚，`trigger` 为 `watchdog_dead`。到期后再过 45 秒，仍没有一份 pin、绝对截止和 watchdog pid 都对得上的 `rollback_restored` 时，sentinel 把 watchdog 当成卡住并回滚，`trigger` 为 `watchdog_stuck`。watchdog 已经恢复成功时，sentinel 只记下 `watchdog_restored`，steps 为空，不再改网络。控制器已经死了而 watchdog 仍在工作时，sentinel 不动。
-- 人在这三个进程之外。产品不通知人，accept 也不安装 LaunchDaemon，没有进程会把死掉的 sentinel 拉起来。watchdog 和 sentinel 都没了、网络仍处于接管状态时，人执行 `nmd macos rollback --state-dir DIR`。这条命令不依赖那两个进程还活着：读 pin，只停止身份对得上的 mihomo，确认 scutil 里没有 198.18，再按快照恢复 exit node、allow-lan、accept-dns 和网卡 DNS。198.18 还在则结果是 `rollback_blocked_dirty_dns`，不改 exit node。官方回滚没有把出口装回去时，人再执行 `tailscale set --exit-node=<IP 或 MagicDNS 基名>`。
+- 人在这三个进程之外。产品不通知人，accept 也不安装 LaunchDaemon，没有进程会把死掉的 sentinel 拉起来。watchdog 和 sentinel 都没了、网络仍处于接管状态时，人执行 `nmd macos rollback --state-dir DIR`。这条命令不依赖那两个进程还活着：读 pin，只停止身份对得上的 mihomo，确认 scutil 里没有 198.18，再按快照恢复 exit node、allow-lan、accept-dns 和网卡 DNS。198.18 还在则结果是 `rollback_blocked_dirty_dns`，不改 exit node。网卡 DNS 写回后还要核对全局 nameserver 集合，和上面快照回退、takeover 顺序里的规则相同：scoped 查询段和 `flags : Scoped` 不参与，`if_index` 本身不把全局解析器算成 scoped，其它 `DNS configuration (...)` 段也不参与。快照没有记录 `dns.resolvers`，或没有 `scope_classification: section_and_flag` 时不因此失败；带这个标记时，已经观察到的集合（包括空集合）对不上，或 15 秒内读不到，结果是 `rollback_incomplete`，`failures` 带上期望和实际集合。常驻守护遇到这个结果留在 `needs_rollback`，并拒绝下一次 `takeover.start`（`rollback_pending`）。官方回滚没有把出口装回去时，人再执行 `tailscale set --exit-node=<IP 或 MagicDNS 基名>`。
 
 `guarantees_restore_if_watchdog_dies` 不参与分支，在代码里固定为 false，并写入 ready 和 result。`restore_sentinel_armed` 为 true 只表示 sentinel 的握手成功。只杀掉 watchdog 时 sentinel 会恢复，这个结果不能把字段改成 true。watchdog 和 sentinel 一起死掉时，产品里没有进程会恢复。`guarantees_restore_if_watchdog_and_sampler_die` 同样固定为 false。
 
@@ -320,7 +320,7 @@ sudo ./nmd macos accept --inputs /PATH/TO/inputs.json \
 
 ## 回退约束
 
-Phase B 起，`scripts/macos_takeover.py` 把下面的清单实现为 sudo 前台控制器，`implemented_in_this_repository` 已为 true。清单本身不变，控制器同样未在实机运行：
+`scripts/macos_takeover.py` 负责 sudo 前台接管和回退，`implemented_in_this_repository` 为 true。实机验收须独立执行。
 
 - 先做快照，独立 watchdog 确认存活之后才切网。`accept` 还要 sentinel ready，否则零变更
 - 绝对截止时间。短测 10 分钟，过夜最长 8 小时，到期不续期。截止按墙钟，睡眠不把会话延长

@@ -1,6 +1,6 @@
 # NMD macOS mihomo 实验配置 — Phase A 生成，勿手改
 # 203.0.113.20 是文档占位，不是实机地址
-# 本配置未做实机验证；实机启动前先运行 mihomo -t（后续阶段步骤）。
+# 接管在启动前运行 mihomo -t。生成这份文件时不执行该检查。
 mode: rule
 log-level: info
 ipv6: false

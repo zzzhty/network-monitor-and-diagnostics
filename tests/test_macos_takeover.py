@@ -61,7 +61,8 @@ class Table:
         self.scutil_reply = None
         self.proxy_text = "<dictionary> {\n}\n"
         self.route_text = ("Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n"
-                           "default 192.0.2.1 UGScg en0\n")
+                           "default 192.0.2.1 UGScg en0\n"
+                           "100.64/10 link#14 UCS utun5\n")
 
     # -- read-only side ------------------------------------------------------
     def runner(self, argv, timeout):
@@ -321,6 +322,64 @@ class TakeoverFlowTests(unittest.TestCase):
         self.assertIn("critical_cycles:2", record["steps"])
         self.assertNotIn("critical_cycles:3", record["steps"])
 
+    def test_overseas_probe_failure_is_critical_even_when_bare_tcp_passes(self):
+        table = Table(dns_dirty_window=(1, 10 ** 9), tcp_ok=True)
+        record = self.record(table, overseas=lambda: False)
+        self.assertEqual(record["result"], "critical_failures")
+        self.assertEqual(record["steps"].count("critical:mihomo_socks_dial"), 3)
+        self.assertEqual(record["steps"].count("critical:vps_socks_tcp"), 0)
+        self.assertIn([TS, "set", "--exit-node="], record["mutations"])
+
+    def test_a_socks_dial_timeout_in_the_new_log_is_critical_once(self):
+        table = Table(dns_dirty_window=(1, 61))
+        lines = iter([
+            "dial tcp [fd7a:115c:a1e0::abcd]:1081: i/o timeout\n",
+            "--> [fd7a:115c:a1e0::abcd]:1081 match NMD-EXIT\n",
+        ])
+        record = self.record(table, log_read=lambda: next(lines, ""))
+        self.assertEqual(record["result"], "deadline_reached")
+        self.assertEqual(record["steps"].count("critical:mihomo_socks_dial"), 1)
+        self.assertEqual(record["steps"].count("critical:vps_socks_tcp"), 0)
+        self.assertFalse(mod.socks_dial_failed(
+            "--> 100.64.0.42:1080 match NMD-EXIT\n", "100.64.0.42", 1080))
+        self.assertTrue(mod.socks_dial_failed(
+            "dial tcp 100.64.0.42:1080: i/o timeout\n", "100.64.0.42", 1080))
+
+    def test_missing_or_ambiguous_tailnet_route_stops_before_any_mutation(self):
+        for text in (
+            "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n"
+            "default 192.0.2.1 UGScg en0\n",
+            "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n"
+            "default 192.0.2.1 UGScg en0\n"
+            "100.64/10 link#14 UCS utun4\n"
+            "100.64/10 link#15 UCS utun5\n",
+        ):
+            table = Table()
+            table.route_text = text
+            record = self.record(table)
+            self.assertEqual(record["result"], "tailnet_interface_unavailable")
+            self.assertEqual(record["mutations"], [])
+            self.assertFalse(any(item[0] == TS for item in table.mutations))
+
+    def test_runtime_config_uses_the_discovered_interface(self):
+        table = Table(dns_dirty_window=(1, 10 ** 9))
+        table.route_text = (
+            "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n"
+            "default 192.0.2.1 UGScg en0\n"
+            "100.64/10 link#14 UCS utun9\n")
+        generated = run_takeover(table)
+        try:
+            record, state = next(generated)
+            text = (state / "takeover" / "config.yaml").read_text(encoding="utf-8")
+        finally:
+            generated.close()
+        self.assertEqual(record["tailnet_interface"], "utun9")
+        self.assertIn("interface-name: utun9", text)
+        self.assertNotIn("interface-name: en0", text)
+        self.assertNotIn("utun5", text)
+        self.assertNotIn("utun4", text)
+        self.assertIn([TS, "set", "--exit-node="], record["mutations"])
+
     def test_ready_timeout_rolls_back(self):
         table = Table(dns_dirty_window=None)
         record = self.record(table)
@@ -426,7 +485,8 @@ class TakeoverFlowTests(unittest.TestCase):
 
 class RollbackTests(unittest.TestCase):
     def write_snapshot(self, state, *, prefs=None, services=(("Wi-Fi", ["192.0.2.53"]),),
-                       exit_node_cli=None):
+                       exit_node_cli=None, resolvers=None,
+                       scope_classification="section_and_flag"):
         tail = {"prefs": prefs or {"status": "observed", "ExitNodeID": "nodekey:abc",
                                    "ExitNodeIP": None, "CorpDNS": True,
                                    "RouteAll": False,
@@ -434,10 +494,18 @@ class RollbackTests(unittest.TestCase):
                                    "WantRunning": True}}
         if exit_node_cli is not None:
             tail["exit_node_cli"] = exit_node_cli
+        dns = {"services": [{"service": name, "dnsservers": list(servers),
+                             "status": "observed"} for name, servers in services]}
+        if resolvers is not None:
+            dns["status"] = "observed"
+            dns["resolvers"] = resolvers
+            # None omits the marker, which is how a pre-classification pin
+            # looks. Rollback then treats the resolver list as unobserved.
+            if scope_classification is not None:
+                dns["scope_classification"] = scope_classification
         snapshot = {"schema_version": 1, "kind": "macos_pre_start_snapshot", "phase": "A",
                     "tailscale": tail,
-                    "dns": {"services": [{"service": name, "dnsservers": list(servers),
-                                          "status": "observed"} for name, servers in services]}}
+                    "dns": dns}
         path = state / "pre-start-20261117T000000Z.json"
         path.write_text(json.dumps(snapshot), encoding="utf-8")
         return path
@@ -790,6 +858,301 @@ class RollbackTests(unittest.TestCase):
             self.assertIn("Wi-Fi:failed", result["steps"])
             self.assertIn("Ethernet:restored", result["steps"])
 
+    def _rollback(self, state, table, runner=None):
+        return mod.rollback(state, runner=runner or table.runner, mutator=table.mutator,
+                            sleep=table.sleep, now=lambda: table.clock,
+                            tailscale_path=TS)
+
+    def test_matching_global_resolvers_pass(self):
+        live = ("resolver #1\n"
+                "  nameserver[0] : 100.100.100.100\n"
+                "  nameserver[1] : 192.0.2.53\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[
+                {"scope": "global", "nameservers": ["192.0.2.53", "100.100.100.100"]},
+            ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, live, None)
+            result = self._rollback(state, table)
+            self.assertEqual(result["result"], "rollback_restored")
+            self.assertIn("global_resolvers_match", result["steps"])
+            self.assertEqual(table.clock, 0)
+
+    def test_router_only_resolver_stays_incomplete(self):
+        router = "resolver #1\n  nameserver[0] : 192.168.1.1\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[
+                {"scope": "global", "nameservers": ["100.100.100.100"]},
+            ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, router, None)
+            result = self._rollback(state, table)
+            self.assertEqual(result["result"], "rollback_incomplete")
+            self.assertIn("global_resolvers:failed", result["steps"])
+            self.assertGreaterEqual(table.clock, mod.RESOLVER_MATCH_SECONDS)
+
+    def test_scoped_resolvers_do_not_break_a_global_match(self):
+        live = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 100.100.100.100\n"
+            "  if_index : 14 (utun7)\n"
+            "resolver #2\n"
+            "  nameserver[0] : 1.1.1.1\n"
+            "  flags : Scoped, Request A records\n"
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  if_index : 11 (en0)\n"
+            "  flags : Scoped, Request A records\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[
+                {"scope": "global", "nameservers": ["100.100.100.100"], "if_index": 14},
+                {"scope": "scoped", "nameservers": ["10.0.0.1"], "if_index": 1},
+            ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, live, None)
+            result = self._rollback(state, table)
+            self.assertEqual(result["result"], "rollback_restored")
+            self.assertIn("global_resolvers_match", result["steps"])
+            self.assertEqual(table.clock, 0)
+
+    def test_magicdns_if_index_matches_and_a_router_global_does_not(self):
+        recorded = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 100.100.100.100\n"
+            "  if_index : 14 (utun7)\n"
+            "  flags : Request A records, Request AAAA records\n"
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  if_index : 11 (en0)\n"
+            "  flags : Scoped, Request A records\n"
+        )
+        parsed = macos_prepare._parse_scutil_dns(0, recorded, None)
+        self.assertEqual(parsed["resolvers"][0]["scope"], "global")
+        router = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  if_index : 11 (en0)\n"
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 100.100.100.100\n"
+            "  if_index : 14 (utun7)\n"
+            "  flags : Scoped\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=parsed["resolvers"])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, recorded, None)
+            matched = self._rollback(state, table)
+            self.assertEqual(matched["result"], "rollback_restored")
+            self.assertIn("global_resolvers_match", matched["steps"])
+            self.assertEqual(table.clock, 0)
+            table.clock = 0
+            table.scutil_reply = (0, router, None)
+            missed = self._rollback(state, table)
+            self.assertEqual(missed["result"], "rollback_incomplete")
+            self.assertIn("global_resolvers:failed", missed["steps"])
+            self.assertGreaterEqual(table.clock, mod.RESOLVER_MATCH_SECONDS)
+            failure = next(item for item in missed["failures"]
+                           if item["step"] == "global_resolvers")
+            self.assertEqual(failure["expected"], ["100.100.100.100"])
+            self.assertEqual(failure["observed"], ["192.168.1.1"])
+            self.assertEqual(failure["error"], "global_resolvers_mismatch")
+
+    def test_observed_empty_global_set_differs_from_a_missing_resolver_list(self):
+        scoped_only = (
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  flags : Scoped\n"
+            "  if_index : 11 (en0)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, scoped_only, None)
+            empty = self._rollback(state, table)
+            self.assertEqual(empty["result"], "rollback_restored")
+            self.assertIn("global_resolvers_match", empty["steps"])
+            self.assertEqual(table.clock, 0)
+            table.clock = 0
+            table.scutil_reply = (0, DNS_CLEAN, None)
+            occupied = self._rollback(state, table)
+            self.assertEqual(occupied["result"], "rollback_incomplete")
+            failure = next(item for item in occupied["failures"]
+                           if item["step"] == "global_resolvers")
+            self.assertEqual(failure["expected"], [])
+            self.assertEqual(failure["observed"], ["100.100.100.100"])
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state)
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, "resolver #1\n  nameserver[0] : 192.168.1.1\n", None)
+            missing = self._rollback(state, table)
+            self.assertEqual(missing["result"], "rollback_restored")
+            self.assertNotIn("global_resolvers_match", missing["steps"])
+            self.assertNotIn("global_resolvers:failed", missing["steps"])
+            self.assertNotIn("failures", missing)
+
+    def test_ipv6_nameservers_match_after_compression_and_zone_stripping(self):
+        live = (
+            "resolver #1\n"
+            "  nameserver[0] : fd7a:115c:a1e0::1%utun7\n"
+            "  nameserver[1] : fe80::1%en0\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[{
+                "scope": "global",
+                "nameservers": [
+                    "FD7A:115C:A1E0:0000:0000:0000:0000:1",
+                    "fe80:0000:0000:0000:0000:0000:0000:0001%en0",
+                ],
+            }])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, live, None)
+            result = self._rollback(state, table)
+            self.assertEqual(result["result"], "rollback_restored")
+            self.assertIn("global_resolvers_match", result["steps"])
+            self.assertEqual(table.clock, 0)
+
+    def test_unreadable_post_restore_scutil_stays_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[
+                {"scope": "global", "nameservers": ["100.100.100.100"]},
+            ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            calls = {"dns": 0}
+
+            def runner(argv, timeout):
+                if tuple(argv) == ("/usr/sbin/scutil", "--dns"):
+                    calls["dns"] += 1
+                    if calls["dns"] == 1:
+                        return 0, DNS_CLEAN, None
+                    return 1, "", "scutil_failed"
+                return table.runner(argv, timeout)
+
+            result = self._rollback(state, table, runner=runner)
+            self.assertEqual(result["result"], "rollback_incomplete")
+            self.assertIn("global_resolvers:failed", result["steps"])
+            self.assertGreater(calls["dns"], 1)
+            self.assertGreaterEqual(table.clock, mod.RESOLVER_MATCH_SECONDS)
+            failure = next(item for item in result["failures"]
+                           if item["step"] == "global_resolvers")
+            self.assertEqual(failure["error"], "global_resolvers_unreadable")
+            self.assertEqual(failure["expected"], ["100.100.100.100"])
+            self.assertIsNone(failure["observed"])
+
+    def test_pre_classification_pin_rolls_back_without_comparing_old_scopes(self):
+        # Snapshots written before scope_classification marked every if_index
+        # resolver scoped. The live parser keeps that same address global.
+        live = (
+            "DNS configuration\n"
+            "resolver #1\n"
+            "  nameserver[0] : 100.100.100.100\n"
+            "  if_index : 14 (utun7)\n"
+            "  flags : Request A records, Request AAAA records\n"
+            "DNS configuration (for scoped queries)\n"
+            "resolver #1\n"
+            "  nameserver[0] : 192.168.1.1\n"
+            "  if_index : 11 (en0)\n"
+            "  flags : Scoped, Request A records\n"
+        )
+        parsed = macos_prepare._parse_scutil_dns(0, live, None)
+        self.assertEqual(parsed["resolvers"][0]["scope"], "global")
+        self.assertEqual(parsed["resolvers"][0]["nameservers"], ["100.100.100.100"])
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            path = self.write_snapshot(
+                state,
+                resolvers=[{
+                    "scope": "scoped",
+                    "nameservers": ["100.100.100.100"],
+                    "if_index": 14,
+                }],
+                scope_classification=None,
+            )
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertNotIn("scope_classification", stored["dns"])
+            self.assertIsNone(mod._expected_global_nameservers(stored))
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            table.scutil_reply = (0, live, None)
+            result = self._rollback(state, table)
+            self.assertEqual(result["result"], "rollback_restored")
+            self.assertNotIn("global_resolvers:failed", result["steps"])
+            self.assertNotIn("global_resolvers_match", result["steps"])
+            self.assertNotIn("failures", result)
+            self.assertEqual(table.clock, 0)
+
+    def test_global_resolvers_match_after_an_initial_mismatch(self):
+        mismatch = "resolver #1\n  nameserver[0] : 192.168.1.1\n"
+        match = "resolver #1\n  nameserver[0] : 100.100.100.100\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[
+                {"scope": "global", "nameservers": ["100.100.100.100"]},
+            ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            calls = {"dns": 0}
+
+            def runner(argv, timeout):
+                if tuple(argv) == ("/usr/sbin/scutil", "--dns"):
+                    calls["dns"] += 1
+                    if calls["dns"] == 1:
+                        return 0, DNS_CLEAN, None
+                    if table.clock < 3:
+                        return 0, mismatch, None
+                    return 0, match, None
+                return table.runner(argv, timeout)
+
+            result = self._rollback(state, table, runner=runner)
+            self.assertEqual(result["result"], "rollback_restored")
+            self.assertIn("global_resolvers_match", result["steps"])
+            self.assertNotIn("failures", result)
+            self.assertGreater(table.clock, 0)
+            self.assertLess(table.clock, mod.RESOLVER_MATCH_SECONDS)
+            self.assertGreater(calls["dns"], 2)
+
+    def test_non_ip_nameserver_tokens_are_sanitized_in_failures(self):
+        secret = "tskey-secretvalue"
+        live = "resolver #1\n  nameserver[0] : not-an-ip.example\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            self.write_snapshot(state, resolvers=[
+                {"scope": "global", "nameservers": [secret]},
+            ])
+            table = Table(services=(("Wi-Fi", ["192.0.2.53"]),))
+            calls = {"dns": 0}
+
+            def runner(argv, timeout):
+                if tuple(argv) == ("/usr/sbin/scutil", "--dns"):
+                    calls["dns"] += 1
+                    # The 198.18 poll needs a readable address list. Later
+                    # reads are the post-restore comparison.
+                    if calls["dns"] == 1:
+                        return 0, DNS_CLEAN, None
+                    return 0, live, None
+                return table.runner(argv, timeout)
+
+            result = self._rollback(state, table, runner=runner)
+            self.assertEqual(result["result"], "rollback_incomplete")
+            failure = next(item for item in result["failures"]
+                           if item["step"] == "global_resolvers")
+            self.assertEqual(failure["expected"], ["[redacted]"])
+            self.assertEqual(failure["observed"], ["not-an-ip.example"])
+            self.assertNotIn(secret, json.dumps(result))
+
     def test_one_unreadable_scutil_does_not_abort_the_restore(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
@@ -968,11 +1331,13 @@ class WorkdirTests(unittest.TestCase):
             secret = base / "secret"
             secret.write_bytes(b"secret")
             source = base / "src"
-            source.mkdir()
+            source.mkdir(mode=0o700)
+            os.chmod(source, 0o700)
             (source / "geoip.metadb").symlink_to(secret)
             (source / "geosite.dat").write_bytes(b"geosite")
             target = base / "work"
-            target.mkdir()
+            target.mkdir(mode=0o700)
+            os.chmod(target, 0o700)
             planted = target / "Country.mmdb"
             planted.symlink_to(secret)
             staged, missing = mod.stage_geodata(target, source)
@@ -998,17 +1363,18 @@ class WorkdirTests(unittest.TestCase):
             self.assertNotIn("geosite.dat", missing)
 
     def test_omitted_tcp_uses_the_readonly_connector(self):
-        seen = {}
+        seen = []
 
         def connector(host, port, timeout):
-            seen["target"] = (host, port)
+            seen.append((host, port, timeout))
             return {"status": "ok"}
 
         table = Table(dns_dirty_window=(1, 61))
         with patch.object(macos_readonly, "tcp_connect", connector):
             record = TakeoverFlowTests().record(table, tcp=None)
         self.assertEqual(record["result"], "deadline_reached")
-        self.assertEqual(seen["target"], (INPUTS["server"], INPUTS["port"]))
+        self.assertIn((INPUTS["server"], INPUTS["port"], 5), seen)
+        self.assertIn((mod.OVERSEAS_PROBE_HOST, mod.OVERSEAS_PROBE_PORT, 5), seen)
 
     def test_state_dir_symlink_is_refused_before_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1114,6 +1480,333 @@ class WorkdirTests(unittest.TestCase):
                 mod.resolve_geodata_dir("relative/geodata")
 
 
+class _StatUid:
+    """``os.stat_result`` has no ``_replace``. Keep every field, change the uid."""
+
+    def __init__(self, info, uid):
+        self._info = info
+        self.st_uid = uid
+
+    def __getattr__(self, name):
+        return getattr(self._info, name)
+
+
+def uv_interpreter_layout(base, *, bin_link=False, shim="absolute"):
+    """uv's macOS interpreter: a file shim plus a version-prefix directory symlink.
+
+    ``base/.local/bin/python3`` points through
+    ``cpython-3.13-macos-aarch64-none``, a relative symlink to
+    ``cpython-3.13.15-macos-aarch64-none``. ``shim="relative"`` stores the
+    file hop with ``..``. ``bin_link`` also links ``bin/python3`` to ``python3.13``.
+    """
+    base = Path(base)
+    versioned = base / "share" / "uv" / "python" / "cpython-3.13.15-macos-aarch64-none"
+    bindir = versioned / "bin"
+    bindir.mkdir(parents=True)
+    real = bindir / "python3.13"
+    real.write_bytes(b"interpreter\n")
+    if bin_link:
+        (bindir / "python3").symlink_to("python3.13")
+    alias = versioned.parent / "cpython-3.13-macos-aarch64-none"
+    alias.symlink_to(versioned.name, target_is_directory=True)
+    shim_dir = base / ".local" / "bin"
+    shim_dir.mkdir(parents=True)
+    leaf = "python3" if bin_link else "python3.13"
+    link = shim_dir / "python3"
+    target = alias / "bin" / leaf
+    if shim == "relative":
+        link.symlink_to(os.path.relpath(target, shim_dir))
+    elif shim == "absolute":
+        link.symlink_to(target)
+    else:
+        raise AssertionError(shim)
+    for directory in (
+            base,
+            base / "share",
+            base / "share" / "uv",
+            base / "share" / "uv" / "python",
+            versioned,
+            bindir,
+            base / ".local",
+            shim_dir):
+        os.chmod(directory, 0o700)
+    os.chmod(real, 0o755)
+    return {"shim": link, "alias": alias, "real": real, "versioned": versioned}
+
+
+class InterpreterTrustTests(unittest.TestCase):
+    """Interpreter hops can be trusted. Config, state, and geodata symlinks cannot."""
+
+    @contextlib.contextmanager
+    def _no_realpath(self):
+        def boom(*_args, **_kwargs):
+            raise AssertionError("realpath")
+
+        with patch.object(mod.Path, "resolve", boom), \
+                patch.object(mod.os.path, "realpath", boom):
+            yield
+
+    def _run(self, executable):
+        with self._no_realpath(), patch.object(mod.sys, "executable", str(executable)):
+            return mod._trusted_interpreter()
+
+    def test_uv_two_hop_layout_resolves_to_the_real_interpreter(self):
+        for shim in ("absolute", "relative"):
+            for bin_link in (False, True):
+                with self.subTest(shim=shim, bin_link=bin_link):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        layout = uv_interpreter_layout(Path(tmp), bin_link=bin_link, shim=shim)
+                        shim_text = os.readlink(layout["shim"])
+                        self.assertIn("cpython-3.13-macos-aarch64-none", shim_text)
+                        self.assertNotIn("cpython-3.13.15", shim_text)
+                        self.assertEqual(os.readlink(layout["alias"]), layout["versioned"].name)
+                        resolved = self._run(layout["shim"])
+                        self.assertEqual(resolved, layout["real"])
+                        self.assertNotIn("cpython-3.13-macos-aarch64-none", resolved.parts)
+                        self.assertIn("cpython-3.13.15-macos-aarch64-none", resolved.parts)
+                        self.assertEqual(resolved.name, "python3.13")
+
+    def test_regular_file_and_one_relative_symlink_still_resolve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            os.chmod(base, 0o700)
+            real = base / "python3.13"
+            real.write_bytes(b"interpreter\n")
+            os.chmod(real, 0o755)
+            self.assertEqual(self._run(real), real)
+            link = base / "python3"
+            link.symlink_to("python3.13")
+            self.assertEqual(os.readlink(link), "python3.13")
+            self.assertEqual(self._run(link), real)
+            with patch.object(mod.sys, "executable", "python3"):
+                with self.assertRaisesRegex(mod.TakeoverError, "untrusted_exec_path"):
+                    mod._trusted_interpreter()
+            missing = base / "missing-python"
+            with patch.object(mod.sys, "executable", str(missing)):
+                with self.assertRaisesRegex(mod.TakeoverError, "untrusted_exec_path"):
+                    mod._trusted_interpreter()
+            os.chmod(real, 0o666)
+            with patch.object(mod.sys, "executable", str(real)):
+                with self.assertRaisesRegex(mod.TakeoverError, "unsafe_path_parent"):
+                    mod._trusted_interpreter()
+
+    def test_untrusted_symlink_is_refused_before_it_is_followed(self):
+        stranger = 65534 if os.geteuid() != 65534 else 65533
+        for which in ("alias", "shim"):
+            with self.subTest(which=which):
+                with tempfile.TemporaryDirectory() as tmp:
+                    layout = uv_interpreter_layout(Path(tmp))
+                    reads = []
+                    real_lstat = os.lstat
+                    real_readlink = os.readlink
+
+                    def lstat(path, *args, **kwargs):
+                        info = real_lstat(path, *args, **kwargs)
+                        if Path(path) == layout[which]:
+                            return _StatUid(info, stranger)
+                        return info
+
+                    def readlink(path, *args, **kwargs):
+                        reads.append(Path(path))
+                        return real_readlink(path, *args, **kwargs)
+
+                    with patch.dict(mod.os.environ, {"SUDO_USER": ""}, clear=False), \
+                            patch.object(mod.os, "lstat", side_effect=lstat), \
+                            patch.object(mod.os, "readlink", side_effect=readlink), \
+                            patch.object(mod.sys, "executable", str(layout["shim"])):
+                        with self.assertRaisesRegex(mod.TakeoverError, "untrusted_exec_path"):
+                            mod._trusted_interpreter()
+                    self.assertNotIn(layout[which], reads)
+                    if which == "alias":
+                        self.assertIn(layout["shim"], reads)
+
+    def test_symlink_in_a_replaceable_directory_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            os.chmod(base, 0o700)
+            safe = base / "safe"
+            safe.mkdir()
+            os.chmod(safe, 0o700)
+            real = safe / "python3.13"
+            real.write_bytes(b"interpreter\n")
+            os.chmod(real, 0o755)
+            loose = base / "loose"
+            loose.mkdir()
+            shim = loose / "python3"
+            shim.symlink_to(real)
+            os.chmod(loose, 0o777)
+            with patch.object(mod.sys, "executable", str(shim)):
+                with self.assertRaisesRegex(mod.TakeoverError, "unsafe_path_parent"):
+                    mod._trusted_interpreter()
+            # Following the link would land on a file that is itself trusted.
+            self.assertEqual(mod._trusted_regular(real, root_only=False), real)
+
+    def test_symlink_cycle_and_overlong_chain_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            os.chmod(base, 0o700)
+            left = base / "left"
+            right = base / "right"
+            left.symlink_to(right)
+            right.symlink_to(left)
+            reads = []
+            real_readlink = os.readlink
+
+            def readlink(path, *args, **kwargs):
+                reads.append(Path(path))
+                return real_readlink(path, *args, **kwargs)
+
+            def alarm(_signum, _frame):
+                raise AssertionError("cycle was followed without bound")
+
+            previous = signal.signal(signal.SIGALRM, alarm)
+            signal.alarm(5)
+            try:
+                with patch.object(mod.os, "readlink", side_effect=readlink), \
+                        patch.object(mod.sys, "executable", str(left)):
+                    with self.assertRaisesRegex(mod.TakeoverError, "untrusted_exec_path"):
+                        mod._trusted_interpreter()
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+            self.assertLessEqual(reads.count(left) + reads.count(right), 4)
+
+            real = base / "python3.13"
+            real.write_bytes(b"interpreter\n")
+            os.chmod(real, 0o755)
+            limit = mod._INTERPRETER_LINK_HOPS
+            accepted = base / "accepted"
+            accepted.mkdir()
+            os.chmod(accepted, 0o700)
+            current = real
+            for index in range(limit):
+                link = accepted / f"hop{index}"
+                link.symlink_to(current)
+                current = link
+            self.assertEqual(self._run(current), real)
+            over = base / "over"
+            over.mkdir()
+            os.chmod(over, 0o700)
+            current = real
+            for index in range(limit + 1):
+                link = over / f"hop{index}"
+                link.symlink_to(current)
+                current = link
+            with patch.object(mod.sys, "executable", str(current)):
+                with self.assertRaisesRegex(mod.TakeoverError, "untrusted_exec_path"):
+                    mod._trusted_interpreter()
+
+    def test_root_trusts_sudo_user_hops_and_refuses_other_owners(self):
+        if os.getuid() == 0:
+            self.skipTest("sudo-user ownership needs a non-root file owner")
+        account = type("Account", (), {
+            "pw_uid": os.getuid(), "pw_dir": "/Users/alice", "pw_name": "alice"})()
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = uv_interpreter_layout(Path(tmp))
+            with patch.object(mod.os, "geteuid", return_value=0), \
+                    patch.dict(mod.os.environ, {"SUDO_USER": "alice"}), \
+                    patch("pwd.getpwnam", return_value=account):
+                self.assertEqual(self._run(layout["shim"]), layout["real"])
+            with patch.object(mod.os, "geteuid", return_value=0), \
+                    patch.dict(mod.os.environ, {"SUDO_USER": ""}, clear=False), \
+                    patch.object(mod.sys, "executable", str(layout["shim"])):
+                with self.assertRaisesRegex(mod.TakeoverError, "untrusted_exec_path"):
+                    mod._trusted_interpreter()
+
+    def test_system_alias_stays_in_the_path_and_a_wrong_target_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            os.chmod(base, 0o700)
+            private = base / "private"
+            private.mkdir()
+            os.chmod(private, 0o700)
+            real = private / "python3.13"
+            real.write_bytes(b"interpreter\n")
+            os.chmod(real, 0o755)
+            alias = base / "var"
+            alias.symlink_to(private)
+            executable = alias / "python3.13"
+            real_lstat = os.lstat
+
+            def lstat(path, *args, **kwargs):
+                info = real_lstat(path, *args, **kwargs)
+                if Path(path) == alias:
+                    return _StatUid(info, 0)
+                return info
+
+            with patch.dict(mod._SYSTEM_ALIAS, {alias.as_posix(): private.as_posix()}), \
+                    patch.object(mod.os, "lstat", side_effect=lstat):
+                self.assertEqual(self._run(executable), executable)
+                self.assertNotEqual(self._run(executable), real)
+
+            decoy = base / "decoy"
+            decoy.symlink_to(real)
+            with patch.dict(mod._SYSTEM_ALIAS, {decoy.as_posix(): str(base / "elsewhere")}), \
+                    patch.object(mod.sys, "executable", str(decoy)):
+                with self.assertRaisesRegex(mod.TakeoverError, "unsafe_path_symlink"):
+                    mod._trusted_interpreter()
+
+    def test_state_config_and_geodata_still_refuse_the_directory_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = uv_interpreter_layout(Path(tmp))
+            alias = layout["alias"]
+            self.assertEqual(self._run(layout["shim"]), layout["real"])
+            self.assertEqual(mod.assert_private_ancestors(layout["real"]), layout["real"])
+            with self.assertRaisesRegex(mod.TakeoverError, "unsafe_path_symlink"):
+                mod.assert_private_ancestors(alias / "state")
+            with self.assertRaisesRegex(mod.TakeoverError, "unsafe_path_symlink"):
+                mod.assert_private_ancestors(alias / "bin" / "python3.13")
+            with self.assertRaisesRegex(mod.TakeoverError, "unsafe_path_symlink"):
+                mod.resolve_geodata_dir(alias)
+            import nmd_daemon
+            with self.assertRaisesRegex(nmd_daemon.DaemonError, "config_not_regular"):
+                nmd_daemon._require_trusted_path(alias / "daemon.json")
+
+    def test_reexec_and_rollback_children_use_the_resolved_interpreter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            layout = uv_interpreter_layout(base)
+            captured = {}
+
+            def execv(program, argv):
+                captured["program"] = program
+                captured["argv"] = list(argv)
+                raise SystemExit(0)
+
+            def popen(argv, **_kwargs):
+                captured.setdefault("spawned", []).append(list(argv))
+
+                class Child:
+                    pid = 1
+
+                    def poll(self):
+                        return 0
+
+                return Child()
+
+            with self._no_realpath(), \
+                    patch.object(mod, "_trusted_sudo", return_value=Path("/usr/bin/sudo")), \
+                    patch.object(mod, "_trusted_script", return_value=Path("/usr/bin/nmd-script")), \
+                    patch.object(mod.sys, "executable", str(layout["shim"])), \
+                    patch.object(mod.os, "execvp", side_effect=AssertionError("execvp")), \
+                    patch.object(mod.os, "execv", side_effect=execv):
+                with self.assertRaises(SystemExit):
+                    mod.reexec_root(Path("/usr/bin/nmd-script"),
+                                    ["daemon", "takeover-start", "--rollback-after", "5m"])
+            self.assertEqual(captured["program"], "/usr/bin/sudo")
+            self.assertEqual(captured["argv"], [
+                "/usr/bin/sudo", "--", str(layout["real"]), "/usr/bin/nmd-script",
+                "daemon", "takeover-start", "--rollback-after", "5m"])
+            with patch.object(mod, "_trusted_script", return_value=Path("/usr/bin/nmd-script")), \
+                    patch.object(mod.sys, "executable", str(layout["shim"])), \
+                    patch.object(mod.subprocess, "Popen", side_effect=popen):
+                mod._spawn_watch(base, "pre-start-20260101T000000Z.json", 50)
+                mod._spawn_sentinel(base, "pre-start-20260101T000000Z.json", 50, 7)
+            self.assertEqual(
+                [argv[0] for argv in captured["spawned"]],
+                [str(layout["real"]), str(layout["real"])])
+
+
 class ContractPins(unittest.TestCase):
     def test_deadline_and_watchdog_constants(self):
         self.assertEqual((mod.DEFAULT_MINUTES, mod.MIN_MINUTES, mod.MAX_MINUTES), (10, 1, 480))
@@ -1152,23 +1845,30 @@ class CLITests(unittest.TestCase):
         return RollbackTests._ps_runner(self, text, table)
 
     def test_parse_requires_inputs_and_valid_minutes(self):
-        example = str(ROOT / "examples/macos-mihomo-takeover.inputs.example.json")
-        with self.assertRaisesRegex(mod.TakeoverError, "inputs_required"):
-            mod._parse_takeover_args([])
-        with self.assertRaisesRegex(mod.TakeoverError, "invalid_minutes"):
-            mod._parse_takeover_args(["--inputs", example, "--minutes", "abc"])
-        with self.assertRaisesRegex(mod.TakeoverError, "invalid_arguments"):
-            mod._parse_takeover_args(["--inputs", example, "--bogus", "1"])
-        values, rest = mod._parse_takeover_args(
-            ["--inputs", example, "--minutes", "10"])
-        self.assertEqual(rest, [])
-        self.assertEqual(values["minutes"], 10)
-        self.assertIsNone(values["geodata_dir"])
-        self.assertEqual(values["inputs"], macos_prepare.PLACEHOLDER_INPUTS)
-        values, rest = mod._parse_takeover_args(
-            ["--inputs", example, "--geodata-dir", "/tmp/nmd-geodata"])
-        self.assertEqual(values["geodata_dir"], "/tmp/nmd-geodata")
-        self.assertEqual(rest, [])
+        # The checkout may sit under a group-writable directory. Parsing must
+        # not depend on that ancestor being a trusted path.
+        with tempfile.TemporaryDirectory() as tmp:
+            example_path = Path(tmp) / "inputs.json"
+            example_path.write_bytes(
+                (ROOT / "examples/macos-mihomo-takeover.inputs.example.json").read_bytes())
+            os.chmod(example_path, 0o600)
+            example = str(example_path)
+            with self.assertRaisesRegex(mod.TakeoverError, "inputs_required"):
+                mod._parse_takeover_args([])
+            with self.assertRaisesRegex(mod.TakeoverError, "invalid_minutes"):
+                mod._parse_takeover_args(["--inputs", example, "--minutes", "abc"])
+            with self.assertRaisesRegex(mod.TakeoverError, "invalid_arguments"):
+                mod._parse_takeover_args(["--inputs", example, "--bogus", "1"])
+            values, rest = mod._parse_takeover_args(
+                ["--inputs", example, "--minutes", "10"])
+            self.assertEqual(rest, [])
+            self.assertEqual(values["minutes"], 10)
+            self.assertIsNone(values["geodata_dir"])
+            self.assertEqual(values["inputs"], macos_prepare.PLACEHOLDER_INPUTS)
+            values, rest = mod._parse_takeover_args(
+                ["--inputs", example, "--geodata-dir", "/tmp/nmd-geodata"])
+            self.assertEqual(values["geodata_dir"], "/tmp/nmd-geodata")
+            self.assertEqual(rest, [])
 
     def test_process_identity_ps_is_allowlisted_only_for_a_numeric_pid(self):
         with patch.object(macos_readonly, "bounded_run", return_value=(0, b"ok\n", None)) as run:

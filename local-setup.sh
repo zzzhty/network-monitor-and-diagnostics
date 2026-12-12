@@ -78,11 +78,16 @@ usage() {
   restart      校验已部署配置并重启
   enable       开机自启（不立即启动）
   disable      取消开机自启（不立即停止）
-  setup        首次安装资产与管理配置；不启动 mihomo
-  apply        先校验，再部署配置和 DNS 保护；保持原来的启停状态
+  setup        首次安装资产与管理配置；不启动 mihomo。已有配置时用 apply
+  apply        部署当前配置和 DNS，并把 checkout 里的地理数据装进 /etc/mihomo。不更换已有的 /usr/bin/mihomo。保持原来的启停状态
+  mihomo-update  只升级本机 /usr/bin/mihomo。核对 SHA-256 通过后才停服务、更换、再启动，然后自动执行 geo-update。不改配置
+  geo-update   只核对并升级 geoip.metadb 与 GeoSite.dat。不更换 mihomo。也可以单独运行
   cutover      检查 VPS 后关闭 exit node，应用并启动分流、设为自启
   rollback     停止分流并取消自启，显式恢复 VPS exit node（仍依赖 VPS）
   test-stop    临时停机验证 Tailscale 连通性，结束时恢复原来的启停状态
+nmd update 只快进代码，不在本脚本里。apply 不升级已有核心。
+mihomo-update 核对并更换核心后自动执行 geo-update。单独更新地理数据用 geo-update。
+VPS 上的命令也是 nmd mihomo-update 和 nmd geo-update。sudo vps-setup 仍是完整安装。家里的 nmd 不登录 VPS。
 修改系统的命令自动调用 sudo；verify/test-stop 会发起网络探测。
 HELP
 }
@@ -344,6 +349,7 @@ tailscale_checks() {
 
 verify() {
   local failed=0 egress baidu fip attempt before
+  local trace_error_option=-S probe_exit_code=0
   if [[ ${1:-} == running ]] && ! systemctl is-active --quiet mihomo; then
     echo "FAIL 首次部署必须运行 mihomo" >&2
     return 1
@@ -361,20 +367,25 @@ verify() {
   if systemctl is-active --quiet mihomo; then
     if source_mode; then
       before=$(source_backend current) || return 1
+      trace_error_option=--no-show-error
     fi
     # 刚重启后 VPS 拨号有短暂预热期（context deadline exceeded）；有界重试只容忍
     # 该瞬态，接受标准不变：curl 成功但出口不符时不重试，直接判 FAIL。
     for attempt in 1 2 3; do
-      if egress=$(curl --noproxy '*' --connect-timeout 4 --max-time 15 -fsS \
+      if egress=$(curl --noproxy '*' --connect-timeout 4 --max-time 15 -fs "$trace_error_option" \
         https://www.cloudflare.com/cdn-cgi/trace | sed -n 's/^ip=//p'); then
+        probe_exit_code=0
         break
+      else
+        probe_exit_code=$?
       fi
       egress=
       if (( attempt < 3 )); then sleep 2; fi
     done
     [[ -n $egress ]] || failed=1
     if source_mode; then
-      source_backend verify --before "$before" --observed "$egress" || failed=1
+      source_backend verify --before "$before" --observed="$egress" \
+        --probe-exit-code "$probe_exit_code" || failed=1
     elif [[ $egress == "$VPS_PUB" ]]; then
       echo "PASS VPS 出口 $egress"
     else
@@ -468,6 +479,181 @@ test_stop() (
   tailscale_checks
 )
 
+# Release JSON is pretty or compact. The digest belongs to the named asset, not a pinned constant.
+mihomo_release_body() {
+  local url
+  if [[ -n ${NMD_MIHOMO_VERSION:-} ]]; then
+    [[ $NMD_MIHOMO_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+      echo '无法确认 mihomo 版本；默认使用 GitHub latest，或设置 NMD_MIHOMO_VERSION=vX.Y.Z' >&2
+      return 1
+    }
+    url="https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/${NMD_MIHOMO_VERSION}"
+  else
+    url=https://api.github.com/repos/MetaCubeX/mihomo/releases/latest
+  fi
+  curl --connect-timeout 10 --max-time 30 -fsSL "$url"
+}
+
+mihomo_tag_from_body() {
+  local body=$1 tag=
+  if [[ -n ${NMD_MIHOMO_VERSION:-} ]]; then
+    tag=$NMD_MIHOMO_VERSION
+  else
+    while IFS= read -r line; do
+      if [[ $line =~ \"tag_name\"[[:space:]]*:[[:space:]]*\"(v[0-9][^\"]*)\" ]]; then
+        tag=${BASH_REMATCH[1]}
+        break
+      fi
+    done <<<"$body"
+  fi
+  [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+    echo '无法确认 mihomo 版本；默认使用 GitHub latest，或设置 NMD_MIHOMO_VERSION=vX.Y.Z' >&2
+    return 1
+  }
+  printf '%s\n' "$tag"
+}
+
+mihomo_digest_for() {
+  local body=$1 name=$2 chunk digest
+  if [[ $body == *"\"name\": \"${name}\""* ]]; then
+    chunk=${body#*"\"name\": \"${name}\""}
+  elif [[ $body == *"\"name\":\"${name}\""* ]]; then
+    chunk=${body#*"\"name\":\"${name}\""}
+  else
+    echo "发布页没有资产 ${name}" >&2
+    return 1
+  fi
+  if [[ $chunk == *'"digest": "sha256:'* ]]; then
+    digest=${chunk#*'"digest": "sha256:'}
+  elif [[ $chunk == *'"digest":"sha256:'* ]]; then
+    digest=${chunk#*'"digest":"sha256:'}
+  else
+    echo "发布页没有 ${name} 的 sha256" >&2
+    return 1
+  fi
+  digest=${digest:0:64}
+  [[ $digest =~ ^[0-9a-f]{64}$ ]] || { echo "发布页没有 ${name} 的 sha256" >&2; return 1; }
+  printf '%s\n' "$digest"
+}
+
+require_sha256sum() {
+  command -v sha256sum >/dev/null || { echo '缺少 sha256sum' >&2; return 1; }
+}
+
+check_sha256() {
+  local digest=$1 file=$2
+  [[ $digest =~ ^[0-9a-f]{64}$ ]] || { echo 'sha256 无效' >&2; return 1; }
+  ( cd "$(dirname "$file")" && echo "$digest  $(basename "$file")" | sha256sum -c - >/dev/null )
+}
+
+checksum_digest() {
+  local sumfile=$1 name=$2 sum
+  sum=$(awk -v name="$name" '{ file=$2; sub(/^\*/, "", file); if (file == name) { print $1; exit } }' "$sumfile")
+  [[ $sum =~ ^[0-9a-f]{64}$ ]] || { echo "校验文件缺少 ${name}" >&2; return 1; }
+  printf '%s\n' "$sum"
+}
+
+refuse_special_file() {
+  local target
+  for target in "$@"; do
+    if [[ -L $target || ( -e $target && ! -f $target ) ]]; then
+      echo "拒绝替换非普通文件: $target" >&2
+      return 1
+    fi
+  done
+}
+
+install_regular() {
+  local mode=$1 src=$2 dest=$3
+  install -d "$(dirname "$dest")"
+  install -m"$mode" "$src" "$dest.new"
+  mv -f "$dest.new" "$dest"
+}
+
+download_update_asset() {
+  local seconds=$1 dest=$2 url=$3
+  local -a progress=(--silent)
+  if [[ -t 2 ]]; then progress=(--no-silent --progress-bar); fi
+  printf '正在下载 %s\n' "${url##*/}" >&2
+  curl --connect-timeout 10 --max-time "$seconds" -fSL "${progress[@]}" -o "$dest" "$url"
+}
+
+# Home package line matches fetch-assets.sh: mihomo-linux-<arch>-<tag>.gz, no v3 suffix.
+update_mihomo_binary() {
+  local stage body tag name digest was_active=0 arch
+  require_sha256sum
+  case "$(uname -m)" in
+    x86_64) arch=amd64 ;;
+    aarch64) arch=arm64 ;;
+    *) echo "不支持的架构: $(uname -m)" >&2; return 1 ;;
+  esac
+  stage=$(mktemp -d)
+  stage=$(cd "$stage" && pwd -P)
+  trap '[[ -n ${stage:-} ]] && rm -rf -- "$stage"; trap - RETURN' RETURN
+  echo '正在读取 mihomo 发布信息' >&2
+  body=$(mihomo_release_body)
+  tag=$(mihomo_tag_from_body "$body")
+  name="mihomo-linux-${arch}-${tag}.gz"
+  digest=$(mihomo_digest_for "$body" "$name")
+  download_update_asset 180 "$stage/mihomo.gz" \
+    "https://github.com/MetaCubeX/mihomo/releases/download/${tag}/${name}"
+  printf '正在校验 %s 的 SHA-256\n' "$name" >&2
+  check_sha256 "$digest" "$stage/mihomo.gz" || return 1
+  gunzip "$stage/mihomo.gz"
+  chmod 755 "$stage/mihomo"
+  refuse_special_file "$MIHOMO"
+  [[ ! -f $MIHOMO ]] || cp -p "$MIHOMO" "$stage/old-mihomo"
+  printf '正在安装 mihomo %s\n' "$tag" >&2
+  systemctl is-active --quiet mihomo && was_active=1
+  if (( was_active )); then systemctl stop mihomo; fi
+  install_regular 755 "$stage/mihomo" "$MIHOMO"
+  if (( was_active )); then
+    if ! systemctl restart mihomo || ! wait_running; then
+      if [[ -f $stage/old-mihomo ]]; then
+        install_regular 755 "$stage/old-mihomo" "$MIHOMO" || true
+        systemctl restart mihomo || true
+      fi
+      echo 'FAIL mihomo 更新后未就绪；已尝试恢复原二进制' >&2
+      return 1
+    fi
+  fi
+  echo "PASS mihomo $tag"
+}
+
+update_geo_data() {
+  local stage was_active=0 src name dest digest base
+  require_sha256sum
+  stage=$(mktemp -d)
+  stage=$(cd "$stage" && pwd -P)
+  trap '[[ -n ${stage:-} ]] && rm -rf -- "$stage"; trap - RETURN' RETURN
+  for name in geoip.metadb geosite.dat; do
+    base=https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest
+    download_update_asset 180 "$stage/$name" "$base/$name"
+    printf '正在校验 %s 的 SHA-256\n' "$name" >&2
+    curl --connect-timeout 10 --max-time 30 -fsSL -o "$stage/$name.sha256sum" "$base/$name.sha256sum"
+    digest=$(checksum_digest "$stage/$name.sha256sum" "$name")
+    check_sha256 "$digest" "$stage/$name" || return 1
+  done
+  refuse_special_file "$CONFIG_DIR/geoip.metadb" "$CONFIG_DIR/GeoSite.dat"
+  [[ ! -f $CONFIG_DIR/geoip.metadb ]] || cp -p "$CONFIG_DIR/geoip.metadb" "$stage/old-geoip.metadb"
+  [[ ! -f $CONFIG_DIR/GeoSite.dat ]] || cp -p "$CONFIG_DIR/GeoSite.dat" "$stage/old-GeoSite.dat"
+  echo '正在安装地理数据' >&2
+  systemctl is-active --quiet mihomo && was_active=1
+  if (( was_active )); then systemctl stop mihomo; fi
+  install_regular 644 "$stage/geoip.metadb" "$CONFIG_DIR/geoip.metadb"
+  install_regular 644 "$stage/geosite.dat" "$CONFIG_DIR/GeoSite.dat"
+  if (( was_active )); then
+    if ! systemctl restart mihomo || ! wait_running; then
+      [[ ! -f $stage/old-geoip.metadb ]] || install_regular 644 "$stage/old-geoip.metadb" "$CONFIG_DIR/geoip.metadb" || true
+      [[ ! -f $stage/old-GeoSite.dat ]] || install_regular 644 "$stage/old-GeoSite.dat" "$CONFIG_DIR/GeoSite.dat" || true
+      systemctl restart mihomo || true
+      echo 'FAIL 地理数据更新后未就绪；已尝试恢复原文件' >&2
+      return 1
+    fi
+  fi
+  echo 'PASS geoip.metadb GeoSite.dat'
+}
+
 main() {
   local cmd=${1:-help}
   if (( $# > 1 )); then
@@ -495,7 +681,7 @@ main() {
         journalctl -u mihomo -n 50 --no-pager
       fi
       return ;;
-    start|stop|restart|enable|disable|setup|apply|deploy|cutover|rollback|test-stop) ;;
+    start|stop|restart|enable|disable|setup|apply|deploy|cutover|rollback|test-stop|mihomo-update|geo-update) ;;
     *) echo "未知命令: $cmd" >&2; usage >&2; return 2 ;;
   esac
   if (( $# > 1 )); then require_root "$cmd" --sources-dir "$NMD_SOURCES_DIR"; else require_root "$cmd"; fi
@@ -521,6 +707,11 @@ main() {
       activate_dns
       echo '安装完成；使用 cutover 检查 VPS 并启动分流。'
       ;;
+    mihomo-update)
+      update_mihomo_binary
+      update_geo_data
+      ;;
+    geo-update) update_geo_data ;;
     apply) apply_config ;;
     deploy)
       ensure_no_exit_node
