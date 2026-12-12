@@ -57,7 +57,11 @@ pub fn execute(args: &[OsString]) -> i32 {
 }
 
 fn write_capabilities() -> i32 {
+    // Unix `print` leaves `\n` as LF. Windows text-mode `print`, which is what
+    // `nmd.ps1` runs today, translates each `\n` to CRLF. Match that.
     let text = capabilities_json(host_platform());
+    #[cfg(windows)]
+    let text = text.replace('\n', "\r\n");
     match io::stdout().write_all(text.as_bytes()) {
         Ok(()) => 0,
         Err(_) => 1,
@@ -172,7 +176,12 @@ mod tests {
     #[test]
     fn trampoline_matches_the_shell_wrapper() {
         let script = include_str!("../../../nmd");
-        assert_eq!(shell_trampoline(script), Some(PYTHON_TRAMPOLINE));
+        let extracted = shell_trampoline(script).expect("wrapper contains the trampoline");
+        // Git on Windows may check the LF file out as CRLF. The embedded
+        // trampoline stays LF, which is the Unix file and what Python execs.
+        #[cfg(windows)]
+        let extracted = extracted.replace("\r\n", "\n");
+        assert_eq!(extracted, PYTHON_TRAMPOLINE);
     }
 
     #[cfg(unix)]

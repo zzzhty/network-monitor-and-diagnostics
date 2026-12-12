@@ -102,7 +102,7 @@ VPS 的 `/usr/local/bin/nmd` 和 `local-setup.sh` 的网络变更单独排期。
 这些差异是阶段 1 的合同，测试要锁住它们，而不是把它们收成「和以前每个字节相同」：
 
 1. 非 root 且检出里有合格构建产物时，`nmd` exec 该产物，而不是直接 exec `python3`。产物再按上面的规则委托 Python。调用方的 pid 在委托之后仍是解释器。
-2. 恰好 `machine capabilities` 两个参数时，由 Rust 写出 JSON。字节必须等于 `nmd_platform.capabilities()` 经 `json.dumps(..., ensure_ascii=False, indent=2, allow_nan=False)` 再 `print` 的结果（LF）。不调用 Python。
+2. 恰好 `machine capabilities` 两个参数时，由 Rust 写出 JSON，不调用 Python。正文等于 `nmd_platform.capabilities()` 经 `json.dumps(..., ensure_ascii=False, indent=2, allow_nan=False)` 再 `print`。Unix 上 `print` 保持 LF，二进制也写 LF，按字节比较。Windows 上现有产品是 `nmd.ps1` 调用的 Python，文本模式 `print` 把每个 LF 写成 CRLF；这个二进制在 Windows 上同样写 CRLF。仓库里的 `nmd` 脚本仍是 LF。Windows 检出若因 `core.autocrlf` 变成 CRLF，只在 Windows 的测试比较里把 CRLF 折回 LF，不因此接受 Unix 输出里的 CR。
 3. euid 0 不执行构建产物。`sudo nmd macos takeover|rollback|accept` 和今天一样进入 Python。不要 `sudo apps/nmd/target/*/nmd`。
 4. 符号链接、组可写、他人可写的产物被忽略，接着找下一份，否则回退到 Python。`release` 比 `debug` 优先。`nmd update` 不重新编译；检出里留下的旧 `release` 产物会盖住新的 `debug` 产物，更新代码之后要重新 `cargo build --release` 或删掉 `apps/nmd/target`。
 5. 没有产物时，入口就是原来的 Python 小程序。

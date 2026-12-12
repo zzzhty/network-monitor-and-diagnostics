@@ -61,14 +61,6 @@ fn python() -> Command {
     panic!("python is required");
 }
 
-fn normalize_newlines(bytes: &[u8]) -> Vec<u8> {
-    bytes
-        .iter()
-        .copied()
-        .filter(|byte| *byte != b'\r')
-        .collect()
-}
-
 #[test]
 fn capabilities_stdout_matches_python() {
     let rust = Command::new(bin())
@@ -91,10 +83,9 @@ print(json.dumps(nmd_platform.capabilities(), ensure_ascii=False, indent=2, allo
         .output()
         .unwrap();
     assert!(py.status.success(), "{:?}", py.stderr);
-    assert_eq!(
-        normalize_newlines(&rust.stdout),
-        normalize_newlines(&py.stdout)
-    );
+    // Unix: both sides are LF. Windows: both sides are CRLF, because this
+    // binary matches Python's text-mode print there.
+    assert_eq!(rust.stdout, py.stdout);
 }
 
 fn non_root() -> bool {

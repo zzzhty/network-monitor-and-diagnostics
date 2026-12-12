@@ -121,11 +121,13 @@ print(json.dumps(nmd_platform.capabilities(), ensure_ascii=False, indent=2, allo
             "freebsd",
             "a\"b",
         ] {
-            assert_eq!(
-                capabilities_json(platform),
-                python_capabilities(platform),
-                "{platform}"
-            );
+            let python = python_capabilities(platform);
+            // Unix Python `print` is LF, and that byte string is the contract.
+            // Windows text-mode `print` emits CRLF; fold only that stdout
+            // back to LF so this comparison does not accept CR on Unix.
+            #[cfg(windows)]
+            let python = python.replace("\r\n", "\n");
+            assert_eq!(capabilities_json(platform), python, "{platform}");
         }
     }
 }

@@ -126,7 +126,9 @@ class ShimPolicyTests(unittest.TestCase):
             result = _run([str(invoked), "monitor", "status"], env=env, cwd=base)
             self.assertEqual(result.returncode, 3, result.stderr)
             self.assertEqual(capture.read_text(encoding="utf-8").strip(), "real")
-            self.assertEqual(pwd_path.read_text(encoding="utf-8").strip(), str(base))
+            # macOS getcwd resolves /var to /private/var. Compare the same way.
+            observed = Path(pwd_path.read_text(encoding="utf-8").strip()).resolve()
+            self.assertEqual(observed, base.resolve())
 
     def test_group_writable_binary_falls_back_to_python_trampoline(self):
         with tempfile.TemporaryDirectory() as tmp:
