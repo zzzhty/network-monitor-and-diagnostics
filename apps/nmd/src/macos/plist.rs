@@ -10,6 +10,10 @@ use std::path::{Component, Path};
 
 pub const LABEL: &str = "io.github.zzzhty.nmd-daemon";
 pub const INSTALLED_DAEMON: &str = "/Library/Application Support/nmd/nmd";
+
+/// Bound by the installed supervisor. That module is Unix-only, so Windows
+/// clippy does not see a use of this path.
+#[cfg(unix)]
 pub const SOCKET_PATH: &str = "/var/run/nmd-daemon.sock";
 
 pub fn installed_daemon_path() -> &'static Path {
