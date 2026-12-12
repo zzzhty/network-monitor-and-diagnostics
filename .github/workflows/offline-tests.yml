@@ -51,7 +51,7 @@ jobs:
       - name: Source YAML dependency
         run: python3 -m pip install --target "$RUNNER_TEMP/nmd-source-deps" -r requirements-sources.txt
       - name: Synthetic macOS diagnostics and loopback API
-        run: PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="tests:scripts:$RUNNER_TEMP/nmd-source-deps" python3 -m unittest test_macos test_monitor test_socket_probe test_observability test_dashboard test_review_regressions test_desktop test_auto_event_retention test_channels test_auto_state test_architecture_check test_channel_policy_state test_timeline_metrics test_egress_diagnose test_egress_bench test_windows test_macos_coexist test_macos_readonly test_macos_prepare test_macos_takeover test_macos_preflight test_macos_geodata test_nmd_daemon test_nmd_onboard -v
+        run: PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="tests:scripts:$RUNNER_TEMP/nmd-source-deps" python3 -m unittest test_macos test_monitor test_socket_probe test_observability test_dashboard test_review_regressions test_desktop test_auto_event_retention test_channels test_auto_state test_architecture_check test_channel_policy_state test_timeline_metrics test_egress_diagnose test_egress_bench test_windows test_macos_coexist test_macos_readonly test_macos_prepare test_macos_takeover test_macos_preflight test_macos_geodata test_nmd_daemon test_nmd_onboard test_nmd_rust_front_door -v
         # Tests use synthetic fixtures and loopback; no host metadata, real sources or service installs.
   windows-tests:
     runs-on: windows-latest
@@ -101,6 +101,36 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+  nmd-cli:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+      fail-fast: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/nmd
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Ensure Rust toolchain
+        if: runner.os != 'Linux'
+        run: command -v cargo >/dev/null 2>&1 || rustup default stable
+        working-directory: .
+      - name: Rust checks (locked)
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Built front door matches the Python CLI contract
+        if: runner.os != 'Windows'
+        working-directory: .
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/nmd-source-deps" -r requirements-sources.txt
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="tests:scripts:$RUNNER_TEMP/nmd-source-deps" python3 -m unittest test_nmd_rust_front_door test_manager test_observability -v
   dashboard-browser:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "generated_at": 1700000000.1234567,
+  "collector": {
+    "state": "no_data",
+    "last_sample_at": null
+  },
+  "samples": [],
+  "incidents": [],
+  "gaps": [],
+  "auto_events": []
+}

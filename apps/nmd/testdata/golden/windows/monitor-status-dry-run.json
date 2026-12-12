@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "generated_at": 1700000000.1234567,
+  "collector": {
+    "schema_version": 1,
+    "data_origin": "demo",
+    "last_sample_at": 1700000000.1234567,
+    "interval_seconds": 30,
+    "expected_cycle_seconds": 30,
+    "auto_event_id": 0,
+    "state": "fresh"
+  },
+  "samples": [
+    {
+      "id": "local",
+      "type": "passive",
+      "path": "local",
+      "platform": "windows",
+      "status": "unknown",
+      "error": "synthetic_demo",
+      "interfaces": [
+        "demo0"
+      ],
+      "interface_states": {
+        "demo0": "unknown"
+      },
+      "services": {},
+      "service_observation_error": "synthetic_demo",
+      "timings": {},
+      "observed_at": 1700000000.1234567,
+      "synthetic": true,
+      "sample_id": 4,
+      "recorded_at": 1700000000.1234567
+    },
+    {
+      "id": "demo-http",
+      "type": "http",
+      "path": "system",
+      "status": "failure",
+      "error": "synthetic_timeout",
+      "timings": {},
+      "observed_at": 1700000000.1234567,
+      "synthetic": true,
+      "sample_id": 3,
+      "recorded_at": 1700000000.1234567
+    },
+    {
+      "id": "demo-http",
+      "type": "http",
+      "path": "system",
+      "status": "failure",
+      "error": "synthetic_timeout",
+      "timings": {},
+      "observed_at": 1699999970.1234567,
+      "synthetic": true,
+      "sample_id": 2,
+      "recorded_at": 1699999970.1234567
+    },
+    {
+      "id": "demo-http",
+      "type": "http",
+      "path": "system",
+      "status": "failure",
+      "error": "synthetic_timeout",
+      "timings": {},
+      "observed_at": 1699999940.1234567,
+      "synthetic": true,
+      "sample_id": 1,
+      "recorded_at": 1699999940.1234567
+    }
+  ],
+  "incidents": [
+    {
+      "id": 1,
+      "probe": "demo-http",
+      "first_failure": 1699999940.1234567,
+      "confirmed_at": 1700000000.1234567,
+      "last_success": null,
+      "recovery_first": null,
+      "recovered_at": null,
+      "end_reason": null
+    }
+  ],
+  "gaps": [],
+  "auto_events": []
+}
