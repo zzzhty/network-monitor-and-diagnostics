@@ -152,9 +152,20 @@ fn exec_python(entry: &Path, args: &[OsString]) -> i32 {
     python_launch_error(&error)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn exec_python(entry: &Path, args: &[OsString]) -> i32 {
-    match python_command(entry, args).status() {
+    // os.execv in the shared trampoline starts manager.py and then exits 0
+    // on Windows, so waiting on that python3 drops the manager's status.
+    // Run the script directly and return its code. Unix still execs the
+    // trampoline, and the trampoline text stays identical to the shell.
+    let Some(root) = entry.parent() else {
+        eprintln!("ERROR: 找不到这份检出，不能把命令交给 Python。");
+        return 1;
+    };
+    let mut command = Command::new("python3");
+    command.arg(root.join("scripts").join("manager.py"));
+    command.args(args);
+    match command.status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => python_launch_error(&error),
     }

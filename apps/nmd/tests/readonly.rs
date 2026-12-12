@@ -79,6 +79,7 @@ fn ran(output: Output) -> Ran {
 fn run_bin(args: &[&str], extra: &[(&str, &Path)]) -> Ran {
     let mut command = Command::new(bin());
     command.args(args).current_dir(repo_root());
+    python_utf8(&mut command);
     for (key, value) in extra {
         command.env(key, value);
     }
@@ -91,10 +92,23 @@ fn run_py(args: &[&str], extra: &[(&str, &Path)]) -> Ran {
         .arg(repo_root().join("scripts/manager.py"))
         .args(args)
         .current_dir(repo_root());
+    python_utf8(&mut command);
     for (key, value) in extra {
         command.env(key, value);
     }
     ran(command.output().unwrap())
+}
+
+fn python_utf8(command: &mut Command) {
+    // A Windows pipe uses the ANSI code page and backslash-replaces Chinese.
+    // The golden files and the native writer are UTF-8. Force that mode for
+    // the comparison, and let a delegated child inherit it.
+    #[cfg(windows)]
+    command
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
+    #[cfg(not(windows))]
+    let _ = command;
 }
 
 fn assert_same(args: &[&str]) {
