@@ -1,7 +1,8 @@
 //! The built binary against a fake `python3` and the real capabilities object.
 //!
-//! Unix tests check process replacement. Windows has no `exec`; phase 1 does
-//! not point `nmd.ps1` at this binary.
+//! Unix tests check process replacement. Windows has no `exec`. Phase 6
+//! points `nmd.ps1` at this binary; delegation from that entry uses
+//! `NMD_PYTHON` instead of searching `PATH`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -121,6 +122,8 @@ fn missing_python_on_a_delegated_command_exits_127() {
     let output = Command::new(bin())
         .args(["status"])
         .env("PATH", temp.path())
+        .env_remove("NMD_PYTHON")
+        .env_remove("NMD_REQUIRE_SAFE_PYTHON")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(127), "{:?}", output.stderr);
@@ -133,18 +136,22 @@ fn missing_python_on_a_delegated_command_exits_127() {
 fn write_fake_python(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("python3");
-    fs::write(
-        &path,
-        "#!/bin/sh\n\
-         if [ -n \"${NMD_TEST_CAPTURE:-}\" ]; then\n\
-         printf '%s\\036' \"$@\" > \"$NMD_TEST_CAPTURE\"\n\
-         fi\n\
-         if [ -n \"${NMD_TEST_PARENT:-}\" ] && [ -r \"/proc/$PPID/comm\" ]; then\n\
-         cat \"/proc/$PPID/comm\" > \"$NMD_TEST_PARENT\"\n\
-         fi\n\
-         exit 42\n",
-    )
-    .unwrap();
+    {
+        use std::io::Write;
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(
+            b"#!/bin/sh\n\
+             if [ -n \"${NMD_TEST_CAPTURE:-}\" ]; then\n\
+             printf '%s\\036' \"$@\" > \"$NMD_TEST_CAPTURE\"\n\
+             fi\n\
+             if [ -n \"${NMD_TEST_PARENT:-}\" ] && [ -r \"/proc/$PPID/comm\" ]; then\n\
+             cat \"/proc/$PPID/comm\" > \"$NMD_TEST_PARENT\"\n\
+             fi\n\
+             exit 42\n",
+        )
+        .unwrap();
+        file.sync_all().unwrap();
+    }
     let mut permissions = fs::metadata(&path).unwrap().permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(&path, permissions).unwrap();
@@ -170,6 +177,22 @@ fn split_args(capture: &Path) -> Vec<String> {
     parts
 }
 
+/// A script written and executed immediately can return ETXTBSY on Linux.
+/// That is the kernel refusing the new image, not a delegation failure.
+#[cfg(unix)]
+fn output_retrying_text_busy(command: &mut Command) -> std::process::Output {
+    let mut attempt = 0u64;
+    loop {
+        let output = command.output().unwrap();
+        let busy = String::from_utf8_lossy(&output.stderr).contains("Text file busy");
+        if output.status.code() == Some(42) || !busy || attempt == 7 {
+            return output;
+        }
+        attempt += 1;
+        std::thread::sleep(std::time::Duration::from_millis(25 * attempt));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn delegated_command_execs_the_python_trampoline() {
@@ -177,13 +200,13 @@ fn delegated_command_execs_the_python_trampoline() {
     write_fake_python(temp.path());
     let capture = temp.path().join("argv");
     let parent = temp.path().join("parent");
-    let output = Command::new(bin())
+    let mut command = Command::new(bin());
+    command
         .args(["macos", "takeover", "--inputs", "fixture.json"])
         .env("PATH", temp.path())
         .env("NMD_TEST_CAPTURE", &capture)
-        .env("NMD_TEST_PARENT", &parent)
-        .output()
-        .unwrap();
+        .env("NMD_TEST_PARENT", &parent);
+    let output = output_retrying_text_busy(&mut command);
     assert_eq!(output.status.code(), Some(42), "{:?}", output.stderr);
     let args = split_args(&capture);
     assert_eq!(args[0], "-c");
@@ -209,12 +232,12 @@ fn capabilities_with_extra_arguments_still_delegates() {
     let temp = Temp::new("extra");
     write_fake_python(temp.path());
     let capture = temp.path().join("argv");
-    let output = Command::new(bin())
+    let mut command = Command::new(bin());
+    command
         .args(["machine", "capabilities", "--help"])
         .env("PATH", temp.path())
-        .env("NMD_TEST_CAPTURE", &capture)
-        .output()
-        .unwrap();
+        .env("NMD_TEST_CAPTURE", &capture);
+    let output = output_retrying_text_busy(&mut command);
     assert_eq!(output.status.code(), Some(42), "{:?}", output.stderr);
     let args = split_args(&capture);
     assert_eq!(&args[3..], ["machine", "capabilities", "--help"]);

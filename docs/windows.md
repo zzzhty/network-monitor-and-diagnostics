@@ -39,6 +39,8 @@ Town 开着智能应用控制（Smart App Control）。它会拦截 uv 生成的
 - `uv venv` 建出的 `.venv\Scripts\python.exe`
 
 安装脚本不会调用 `uv venv`，也不会把计划任务指到这些跳板。搜索解释器时会跳过 `.local\bin`、`Microsoft\WindowsApps`，以及 `pyvenv.cfg` 里带 `uv =` 的虚拟环境，并且不会启动已经被判定为拦截的文件。
+
+源码检出的 `nmd.ps1` 在 `apps\nmd\target\release\nmd.exe`（没有则用 debug）是普通文件、不是重解析点、也不在这些被拦路径里时，启动这份 `nmd.exe`。委托、DNS/TCP 探测和面板桥接只使用 `Find-NmdPython` 选出的绝对路径。没有合格解释器时，这三处不从 `PATH` 再找 `python`。没有合格 `nmd.exe` 时，仍用 `Find-NmdPython` 运行 `scripts\manager.py`。安装后的 `nmd-entry.ps1` 和计划任务仍使用安装时记下的解释器，因为安装不会编译 Rust。
 uv 安装目录里的真实 CPython（`%APPDATA%\uv\python` 或 `%LOCALAPPDATA%\uv\python` 下的 `python.exe`）可以用。
 `py -3` 不作为入口，避免它再转到被拦的跳板。
 

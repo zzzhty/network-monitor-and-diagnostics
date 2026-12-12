@@ -2,9 +2,10 @@
 //!
 //! The store, probes, and cycle live here. Egress auto-evaluation and an
 //! enabled macOS readonly collect stay in Python, one short process per call.
-//! Socket probes spawn the absolute interpreter found on PATH, then the probe
-//! runner replaces PATH. HTTP probes still spawn curl. Those children are not
-//! the serving process.
+//! Socket probes spawn an absolute interpreter, then the probe runner replaces
+//! PATH. On Windows that interpreter is the same `NMD_PYTHON` choice as
+//! delegation, not the first `python` on PATH. HTTP probes still spawn curl.
+//! Those children are not the serving process.
 
 use crate::bridge::{self, BridgeError};
 use crate::capabilities::host_platform;
@@ -16,6 +17,9 @@ use crate::runner;
 use crate::snapshot::{self, CollectorGuard};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
+use std::ffi::OsStr;
+#[cfg(any(windows, test))]
+use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -582,6 +586,18 @@ fn one_probe(config: &Json, probe: &Json, stop: &AtomicBool) -> Result<Json, Fai
     let timeout_text = number_text(&timeout);
     let timeout_seconds = as_f64(&timeout).unwrap_or(5.0);
     let argv = probe_argv(probe, kind, &timeout_text)?;
+    if argv.first().is_some_and(|program| program.is_empty()) {
+        return Ok(probe_json(
+            id,
+            kind,
+            path,
+            "unknown",
+            Json::String("tool_missing".into()),
+            Json::Object(Vec::new()),
+            snapshot::now_unix(),
+            None,
+        ));
+    }
     let captured = runner::run(&argv, timeout_seconds + 0.5);
     let observed = snapshot::now_unix();
     let mut status = "unknown";
@@ -865,17 +881,96 @@ fn python_name() -> &'static str {
     }
 }
 
-/// Absolute interpreter from the collector's PATH. `runner` then installs
+/// Absolute interpreter the socket probe will exec. `runner` then installs
 /// `/usr/bin:/bin` (or `System32` on Windows), so a bare `python3` would miss
 /// an interpreter that lives outside that replacement PATH. The Python
 /// collector passed `sys.executable`, which is already absolute.
+///
+/// On Windows the choice is `NMD_PYTHON` when that path is acceptable. Safe
+/// mode with no acceptable interpreter does not search PATH: the first hit
+/// can be a uv launcher, and `Find-NmdPython` may have found Python only
+/// outside PATH.
 fn probe_interpreter() -> String {
-    interpreter_from_path(python_name(), std::env::var_os("PATH").as_deref())
-        .and_then(|path| path.to_str().map(str::to_string))
-        .unwrap_or_else(|| python_name().to_string())
+    resolve_probe_interpreter(current_probe_choice(), std::env::var_os("PATH").as_deref())
 }
 
-fn interpreter_from_path(name: &str, path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+enum ProbeChoice {
+    Path,
+    #[cfg(any(windows, test))]
+    Exact(OsString),
+    #[cfg(any(windows, test))]
+    Refuse,
+}
+
+fn current_probe_choice() -> ProbeChoice {
+    #[cfg(windows)]
+    {
+        probe_choice_from(crate::dispatch::current_windows_python_choice())
+    }
+    #[cfg(not(windows))]
+    {
+        ProbeChoice::Path
+    }
+}
+
+#[cfg(any(windows, test))]
+fn probe_choice_from(choice: crate::dispatch::WindowsPythonChoice) -> ProbeChoice {
+    match choice {
+        crate::dispatch::WindowsPythonChoice::Selected(path) => ProbeChoice::Exact(path),
+        crate::dispatch::WindowsPythonChoice::Refuse => ProbeChoice::Refuse,
+        crate::dispatch::WindowsPythonChoice::Default => ProbeChoice::Path,
+    }
+}
+
+fn resolve_probe_interpreter(choice: ProbeChoice, path: Option<&OsStr>) -> String {
+    match choice {
+        #[cfg(any(windows, test))]
+        ProbeChoice::Exact(program) => program.to_str().unwrap_or("").to_string(),
+        #[cfg(any(windows, test))]
+        ProbeChoice::Refuse => String::new(),
+        ProbeChoice::Path => {
+            let found = interpreter_from_path(python_name(), path)
+                .and_then(|found| found.to_str().map(str::to_string));
+            // A bare name would be resolved after the runner replaces PATH.
+            // On Windows that must not be the blocked shim the scan just skipped.
+            #[cfg(windows)]
+            {
+                found.unwrap_or_default()
+            }
+            #[cfg(not(windows))]
+            {
+                found.unwrap_or_else(|| python_name().to_string())
+            }
+        }
+    }
+}
+
+fn interpreter_from_path(name: &str, path: Option<&OsStr>) -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_interpreter_on_path(name, path)
+    }
+    #[cfg(not(windows))]
+    {
+        interpreter_from_path_filtered(name, path, false)
+    }
+}
+
+/// PATH lookup that skips Smart App Control launchers. Windows probe and
+/// bridge fallbacks both use this, including when safe mode is off.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_interpreter_on_path(
+    name: &str,
+    path: Option<&OsStr>,
+) -> Option<std::path::PathBuf> {
+    interpreter_from_path_filtered(name, path, true)
+}
+
+fn interpreter_from_path_filtered(
+    name: &str,
+    path: Option<&OsStr>,
+    skip_blocked: bool,
+) -> Option<std::path::PathBuf> {
     if name.is_empty() || name.contains('/') || name.contains('\\') {
         return None;
     }
@@ -887,12 +982,27 @@ fn interpreter_from_path(name: &str, path: Option<&std::ffi::OsStr>) -> Option<s
             dir
         };
         for candidate in interpreter_candidates(&dir, name) {
-            if is_runnable(&candidate) {
+            if is_runnable(&candidate) && candidate_allowed(&candidate, skip_blocked) {
                 return absolute_program(candidate);
             }
         }
     }
     None
+}
+
+fn candidate_allowed(path: &Path, skip_blocked: bool) -> bool {
+    if !skip_blocked {
+        return true;
+    }
+    #[cfg(any(windows, test))]
+    {
+        crate::dispatch::blocked_python_reason(path.as_os_str()).is_none()
+    }
+    #[cfg(not(any(windows, test)))]
+    {
+        let _ = path;
+        true
+    }
 }
 
 fn interpreter_candidates(dir: &Path, name: &str) -> Vec<std::path::PathBuf> {
@@ -1161,5 +1271,153 @@ mod tests {
         }
         assert_eq!(argv[1], "-I");
         assert_eq!(argv[4], "dns");
+    }
+
+    #[test]
+    fn socket_probe_prefers_the_selected_interpreter_over_path() {
+        let outside = scratch("path-python");
+        let chosen = scratch("selected-python");
+        let filename = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python3"
+        };
+        let _ = place(&outside, filename, true);
+        let exact = place(&chosen, filename, true);
+        let path = std::env::join_paths([&outside]).unwrap();
+        let found = super::resolve_probe_interpreter(
+            super::ProbeChoice::Exact(exact.as_os_str().to_os_string()),
+            Some(path.as_os_str()),
+        );
+        assert_eq!(found, exact.to_str().unwrap());
+        let refused =
+            super::resolve_probe_interpreter(super::ProbeChoice::Refuse, Some(path.as_os_str()));
+        assert!(refused.is_empty(), "{refused}");
+        let _ = std::fs::remove_dir_all(outside);
+        let _ = std::fs::remove_dir_all(chosen);
+    }
+
+    #[test]
+    fn socket_probe_honors_nmd_python_and_refuses_an_unsafe_fallback() {
+        use std::ffi::OsStr;
+        let outside = scratch("nmd-python-path");
+        let filename = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python3"
+        };
+        let on_path = place(&outside, filename, true);
+        let path = std::env::join_paths([&outside]).unwrap();
+        let selected = super::probe_choice_from(crate::dispatch::windows_python_choice(
+            Some(OsStr::new(r"D:\Python\python.exe")),
+            true,
+        ));
+        assert_eq!(
+            super::resolve_probe_interpreter(selected, Some(path.as_os_str())),
+            r"D:\Python\python.exe"
+        );
+        for (configured, require_safe) in [
+            (None, true),
+            (Some(OsStr::new(r"C:\Users\a\.local\bin\python.exe")), true),
+            (
+                Some(OsStr::new(
+                    r"C:\Users\a\AppData\Local\Microsoft\WindowsApps\python.exe",
+                )),
+                false,
+            ),
+            (Some(OsStr::new("python.exe")), false),
+        ] {
+            let choice = super::probe_choice_from(crate::dispatch::windows_python_choice(
+                configured,
+                require_safe,
+            ));
+            let found = super::resolve_probe_interpreter(choice, Some(path.as_os_str()));
+            assert!(found.is_empty(), "{found}");
+        }
+        let default = super::probe_choice_from(crate::dispatch::windows_python_choice(None, false));
+        let found = super::resolve_probe_interpreter(default, Some(path.as_os_str()));
+        assert_eq!(
+            Path::new(&found).canonicalize().unwrap(),
+            on_path.canonicalize().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interpreter_from_path_skips_blocked_launchers() {
+        let blocked = scratch("win-blocked");
+        let local_bin = blocked.join(".local").join("bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let usable = scratch("win-usable");
+        let _ = place(&local_bin, "python.exe", true);
+        let program = place(&usable, "python.exe", true);
+        let path = std::env::join_paths([&local_bin, &usable]).unwrap();
+        let found = super::interpreter_from_path("python", Some(path.as_os_str()))
+            .expect("unblocked python");
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            program.canonicalize().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(blocked);
+        let _ = std::fs::remove_dir_all(usable);
+    }
+
+    #[test]
+    fn socket_probe_skips_a_blocked_launcher_ahead_of_a_usable_interpreter() {
+        let blocked = scratch("blocked-launch");
+        let local_bin = blocked.join(".local").join("bin");
+        let windows_apps = blocked.join("Microsoft").join("WindowsApps");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&windows_apps).unwrap();
+        let usable = scratch("usable-launch");
+        let filename = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python"
+        };
+        let _ = place(&windows_apps, filename, true);
+        let _ = place(&local_bin, filename, true);
+        let program = place(&usable, filename, true);
+        let path = std::env::join_paths([&windows_apps, &local_bin, &usable]).unwrap();
+        let found = super::windows_interpreter_on_path("python", Some(path.as_os_str()))
+            .expect("later interpreter");
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            program.canonicalize().unwrap()
+        );
+        let unfiltered =
+            super::interpreter_from_path_filtered("python", Some(path.as_os_str()), false).unwrap();
+        assert_ne!(
+            unfiltered.canonicalize().unwrap(),
+            program.canonicalize().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(blocked);
+        let _ = std::fs::remove_dir_all(usable);
+    }
+
+    #[test]
+    fn socket_probe_skips_a_uv_venv_scripts_interpreter() {
+        let root = scratch("uv-probe");
+        let scripts = root.join("Scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(root.join("pyvenv.cfg"), "uv = 1\n").unwrap();
+        let usable = scratch("uv-probe-usable");
+        let filename = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python"
+        };
+        let _ = place(&scripts, filename, true);
+        let program = place(&usable, filename, true);
+        let path = std::env::join_paths([&scripts, &usable]).unwrap();
+        let found = super::windows_interpreter_on_path("python", Some(path.as_os_str()))
+            .expect("interpreter after the uv venv");
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            program.canonicalize().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(usable);
     }
 }

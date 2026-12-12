@@ -1,8 +1,12 @@
 //! One-shot `python3 -c` calls for the pieces phase 3 does not reimplement:
 //! egress source control, dashboard apply, and an enabled macOS readonly collect.
 //! The payload is stdin JSON. The long-running process stays the nmd binary.
+//! On Windows the interpreter is the same `NMD_PYTHON` choice as delegation.
+//! A missing or blocked interpreter is unavailable. It is not a PATH search
+//! that can start a uv launcher Smart App Control blocks.
 
 use crate::jsonutil::{dumps, object_get, parse_json, Json};
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -162,26 +166,18 @@ except Exception as exc:
 
 pub fn call(scripts: &Path, op: &str, payload: &Json) -> Result<Json, BridgeError> {
     let body = dumps(payload, None).map_err(|()| BridgeError::Unavailable)?;
-    let mut launch = launch(scripts, op);
-    let mut child = match launch.spawn() {
+    let Some(program) = bridge_program() else {
+        return Err(BridgeError::Unavailable);
+    };
+    let mut child = match spawn_bridge(&program, scripts, op) {
         Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(retry) = alternate_python() {
-                let mut command = Command::new(retry);
-                command
-                    .arg("-c")
-                    .arg(BRIDGE)
-                    .arg(scripts)
-                    .arg(op)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
-                match command.spawn() {
-                    Ok(child) => child,
-                    Err(_) => return Err(BridgeError::Unavailable),
-                }
-            } else {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && may_retry_alternate(&program) => {
+            let Some(retry) = alternate_python() else {
                 return Err(BridgeError::Unavailable);
+            };
+            match spawn_bridge(OsStr::new(retry), scripts, op) {
+                Ok(child) => child,
+                Err(_) => return Err(BridgeError::Unavailable),
             }
         }
         Err(_) => return Err(BridgeError::Unavailable),
@@ -203,18 +199,58 @@ pub fn call(scripts: &Path, op: &str, payload: &Json) -> Result<Json, BridgeErro
     Err(BridgeError::Unavailable)
 }
 
-fn launch(scripts: &Path, op: &str) -> Command {
-    let mut command = Command::new(primary_python());
-    command
+fn spawn_bridge(program: &OsStr, scripts: &Path, op: &str) -> std::io::Result<std::process::Child> {
+    Command::new(program)
         .arg("-c")
         .arg(BRIDGE)
         .arg(scripts)
         .arg(op)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let _ = scripts;
-    command
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+fn bridge_program() -> Option<OsString> {
+    #[cfg(windows)]
+    {
+        bridge_program_for(
+            crate::dispatch::current_windows_python_choice(),
+            std::env::var_os("PATH").as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        Some(OsString::from(primary_python()))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn bridge_program_for(
+    choice: crate::dispatch::WindowsPythonChoice,
+    path: Option<&OsStr>,
+) -> Option<OsString> {
+    match choice {
+        crate::dispatch::WindowsPythonChoice::Selected(program) => Some(program),
+        crate::dispatch::WindowsPythonChoice::Refuse => None,
+        crate::dispatch::WindowsPythonChoice::Default => bridge_from_path(path),
+    }
+}
+
+/// `python`, then `python3`, skipping Smart App Control launchers. An absolute
+/// path so `Command` does not search PATH again and hit the shim we skipped.
+#[cfg(any(windows, test))]
+fn bridge_from_path(path: Option<&OsStr>) -> Option<OsString> {
+    for name in ["python", "python3"] {
+        if let Some(found) = crate::collect::windows_interpreter_on_path(name, path) {
+            return Some(found.into_os_string());
+        }
+    }
+    None
+}
+
+fn may_retry_alternate(program: &OsStr) -> bool {
+    program == OsStr::new(primary_python())
 }
 
 fn primary_python() -> &'static str {
@@ -278,5 +314,86 @@ def apply_from_dashboard(root, node):
         );
         assert_eq!(object_get(&value, "applied"), Some(&Json::Bool(true)));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bridge_honors_nmd_python_and_skips_blocked_path_fallbacks() {
+        use std::ffi::OsStr;
+        let root = std::env::temp_dir().join(format!(
+            "nmd-bridge-py-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let windows_apps = root.join("Microsoft").join("WindowsApps");
+        let local_bin = root.join(".local").join("bin");
+        let uv_scripts = root.join("venv").join("Scripts");
+        let good_dir = root.join("Python");
+        std::fs::create_dir_all(&windows_apps).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&uv_scripts).unwrap();
+        std::fs::create_dir_all(&good_dir).unwrap();
+        std::fs::write(root.join("venv").join("pyvenv.cfg"), "uv = 1\n").unwrap();
+        let filename = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python"
+        };
+        for dir in [&windows_apps, &local_bin, &uv_scripts, &good_dir] {
+            let path = dir.join(filename);
+            std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let good = good_dir.join(filename);
+        let path =
+            std::env::join_paths([&windows_apps, &local_bin, &uv_scripts, &good_dir]).unwrap();
+        let selected = super::bridge_program_for(
+            crate::dispatch::windows_python_choice(Some(OsStr::new(r"C:\Python\python.exe")), true),
+            Some(path.as_os_str()),
+        )
+        .expect("NMD_PYTHON");
+        assert_eq!(selected, OsStr::new(r"C:\Python\python.exe"));
+        assert!(!super::may_retry_alternate(&selected));
+        assert!(super::bridge_program_for(
+            crate::dispatch::windows_python_choice(None, true),
+            Some(path.as_os_str()),
+        )
+        .is_none());
+        assert!(super::bridge_program_for(
+            crate::dispatch::windows_python_choice(
+                Some(OsStr::new(r"C:\Users\a\.local\bin\python.exe")),
+                true,
+            ),
+            Some(path.as_os_str()),
+        )
+        .is_none());
+        assert!(super::bridge_program_for(
+            crate::dispatch::windows_python_choice(Some(OsStr::new("python.exe")), false),
+            Some(path.as_os_str()),
+        )
+        .is_none());
+        let found = super::bridge_program_for(
+            crate::dispatch::windows_python_choice(None, false),
+            Some(path.as_os_str()),
+        )
+        .expect("unblocked interpreter");
+        assert_eq!(
+            std::fs::canonicalize(&found).unwrap(),
+            std::fs::canonicalize(&good).unwrap()
+        );
+        assert!(!super::may_retry_alternate(&found));
+        let blocked_only = std::env::join_paths([&windows_apps, &local_bin, &uv_scripts]).unwrap();
+        assert!(super::bridge_program_for(
+            crate::dispatch::windows_python_choice(None, false),
+            Some(blocked_only.as_os_str()),
+        )
+        .is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

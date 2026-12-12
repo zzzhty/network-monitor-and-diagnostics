@@ -1,7 +1,9 @@
 //! Stdout and stderr the way CPython's text-mode `print` writes them.
 //!
-//! Unix keeps LF. Windows text mode turns each LF into CRLF, which is what
-//! `nmd.ps1` runs today. Management failures are exit 1 and start with `ERROR: `.
+//! Unix keeps LF. Windows text mode used to turn each LF into CRLF when
+//! `nmd.ps1` ran Python. Phase 6 launches `nmd.exe` from that script, and
+//! this binary still writes CRLF on Windows so those bytes stay the same.
+//! Management failures are exit 1 and start with `ERROR: `.
 
 use std::io::{self, Write};
 use std::path::Path;
