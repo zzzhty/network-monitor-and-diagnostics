@@ -555,6 +555,8 @@ fn read_allowed(argv: &[String]) -> bool {
     )
 }
 
+const COMMAND_OUTPUT_LIMIT: usize = 1024 * 1024;
+
 fn bounded(argv: &[String]) -> Result<(i32, String), super::trust::TakeoverError> {
     if argv.is_empty() || is_checkout_build(Path::new(&argv[0])) {
         return Err(super::trust::TakeoverError::new("checkout_binary_refused"));
@@ -570,23 +572,59 @@ fn bounded(argv: &[String]) -> Result<(i32, String), super::trust::TakeoverError
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|_| super::trust::TakeoverError::new("tool_missing"))?;
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || read_capped(stdout, COMMAND_OUTPUT_LIMIT));
     let started = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = stdout.read_to_string(&mut out);
-                }
-                return Ok((status.code().unwrap_or(1), out));
-            }
+            Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() > Duration::from_secs(10) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
                 return Err(super::trust::TakeoverError::new("timeout"));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => return Err(super::trust::TakeoverError::new("tool_missing")),
+            Err(_) => {
+                let _ = reader.join();
+                return Err(super::trust::TakeoverError::new("tool_missing"));
+            }
         }
+    };
+    let bytes = reader
+        .join()
+        .map_err(|_| super::trust::TakeoverError::new("tool_missing"))?;
+    let bytes = bytes.map_err(|_| super::trust::TakeoverError::new("output_too_large"))?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| super::trust::TakeoverError::new("invalid_text"))?;
+    Ok((status.code().unwrap_or(1), text))
+}
+
+fn read_capped(pipe: Option<impl Read>, limit: usize) -> Result<Vec<u8>, ()> {
+    let Some(mut pipe) = pipe else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut overflow = false;
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > limit {
+                    overflow = true;
+                } else {
+                    out.extend_from_slice(&buf[..n]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if overflow {
+        Err(())
+    } else {
+        Ok(out)
     }
 }
 
@@ -641,6 +679,100 @@ fn emit_report(report: &RollbackReport) {
     }
 }
 
+fn collector_can_lock(path: &Path) -> bool {
+    if !path.exists() {
+        return true;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let kind = meta.file_type();
+    if kind.is_symlink() || !kind.is_dir() {
+        return false;
+    }
+    current_euid() == Some(meta.uid()) && meta.mode() & 0o077 == 0
+}
+
+fn collector_state_dir(preferred: &Path) -> Result<PathBuf, &'static str> {
+    if collector_can_lock(preferred) {
+        return Ok(preferred.to_path_buf());
+    }
+    let name = preferred
+        .file_name()
+        .and_then(|part| part.to_str())
+        .unwrap_or("nmd");
+    let sibling = preferred
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .join(format!("{name}-user"));
+    if preferred.exists() && sibling.exists() && !collector_can_lock(&sibling) {
+        return Err("collector_state_unusable");
+    }
+    Ok(sibling)
+}
+
+fn note_mtime(
+    previous: &mut Option<std::time::SystemTime>,
+    observed: Option<std::time::SystemTime>,
+) -> bool {
+    if *previous == observed {
+        return false;
+    }
+    *previous = observed;
+    true
+}
+
+fn supervise_collector(
+    monitor: PathBuf,
+    state: PathBuf,
+    scripts: PathBuf,
+    stop: &'static AtomicBool,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut seen = None;
+        let mut worker: Option<(std::sync::Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let observed = fs::metadata(&monitor).and_then(|meta| meta.modified()).ok();
+            if note_mtime(&mut seen, observed) && !is_checkout_build(&monitor) {
+                if let Some((flag, handle)) = worker.take() {
+                    flag.store(true, Ordering::SeqCst);
+                    let _ = handle.join();
+                }
+                if let Ok(loaded) = crate::configcheck::load_normalized(&monitor) {
+                    let flag = std::sync::Arc::new(AtomicBool::new(false));
+                    let collect_stop = std::sync::Arc::clone(&flag);
+                    let collect_state = state.clone();
+                    let collect_scripts = scripts.clone();
+                    let handle = std::thread::spawn(move || {
+                        let _ = crate::collect::collect(
+                            &loaded,
+                            &collect_state,
+                            false,
+                            None,
+                            &collect_scripts,
+                            &collect_stop,
+                        );
+                    });
+                    worker = Some((flag, handle));
+                }
+            }
+            for _ in 0..15 {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        if let Some((flag, handle)) = worker {
+            flag.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+        }
+    })
+}
+
 fn run_user(config: &Path, home: &Path) -> i32 {
     if is_checkout_build(home) || !home.is_absolute() {
         return error_line("checkout_binary_refused");
@@ -676,29 +808,22 @@ fn run_user(config: &Path, home: &Path) -> i32 {
     if is_checkout_build(&state) {
         return error_line("checkout_binary_refused");
     }
+    let Ok(state) = collector_state_dir(&state) else {
+        return error_line("collector_state_unusable");
+    };
     let monitor = crate::managed::read_setting(home, "configDir")
         .ok()
         .map(|dir| PathBuf::from(dir.trim()).join("monitor.json"));
-    let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
-    if let Some(monitor_path) = monitor.clone() {
-        if !is_checkout_build(&monitor_path) {
-            if let Ok(loaded) = crate::configcheck::load_normalized(&monitor_path) {
-                let scripts = home.join("scripts");
-                let collect_state = state.clone();
-                std::thread::spawn(move || {
-                    let _ = crate::collect::collect(
-                        &loaded,
-                        &collect_state,
-                        false,
-                        None,
-                        &scripts,
-                        stop,
-                    );
-                });
-            }
-        }
+    STOP.store(false, Ordering::SeqCst);
+    unsafe {
+        let handler = on_signal as *const () as usize;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
     }
-    let panel = crate::panel::Panel::new(
+    let collector = monitor.clone().map(|monitor_path| {
+        supervise_collector(monitor_path, state.clone(), home.join("scripts"), &STOP)
+    });
+    let mut panel = crate::panel::Panel::new(
         state,
         None,
         monitor,
@@ -706,10 +831,16 @@ fn run_user(config: &Path, home: &Path) -> i32 {
         home.join("scripts"),
         home.join("web"),
     );
-    match crate::panel::serve(panel, port as u16, stop) {
+    panel = panel.with_daemon(PathBuf::from(SOCKET_PATH), config.to_path_buf());
+    let code = match crate::panel::serve(panel, port as u16, &STOP) {
         Ok(()) => 0,
         Err(err) => err.render(),
+    };
+    STOP.store(true, Ordering::SeqCst);
+    if let Some(collector) = collector {
+        let _ = collector.join();
     }
+    code
 }
 
 #[cfg(test)]
@@ -732,5 +863,178 @@ mod tests {
     fn the_installed_path_does_not_fall_through_when_it_is_not_root_owned() {
         let code = dispatch_installed(Path::new("/Library/Application Support/nmd/nmd"), &[]);
         assert!(code.is_some());
+    }
+
+    #[test]
+    fn a_large_stdout_is_read_while_the_child_is_still_running() {
+        let (code, text) = bounded(&[
+            "/usr/bin/python3".into(),
+            "-c".into(),
+            "import sys; sys.stdout.write('a'*200000)".into(),
+        ])
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(text.len(), 200_000);
+    }
+
+    #[test]
+    fn a_group_writable_takeover_directory_uses_the_user_sibling() {
+        let root = private_dir("collector");
+        let preferred = root.join("state");
+        fs::create_dir(&preferred).unwrap();
+        let mut mode = fs::metadata(&preferred).unwrap().permissions();
+        mode.set_mode(0o770);
+        fs::set_permissions(&preferred, mode).unwrap();
+        let chosen = collector_state_dir(&preferred).unwrap();
+        assert_eq!(chosen, root.join("state-user"));
+        let file = root.join("not-dir");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            collector_state_dir(&file).unwrap(),
+            root.join("not-dir-user")
+        );
+        fs::create_dir(&chosen).unwrap();
+        let mut sibling_mode = fs::metadata(&chosen).unwrap().permissions();
+        sibling_mode.set_mode(0o770);
+        fs::set_permissions(&chosen, sibling_mode).unwrap();
+        assert_eq!(
+            collector_state_dir(&preferred).unwrap_err(),
+            "collector_state_unusable"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_mtime_changes_restart_collection() {
+        let mut seen = None;
+        assert!(!note_mtime(&mut seen, None));
+        let stamp = std::time::SystemTime::UNIX_EPOCH;
+        assert!(note_mtime(&mut seen, Some(stamp)));
+        assert!(!note_mtime(&mut seen, Some(stamp)));
+        assert!(note_mtime(&mut seen, None));
+    }
+
+    #[test]
+    fn the_installed_dashboard_talks_to_the_daemon_socket() {
+        let root = private_dir("dash");
+        let sock = root.join("daemon.sock");
+        let config = root.join("daemon.json");
+        fs::write(
+            &config,
+            r#"{"schema_version":1,"dashboard":{"port":8765},"takeover":{"inputs":{"proxy_name":"VPS","server":"203.0.113.20","port":1080},"profile":null,"on_boot":false,"check_interval_seconds":20,"critical_failures":3,"mihomo_path":null,"state_dir":null}}"#,
+        )
+        .unwrap();
+        let mut file_mode = fs::metadata(&config).unwrap().permissions();
+        file_mode.set_mode(0o600);
+        fs::set_permissions(&config, file_mode).unwrap();
+        let before = fs::read(&config).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let listen_stop = std::sync::Arc::clone(&stop);
+        let incoming = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        incoming.set_nonblocking(true).unwrap();
+        let listener = std::thread::spawn(move || {
+            while !listen_stop.load(Ordering::SeqCst) {
+                match incoming.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 512];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let text = String::from_utf8_lossy(&buf[..n]);
+                        let reply = if text.contains("takeover.stop") {
+                            "{\"result\": \"not_active\", \"reason\": \"manual_stop\"}\n"
+                        } else {
+                            "{\"schema_version\": 1, \"takeover_active\": false, \"phase\": \"direct\", \"on_boot\": false}\n"
+                        };
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let panel = crate::panel::Panel::new(
+            root.join("missing"),
+            None,
+            None,
+            None,
+            repo.join("scripts"),
+            repo.join("web"),
+        )
+        .with_daemon(sock, config.clone());
+        let running = crate::panel::spawn(panel, 0).unwrap();
+        let (status, caps) = http(running.port, "GET", "/api/capabilities", None);
+        assert_eq!(status, 200, "{caps}");
+        assert!(caps.contains("\"daemon\": true"), "{caps}");
+        let (status, body) = http(running.port, "GET", "/api/daemon/status", None);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"phase\": \"direct\""), "{body}");
+        let (status, body) = http(
+            running.port,
+            "POST",
+            "/api/daemon/takeover/stop",
+            Some("{}"),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("stop_requested"), "{body}");
+        let (status, body) = http(running.port, "GET", "/api/daemon/exits", None);
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains("tailscale_missing") || body.contains("availability"),
+            "{body}"
+        );
+        let (status, body) = http(
+            running.port,
+            "POST",
+            "/api/daemon/takeover/exit",
+            Some("{\"server\":\"8.8.8.8\",\"port\":1080}"),
+        );
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(fs::read(&config).unwrap(), before);
+        drop(running);
+        stop.store(true, Ordering::SeqCst);
+        let _ = listener.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn private_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nmd-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&dir, perms).unwrap();
+        dir
+    }
+
+    fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+        use std::io::Write;
+        use std::net::TcpStream;
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let payload = body.unwrap_or("");
+        let headers = if body.is_some() {
+            format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            )
+        } else {
+            String::new()
+        };
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}Connection: close\r\n\r\n{payload}"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let (head, response) = text.split_once("\r\n\r\n").unwrap();
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, response.to_string())
     }
 }

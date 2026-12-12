@@ -91,7 +91,7 @@ Windows 的 `nmd.ps1` 不改。VPS 的 shell `nmd` 不改。桌面壳不改。
 
 阶段 5 本变更切换新安装的 plist，并保留 Python。已安装二进制只在它自己的路径是 `/Library/Application Support/nmd/nmd`、且属主为 root、不是符号链接、组和他人不可写时走原生路径。检出里的 `target/debug` 或 `target/release` 仍委托 Python；root 不执行那份文件，安装时只把它复制到已安装路径。`supervise` 和 `run-user` 留在这个进程里，这样 launchd 看到的参数和 plist 一致。非 root 的提权是 `exec` `/usr/bin/sudo -- <可信解释器> <脚本>`，不留下一个跳过 Python 回滚的 Rust 父进程。
 
-已安装 supervisor 不开始新的接管。`takeover.start` 在 `direct` 阶段返回 `prepare_unavailable`，不清除 exit node。`active`、`starting`、`needs_rollback` 先走这份二进制里的回滚，回滚不是 `rollback_restored` 就留在 `needs_rollback`，并拒绝下一次 `takeover.start`。198.18 还在则 `rollback_blocked_dirty_dns`，不改 exit node。全局解析器集合对不上则 `rollback_incomplete`。`guarantees_restore_if_watchdog_dies` 和 `guarantees_restore_if_watchdog_and_sampler_die` 仍是 false。这份回滚不凭 pid 向 mihomo 发信号。完整的切网顺序仍是 `sudo nmd macos takeover`：shell 在 euid 0 时不执行检出产物，所以这条仍进入 Python。Rust 回滚若不能把网络装回去，文档里的操作步骤仍是 `sudo nmd macos rollback`。Python 至少再留一个发布周期，这个变更不删除它，也不改 `nmd.ps1`。
+已安装的用户 LaunchAgent 仍用可写的 `<state>-user` 兄弟目录采集，`monitor.json` 的修改时间变化后重启采集，并把守护状态、停止和出口保存接到同一条 UNIX 套接字和仍在树上的 Python 校验。已安装 supervisor 不开始新的接管。`takeover.start` 在 `direct` 阶段返回 `prepare_unavailable`，不清除 exit node。`active`、`starting`、`needs_rollback` 先走这份二进制里的回滚，回滚不是 `rollback_restored` 就留在 `needs_rollback`，并拒绝下一次 `takeover.start`。198.18 还在则 `rollback_blocked_dirty_dns`，不改 exit node。全局解析器集合对不上则 `rollback_incomplete`。`guarantees_restore_if_watchdog_dies` 和 `guarantees_restore_if_watchdog_and_sampler_die` 仍是 false。这份回滚不凭 pid 向 mihomo 发信号。完整的切网顺序仍是 `sudo nmd macos takeover`：shell 在 euid 0 时不执行检出产物，所以这条仍进入 Python。Rust 回滚若不能把网络装回去，文档里的操作步骤仍是 `sudo nmd macos rollback`。Python 至少再留一个发布周期，这个变更不删除它，也不改 `nmd.ps1`。
 
 睡眠唤醒和同秒重复回退仍未核实。单元测试里的第二次回退不是真机上的同秒竞态。
 
