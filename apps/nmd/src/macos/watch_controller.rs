@@ -222,6 +222,8 @@ while os.read(0,1):
                 assert!(temp.0.join("ready-witness").is_file());
                 let saved = temp.journal();
                 assert!(saved.contains(r#""mutation_eligible": true"#));
+                let pin = fs::read_to_string(temp.0.join("rollback-pin.json")).unwrap();
+                assert!(pin.contains(PIN));
                 17
             },
         )
@@ -247,6 +249,7 @@ while os.read(0,1):
         );
         assert_eq!(result.err(), Some("watch_not_ready"));
         assert!(a.journal().contains("start_abandoned"));
+        assert!(!a.0.join("rollback-pin.json").exists());
         assert!(a.journal().contains(r#""phase": "direct""#));
 
         let b = Temp::new();

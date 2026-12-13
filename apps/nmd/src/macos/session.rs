@@ -216,6 +216,16 @@ pub(super) fn commit_start<T>(
         _ => return Err("watch_deadline_expired"),
     }
     confirm_watch()?;
+    // Keep manual Python rollback pointed to the same verified material.
+    // A controller that never became ready never replaces the existing pin.
+    let pin = Json::object([
+        ("schema_version", Json::Int(1)),
+        ("snapshot", Json::String(snapshot.to_owned())),
+    ]);
+    let pin = dumps(&pin, Some(2)).map_err(|_| "invalid_start_snapshot")?;
+    write_session(state, &state.join("rollback-pin.json"), &pin)
+        .map_err(|_| "rollback_pin_write_failed")?;
+
     let Json::Object(pairs) = &mut doc else {
         return Err("daemon_session_invalid");
     };
