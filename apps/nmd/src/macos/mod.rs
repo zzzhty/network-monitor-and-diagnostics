@@ -24,6 +24,8 @@ mod plist;
 #[cfg(unix)]
 mod rollback;
 #[cfg(unix)]
+mod session;
+#[cfg(unix)]
 mod trust;
 
 pub fn try_execute(args: &[std::ffi::OsString]) -> Option<i32> {

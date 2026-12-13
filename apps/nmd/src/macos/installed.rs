@@ -22,7 +22,7 @@ use std::os::unix::process::CommandExt;
 use crate::jsonutil::{dumps, object_get, parse_json, Json};
 use crate::output::{current_euid, error_line};
 
-use super::phase::{recoverable, Supervisor, PHASE_DIRECT};
+use super::phase::Supervisor;
 use super::plist::{
     is_checkout_build, is_installed_daemon_path, launch_verdict, BinaryMeta, DirMeta, SOCKET_PATH,
 };
@@ -208,53 +208,21 @@ fn supervise(config: &Path, state: &Path, home: &Path) -> i32 {
     if is_checkout_build(home) {
         return error_line("checkout_binary_refused");
     }
-    let phase = recover(state);
-    let supervisor = Mutex::new(Supervisor::new(&phase));
-    serve_socket(config, state, &supervisor)
-}
-
-fn recover(state: &Path) -> String {
-    let path = state.join("daemon-session.json");
-    let Ok(text) = fs::read_to_string(&path) else {
-        return PHASE_DIRECT.to_string();
-    };
-    let Ok(document) = parse_json(&text, false) else {
-        return PHASE_DIRECT.to_string();
-    };
-    let saved = object_get(&document, "phase")
-        .and_then(Json::as_str)
-        .unwrap_or(PHASE_DIRECT);
-    if !recoverable(saved) {
-        return saved.to_string();
-    }
-    let mut host = ShellHost::new();
-    let tailscale = first_tailscale();
-    let restored = match rollback(state, &mut host, &tailscale) {
-        Ok(report) => report.result == "rollback_restored",
-        Err(_) => false,
-    };
-    let phase = if restored {
-        "rolled_back"
-    } else {
-        "needs_rollback"
-    };
-    write_phase(&path, &document, phase);
-    phase.to_string()
-}
-
-fn write_phase(path: &Path, document: &Json, phase: &str) {
-    let Json::Object(pairs) = document else {
-        return;
-    };
-    let mut pairs = pairs.clone();
-    if let Some((_, slot)) = pairs.iter_mut().find(|(key, _)| key == "phase") {
-        *slot = Json::String(phase.to_string());
-    } else {
-        pairs.push(("phase".into(), Json::String(phase.to_string())));
-    }
-    let sorted = crate::jsonutil::sort_keys(&Json::Object(pairs));
-    if let Ok(text) = dumps(&sorted, Some(2)) {
-        let _ = fs::write(path, format!("{text}\n"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MAX, |elapsed| {
+            elapsed.as_secs().try_into().unwrap_or(i64::MAX)
+        });
+    let recovery = super::session::recover(state, now, 0, || {
+        let mut host = ShellHost::new();
+        match rollback(state, &mut host, &first_tailscale()) {
+            Ok(report) => report.result,
+            Err(err) => format!("rollback_error:{}", err.code),
+        }
+    });
+    match recovery {
+        Ok(supervisor) => serve_socket(config, state, &Mutex::new(supervisor)),
+        Err(error) => error_line(error),
     }
 }
 
