@@ -70,7 +70,19 @@ pub(super) fn stop_owned_mihomo(state: &Path, host: &mut dyn Host) -> &'static s
         return "owner_unconfirmed";
     }
     let recorded = normalized(&format!("0 {lstart} {args}"));
-    if normalized(&live) != recorded {
+    let launcher = object_get(&owner, "watch_ticket")
+        .and_then(Json::as_str)
+        .and_then(|ticket| super::mihomo::launcher_argv(state, ticket, mihomo).ok())
+        .map(|argv| normalized(&argv.join(" ")))
+        .filter(|expected| {
+            object_get(&owner, "launcher_args").and_then(Json::as_str) == Some(expected.as_str())
+        })
+        .map(|args| normalized(&format!("0 {lstart} {args}")));
+    let matches_owner = |text: &str| {
+        let row = normalized(text);
+        row == recorded || launcher.as_ref().is_some_and(|command| command == &row)
+    };
+    if !matches_owner(&live) {
         // A reused PID is not the previous owner. No signal is safe here.
         return "owner_identity_mismatch";
     }
@@ -78,7 +90,7 @@ pub(super) fn stop_owned_mihomo(state: &Path, host: &mut dyn Host) -> &'static s
     // and process-group leader. Never signal a PID reassigned during polling.
     match probe(host) {
         Ok(None) => return "owner_not_running",
-        Ok(Some(text)) if normalized(&text) == recorded => {}
+        Ok(Some(text)) if matches_owner(&text) => {}
         Ok(Some(_)) => return "owner_identity_mismatch",
         Err(error) => return error,
     }
@@ -89,7 +101,7 @@ pub(super) fn stop_owned_mihomo(state: &Path, host: &mut dyn Host) -> &'static s
     loop {
         match probe(host) {
             Ok(None) => return "owner_stopped",
-            Ok(Some(text)) if normalized(&text) != recorded => return "owner_identity_mismatch",
+            Ok(Some(text)) if !matches_owner(&text) => return "owner_identity_mismatch",
             Err(error) => return error,
             _ => {}
         }
@@ -186,6 +198,35 @@ mod tests {
             sent: vec![],
             clock: 0.0,
         };
+        assert_eq!(stop_owned_mihomo(&dir, &mut host), "owner_stopped");
+        assert_eq!(host.sent, [(400, libc::SIGTERM)]);
+        let ticket = "abcdefabcdefabcdabcdefabcdefabcd";
+        let launcher =
+            super::super::mihomo::launcher_argv(&dir, ticket, "/opt/homebrew/bin/mihomo")
+                .unwrap()
+                .join(" ");
+        let launcher = launcher.split_whitespace().collect::<Vec<_>>().join(" ");
+        let Json::Object(mut pairs) = owner else {
+            panic!("owner document");
+        };
+        pairs.extend([
+            ("launcher_args".into(), Json::String(launcher.clone())),
+            ("watch_ticket".into(), Json::String(ticket.into())),
+        ]);
+        fs::write(
+            dir.join("owned-mihomo.json"),
+            crate::jsonutil::dumps(&Json::Object(pairs), None).unwrap(),
+        )
+        .unwrap();
+        let first = format!("0 {old_stamp} {launcher}");
+        let second = format!("0 {old_stamp} {command}");
+        let mut host = Processes {
+            events: [(0, first), (0, second), (1, String::new())].into(),
+            sent: vec![],
+            clock: 0.0,
+        };
+        // Same PID/start-time transitioning from the recorded launcher to
+        // its expected executable is still the same owned session.
         assert_eq!(stop_owned_mihomo(&dir, &mut host), "owner_stopped");
         assert_eq!(host.sent, [(400, libc::SIGTERM)]);
         fs::remove_dir_all(dir).unwrap();

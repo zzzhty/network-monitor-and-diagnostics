@@ -22,6 +22,7 @@ use std::os::unix::process::CommandExt;
 use crate::jsonutil::{dumps, object_get, parse_json, Json};
 use crate::output::{current_euid, error_line};
 
+use super::live::Live;
 use super::phase::Supervisor;
 use super::plist::{
     is_checkout_build, is_installed_daemon_path, launch_verdict, BinaryMeta, DirMeta, SOCKET_PATH,
@@ -59,6 +60,11 @@ fn run_installed(exe: &Path, args: &[OsString]) -> i32 {
         }) => supervise(&config, &state, &home),
         Some(CommandKind::RunUser { config, home }) => run_user(&config, &home),
         Some(CommandKind::Rollback { state, home }) => rollback_command(&state, &home),
+        Some(CommandKind::ExecChild {
+            state,
+            ticket,
+            binary,
+        }) => super::mihomo::exec_child(&state, &ticket, &binary),
         Some(CommandKind::Watch { state, ticket }) => {
             if current_euid() != Some(0) {
                 return error_line("not_authorized");
@@ -133,6 +139,11 @@ enum CommandKind {
         state: PathBuf,
         home: PathBuf,
     },
+    ExecChild {
+        state: PathBuf,
+        ticket: String,
+        binary: String,
+    },
     Watch {
         state: PathBuf,
         ticket: String,
@@ -157,6 +168,19 @@ fn parse_command(args: &[OsString]) -> Option<CommandKind> {
         Some(CommandKind::RunUser {
             config: arg_after(args, "--config")?,
             home: arg_after(args, "--home")?,
+        })
+    } else if args.len() == 9
+        && args[0] == "macos"
+        && args[1] == "daemon"
+        && args[2] == "exec-child"
+        && args[3] == "--state-dir"
+        && args[5] == "--ticket"
+        && args[7] == "--binary"
+    {
+        Some(CommandKind::ExecChild {
+            state: PathBuf::from(&args[4]),
+            ticket: args[6].to_str()?.into(),
+            binary: args[8].to_str()?.into(),
         })
     } else if args.len() == 7
         && args[0] == "macos"
@@ -277,13 +301,40 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
         libc::signal(libc::SIGTERM, handler);
     }
     let on_boot = read_on_boot(config);
+    let mut live: Option<Live> = None;
     while !STOP.load(Ordering::SeqCst) {
+        if let Some(active) = live.as_mut() {
+            let Ok(mut guard) = supervisor.lock() else {
+                break;
+            };
+            if !super::phase::recoverable(&guard.phase) {
+                live.take();
+            } else if let Err(outcome) =
+                active.tick(state, &mut guard, &first_tailscale(), &mut ShellHost::new())
+            {
+                if let Some(active) = live.take() {
+                    match active.finish(state, outcome, |pin| restore_session(state, pin)) {
+                        Ok(saved) => *guard = saved,
+                        Err(code) => {
+                            let _ = error_line(code);
+                        }
+                    }
+                }
+            }
+        }
         match listener.accept() {
-            Ok((stream, _)) => answer(stream, supervisor, config, state, on_boot),
+            Ok((stream, _)) => answer(stream, supervisor, config, state, on_boot, &mut live),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(200));
             }
             Err(_) => break,
+        }
+    }
+    if let Some(active) = live.take() {
+        if let Err(code) = active.finish(state, "supervisor_stopping", |pin| {
+            restore_session(state, pin)
+        }) {
+            let _ = error_line(code);
         }
     }
     let _ = fs::remove_file(path);
@@ -312,6 +363,7 @@ fn answer(
     config: &Path,
     state: &Path,
     on_boot: bool,
+    live: &mut Option<Live>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let mut buf = [0u8; 4097];
@@ -342,7 +394,7 @@ fn answer(
                 supervisor,
                 state,
                 on_boot,
-                || prepare_start(config, &message),
+                |supervisor| start_request(config, state, &message, supervisor, live),
             ),
             Err(_) => Json::object([("error", Json::String("invalid_payload".into()))]),
         }
@@ -359,7 +411,7 @@ fn dispatch_ipc(
     supervisor: &Mutex<Supervisor>,
     state: &Path,
     on_boot: bool,
-    prepare: impl FnOnce() -> Result<(), &'static str>,
+    prepare: impl FnOnce(&mut Supervisor) -> Result<&'static str, &'static str>,
 ) -> Json {
     let Some(cmd) = object_get(message, "cmd").and_then(Json::as_str) else {
         return Json::object([("error", Json::String("invalid_command".into()))]);
@@ -390,10 +442,10 @@ fn dispatch_ipc(
         "takeover.start" => {
             let mut mutated = false;
             match guard.start(&mut || mutated = true) {
-                Err("prepare_unavailable") => Json::object([(
-                    "error",
-                    Json::String(prepare().err().unwrap_or("prepare_unavailable").into()),
-                )]),
+                Err("prepare_unavailable") => match prepare(&mut guard) {
+                    Ok(result) => Json::object([("result", Json::String(result.into()))]),
+                    Err(code) => Json::object([("error", Json::String(code.into()))]),
+                },
                 Err(code) => Json::object([("error", Json::String(code.into()))]),
                 Ok(result) => {
                     let _ = mutated;
@@ -405,17 +457,51 @@ fn dispatch_ipc(
     }
 }
 
-fn prepare_start(config: &Path, request: &Json) -> Result<(), &'static str> {
+fn start_request(
+    config: &Path,
+    state: &Path,
+    request: &Json,
+    supervisor: &mut Supervisor,
+    live: &mut Option<Live>,
+) -> Result<&'static str, &'static str> {
     super::prepare::rollback_window(request)?;
+    if live.is_some() || supervisor.phase == super::phase::PHASE_STARTING {
+        return Err("takeover_starting");
+    }
     let document = super::prepare::load_config(config)?;
-    // The candidate is memory-only until the snapshot and independent
-    // rollback gate are ready. This path must not start Mihomo or cut over.
-    let candidate =
-        super::prepare::preflight(&document, &mut ShellHost::new(), &first_tailscale())?;
-    // Do not leave a file that recovery could mistake for an armed session.
-    dumps(&candidate.config, None).map_err(|_| "invalid_candidate_config")?;
-    dumps(&candidate.snapshot, None).map_err(|_| "invalid_candidate_snapshot")?;
-    Ok(())
+    let tailscale = first_tailscale();
+    if !super::live::enabled() {
+        // The default installation still permits only a read-only preview.
+        let candidate = super::prepare::preflight(&document, &mut ShellHost::new(), &tailscale)?;
+        dumps(&candidate.config, None).map_err(|_| "invalid_candidate_config")?;
+        dumps(&candidate.snapshot, None).map_err(|_| "invalid_candidate_snapshot")?;
+        return Err("prepare_unavailable");
+    }
+    if !super::mihomo::trusted_root_executable(Path::new(&tailscale)) {
+        return Err("native_tailscale_untrusted");
+    }
+    let started = super::live::start(
+        state,
+        &document,
+        request,
+        &tailscale,
+        &mut ShellHost::new(),
+        |argv| bounded(argv).map_err(|_| "mihomo_t_failed"),
+        |pin| restore_session(state, pin),
+    );
+    match started {
+        Ok(started) => {
+            *live = Some(started);
+            *supervisor = Supervisor::new(super::phase::PHASE_STARTING);
+            Ok("takeover_starting")
+        }
+        Err(error) => {
+            if let Ok(saved) = super::session::current(state, 0) {
+                *supervisor = saved;
+            }
+            Err(error)
+        }
+    }
 }
 
 fn status_json(supervisor: &Supervisor, on_boot: bool) -> Json {
@@ -1098,7 +1184,7 @@ mod tests {
             (501, &direct, "not_authorized"),
             (0, &pending, "rollback_pending"),
         ] {
-            let reply = dispatch_ipc(&request, uid, supervisor, state, false, || {
+            let reply = dispatch_ipc(&request, uid, supervisor, state, false, |_| {
                 panic!("start gate bypassed")
             });
             assert_eq!(
@@ -1108,9 +1194,9 @@ mod tests {
         }
         for (result, error) in [
             (Err("preflight_dirty_dns"), "preflight_dirty_dns"),
-            (Ok(()), "prepare_unavailable"),
+            (Err("prepare_unavailable"), "prepare_unavailable"),
         ] {
-            let reply = dispatch_ipc(&request, 0, &direct, state, false, || result);
+            let reply = dispatch_ipc(&request, 0, &direct, state, false, |_| result);
             assert_eq!(
                 object_get(&reply, "error").and_then(Json::as_str),
                 Some(error)

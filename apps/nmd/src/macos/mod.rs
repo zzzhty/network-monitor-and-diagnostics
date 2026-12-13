@@ -20,6 +20,10 @@ mod dns;
 #[cfg(unix)]
 mod installed;
 #[cfg(unix)]
+mod live;
+#[cfg(unix)]
+mod mihomo;
+#[cfg(unix)]
 mod owner;
 mod phase;
 mod plist;
@@ -38,7 +42,6 @@ mod trust;
 #[cfg(unix)]
 mod watch;
 #[cfg(unix)]
-#[allow(dead_code)] // The production actuator remains gated; see watch_controller.
 mod watch_controller;
 
 pub fn try_execute(args: &[std::ffi::OsString]) -> Option<i32> {

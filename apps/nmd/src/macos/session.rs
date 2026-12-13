@@ -132,7 +132,6 @@ pub(super) fn ticket_ok(ticket: &str) -> bool {
 
 // Used by the startup transaction once native execution is enabled. Until
 // then, the offline controller tests exercise this writer without network IO.
-#[allow(dead_code)]
 pub(super) fn stage_start(
     state: &Path,
     owner: u32,
@@ -191,7 +190,6 @@ pub(super) fn stage_start(
         .map_err(|_| "daemon_session_write_failed")
 }
 
-#[allow(dead_code)]
 pub(super) fn commit_start<T>(
     state: &Path,
     owner: u32,
@@ -253,7 +251,6 @@ pub(super) fn commit_start<T>(
     Ok(initial_mutation())
 }
 
-#[allow(dead_code)]
 pub(super) fn abandon_uncommitted(
     state: &Path,
     owner: u32,
@@ -269,6 +266,61 @@ pub(super) fn abandon_uncommitted(
         save_outcome(state, doc, &aborted)?;
     }
     Ok(())
+}
+
+pub(super) fn while_exec_permitted<T>(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    exec: impl FnOnce() -> T,
+) -> Result<T, &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if !ticket_ok(ticket)
+        || sup.phase != PHASE_STARTING
+        || object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+        || object_get(&doc, "mutation_eligible") != Some(&Json::Bool(true))
+    {
+        return Err("watch_session_changed");
+    }
+    let now = super::watch::wall().ok_or("watch_clock_unavailable")?;
+    if !matches!(object_get(&doc, "rollback_deadline_unix"), Some(Json::Int(deadline)) if *deadline > now)
+    {
+        return Err("watch_deadline_expired");
+    }
+    let pin = pinned_snapshot(&doc)?;
+    super::rollback::check_named_snapshot(state, pin).map_err(|_| "watch_snapshot_unreadable")?;
+    // The lock fd is close-on-exec (OpenOptions). If rollback won first,
+    // exec is never called; if exec wins, the owner can prove either image.
+    Ok(exec())
+}
+
+pub(super) fn mark_active(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+) -> Result<Supervisor, &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (mut doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if sup.phase != PHASE_STARTING
+        || object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+        || object_get(&doc, "mutation_eligible") != Some(&Json::Bool(true))
+    {
+        return Err("watch_session_changed");
+    }
+    let Json::Object(pairs) = &mut doc else {
+        return Err("daemon_session_invalid");
+    };
+    upsert(pairs, "phase", Json::String(PHASE_ACTIVE.into()));
+    let text = dumps(&sort_keys(&doc), Some(2)).map_err(|_| "daemon_session_invalid")?;
+    write_session(state, &state.join(SESSION_FILE), &text)
+        .map_err(|_| "daemon_session_write_failed")?;
+    Ok(Supervisor::new(PHASE_ACTIVE))
+}
+
+pub(super) fn current(state: &Path, owner: u32) -> Result<Supervisor, &'static str> {
+    let _lock = lock_session(state, owner)?;
+    Ok(read_session(state, owner)?.map_or_else(|| Supervisor::new(PHASE_DIRECT), |(_, sup)| sup))
 }
 
 pub(super) fn watch_deadline(

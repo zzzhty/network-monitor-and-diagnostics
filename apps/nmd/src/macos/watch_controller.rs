@@ -294,6 +294,35 @@ while os.read(0,1):
     }
 
     #[test]
+    fn launcher_checks_same_durable_ticket_under_the_session_lock() {
+        let temp = Temp::new();
+        let deadline = watch::wall().unwrap() + 30;
+        temp.stage(Some(deadline));
+        let run = || session::while_exec_permitted(&temp.0, temp.owner(), TICKET, || 9);
+        assert_eq!(run(), Err("watch_session_changed"));
+        let (guard, ()) = guarded_start(
+            &temp.0,
+            temp.owner(),
+            TICKET,
+            &mut helper(&temp.0),
+            Duration::from_secs(2),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(run(), Ok(9));
+        assert_eq!(
+            session::while_exec_permitted(
+                &temp.0,
+                temp.owner(),
+                "00000000000000000000000000000000",
+                || panic!("different ticket must not exec")
+            ),
+            Err("watch_session_changed")
+        );
+        assert!(guard.wait_after_eof().unwrap().success());
+    }
+
+    #[test]
     fn a_snapshot_name_collision_does_not_replace_any_evidence() {
         let temp = Temp::new();
         let file = temp.0.join(PIN);
