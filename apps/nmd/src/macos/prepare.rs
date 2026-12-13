@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use crate::jsonutil::{object_get, parse_json, sort_keys, Json};
+use crate::jsonutil::{object_get, parse_json, Json};
 
 use super::dns::parse_scutil_dns;
 use super::preflight_snapshot::read;
@@ -16,8 +16,6 @@ use super::rollback::Host;
 use super::routes::parse_ipv4_routes;
 use super::trust::{assert_private_ancestors, default_aliases, RealFs};
 
-const DEFAULT_PROFILE: &str =
-    include_str!("../../../../examples/macos-mihomo-coexist.experiment.json");
 const PLACEHOLDER: &str = "203.0.113.20";
 const TAILNET4: &str = "100.64.0.0/10";
 const TAILNET6: &str = "fd7a:115c:a1e0::/48";
@@ -105,25 +103,9 @@ fn render(
     iface: &str,
     geo_auto_update: bool,
 ) -> Result<Json, &'static str> {
-    // Do not project an arbitrary profile onto the built-in rules. Reject
-    // custom profiles until their invariants are ported, rather than silently
-    // changing what would go DIRECT or over the exit.
-    let builtin = parse_json(DEFAULT_PROFILE, true).map_err(|_| "invalid_builtin_profile")?;
-    if profile != &Json::Null && sort_keys(profile) != sort_keys(&builtin) {
-        return Err("native_custom_profile_unsupported");
-    }
+    let profile = super::profile::load(profile, input.name)?;
     let on = Json::Bool(true);
     let off = Json::Bool(false);
-    let profile_rules = object_get(&builtin, "rules")
-        .and_then(Json::as_array)
-        .ok_or("invalid_builtin_profile")?;
-    let mut rules = vec![
-        str_value("DOMAIN-SUFFIX,tailscale.com,DIRECT"),
-        str_value("DOMAIN-SUFFIX,tailscale.io,DIRECT"),
-        Json::String(format!("IP-CIDR,{TAILNET4},{DIRECT},no-resolve")),
-        Json::String(format!("IP-CIDR6,{TAILNET6},{DIRECT},no-resolve")),
-    ];
-    rules.extend_from_slice(profile_rules);
     Ok(Json::object([
         ("mode", str_value("rule")),
         ("log-level", str_value("info")),
@@ -215,12 +197,12 @@ fn render(
         (
             "proxy-groups",
             Json::Array(vec![Json::object([
-                ("name", str_value("NMD-EXIT")),
+                ("name", Json::String(profile.group)),
                 ("type", str_value("select")),
                 ("proxies", words(&[input.name])),
             ])]),
         ),
-        ("rules", Json::Array(rules)),
+        ("rules", Json::Array(profile.rules)),
     ]))
 }
 
@@ -386,6 +368,7 @@ pub(super) fn preflight(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jsonutil::sort_keys;
     use std::process::Command;
 
     const TAILSCALE: &str = "/usr/local/bin/tailscale";
@@ -474,6 +457,47 @@ mod tests {
             let expected = parse_json(&String::from_utf8(result.stdout).unwrap(), true).unwrap();
             assert_eq!(sort_keys(&native), sort_keys(&expected));
         }
+    }
+
+    #[test]
+    fn custom_runtime_document_matches_checked_python_profile() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let builtin = include_str!("../../../../examples/macos-mihomo-coexist.experiment.json");
+        let profile = builtin
+            .replace("NMD-EXIT", "SECOND-EXIT")
+            .replace("203.0.113.20", "198.51.100.20")
+            .replace(
+                r#""GEOSITE,cn,DIRECT","#,
+                r#""DOMAIN-SUFFIX,intranet.example,DIRECT","GEOSITE,cn,DIRECT","#,
+            );
+        let input = r#"{"server":"100.64.0.2","port":1080,"proxy_name":"VPS"}"#;
+        let profile_json = parse_json(&profile, true).unwrap();
+        let input_json = parse_json(input, true).unwrap();
+        let native = render(&profile_json, inputs(&input_json).unwrap(), "utun8", false).unwrap();
+        let script = r#"import json,sys
+sys.path.insert(0,'scripts')
+import macos_prepare as p
+import macos_coexist as c
+profile=json.loads(sys.argv[1])
+assert not c.validate_experiment_profile(profile)
+inputs=p.validate_inputs(json.loads(sys.argv[2]))
+doc=p.build_mihomo_document(profile,inputs,geo_auto_update=False,tailscale_interface='utun8')
+assert not p.validate_document(doc,profile['egress']['group'],tailscale_interface='utun8')
+print(json.dumps(doc))
+"#;
+        let tested = Command::new("python3")
+            .args(["-c", script, &profile, input])
+            .current_dir(root)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            tested.status.success(),
+            "{}",
+            String::from_utf8_lossy(&tested.stderr)
+        );
+        let rendered = parse_json(&String::from_utf8(tested.stdout).unwrap(), true).unwrap();
+        assert_eq!(sort_keys(&native), sort_keys(&rendered));
     }
 
     #[cfg(target_os = "macos")]
@@ -603,7 +627,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             preflight(&custom, &mut Fixture::default(), TAILSCALE),
-            Err("native_custom_profile_unsupported")
+            Err("invalid_profile")
         );
         for (server, port, name, error) in [
             ("192.0.2.1", "1080", "VPS", "invalid_server"),

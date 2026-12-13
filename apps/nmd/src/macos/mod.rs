@@ -34,6 +34,8 @@ mod preflight_snapshot;
 #[cfg(unix)]
 mod prepare;
 #[cfg(unix)]
+mod profile;
+#[cfg(unix)]
 mod rollback;
 #[cfg(unix)]
 mod routes;
