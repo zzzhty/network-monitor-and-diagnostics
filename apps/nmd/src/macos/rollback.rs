@@ -272,7 +272,7 @@ fn exits_match(want: &Json, have: &Json) -> bool {
     want_id.is_none() && want_ip.is_none() && have_id.is_none() && have_ip.is_none()
 }
 
-fn parse_prefs(code: i32, text: &str) -> Json {
+pub(super) fn parse_prefs(code: i32, text: &str) -> Json {
     if code != 0 {
         return Json::object([
             ("status", Json::String("unavailable".into())),

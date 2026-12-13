@@ -24,6 +24,10 @@ mod owner;
 mod phase;
 mod plist;
 #[cfg(unix)]
+mod preflight_snapshot;
+#[cfg(unix)]
+mod prepare;
+#[cfg(unix)]
 mod rollback;
 #[cfg(unix)]
 mod routes;

@@ -1,0 +1,568 @@
+//! Side-effect-free prefix of native takeover. A plan is not readiness:
+//! validation by Mihomo, a durable rollback snapshot and a live independent
+//! recovery process are still required before clearing the exit node.
+
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::net::IpAddr;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+use crate::jsonutil::{object_get, parse_json, sort_keys, Json};
+
+use super::dns::parse_scutil_dns;
+use super::preflight_snapshot::read;
+use super::rollback::Host;
+use super::routes::parse_ipv4_routes;
+use super::trust::{assert_private_ancestors, default_aliases, RealFs};
+
+const DEFAULT_PROFILE: &str =
+    include_str!("../../../../examples/macos-mihomo-coexist.experiment.json");
+const PLACEHOLDER: &str = "203.0.113.20";
+const TAILNET4: &str = "100.64.0.0/10";
+const TAILNET6: &str = "fd7a:115c:a1e0::/48";
+const DIRECT: &str = "Tailscale-Direct";
+const LIMIT: u64 = 65_536;
+
+struct Inputs<'a> {
+    server: &'a str,
+    port: i64,
+    name: &'a str,
+}
+
+pub(super) fn rollback_window(request: &Json) -> Result<Option<i64>, &'static str> {
+    match object_get(request, "rollback_after_seconds") {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Int(seconds)) if (60..=28_800).contains(seconds) => Ok(Some(*seconds)),
+        _ => Err("invalid_rollback_after"),
+    }
+}
+
+fn inputs(value: &Json) -> Result<Inputs<'_>, &'static str> {
+    let fields = value.as_object().ok_or("invalid_inputs")?;
+    if fields
+        .iter()
+        .any(|(key, _)| !matches!(key.as_str(), "server" | "port" | "proxy_name"))
+    {
+        return Err("invalid_inputs");
+    }
+    let server = object_get(value, "server")
+        .and_then(Json::as_str)
+        .ok_or("invalid_server")?;
+    if server != PLACEHOLDER {
+        let tailnet = match server.parse::<IpAddr>() {
+            Ok(IpAddr::V4(addr)) => {
+                addr.octets()[0] == 100 && (64..=127).contains(&addr.octets()[1])
+            }
+            Ok(IpAddr::V6(addr)) => addr.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+            Err(_) => false,
+        };
+        if !tailnet || server.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("invalid_server");
+        }
+    }
+    let port = match object_get(value, "port") {
+        Some(Json::Int(port)) if (1..=65_535).contains(port) => *port,
+        _ => return Err("invalid_port"),
+    };
+    if port == 22 {
+        return Err("ssh_port_not_allowed");
+    }
+    if server == PLACEHOLDER && port != 1080 {
+        return Err("placeholder_server_requires_placeholder_port");
+    }
+    let name = match object_get(value, "proxy_name") {
+        None => "VPS",
+        Some(value) => value.as_str().ok_or("invalid_proxy_name")?,
+    };
+    let valid_name = name
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        && !["DIRECT", "REJECT", DIRECT, "NMD-EXIT"]
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved));
+    if !valid_name {
+        return Err("invalid_proxy_name");
+    }
+    Ok(Inputs { server, port, name })
+}
+
+fn str_value(value: &str) -> Json {
+    Json::String(value.to_owned())
+}
+fn words(values: &[&str]) -> Json {
+    Json::Array(values.iter().map(|value| str_value(value)).collect())
+}
+
+fn render(
+    profile: &Json,
+    input: Inputs<'_>,
+    iface: &str,
+    geo_auto_update: bool,
+) -> Result<Json, &'static str> {
+    // Do not project an arbitrary profile onto the built-in rules. Reject
+    // custom profiles until their invariants are ported, rather than silently
+    // changing what would go DIRECT or over the exit.
+    let builtin = parse_json(DEFAULT_PROFILE, true).map_err(|_| "invalid_builtin_profile")?;
+    if profile != &Json::Null && sort_keys(profile) != sort_keys(&builtin) {
+        return Err("native_custom_profile_unsupported");
+    }
+    let on = Json::Bool(true);
+    let off = Json::Bool(false);
+    let profile_rules = object_get(&builtin, "rules")
+        .and_then(Json::as_array)
+        .ok_or("invalid_builtin_profile")?;
+    let mut rules = vec![
+        str_value("DOMAIN-SUFFIX,tailscale.com,DIRECT"),
+        str_value("DOMAIN-SUFFIX,tailscale.io,DIRECT"),
+        Json::String(format!("IP-CIDR,{TAILNET4},{DIRECT},no-resolve")),
+        Json::String(format!("IP-CIDR6,{TAILNET6},{DIRECT},no-resolve")),
+    ];
+    rules.extend_from_slice(profile_rules);
+    Ok(Json::object([
+        ("mode", str_value("rule")),
+        ("log-level", str_value("info")),
+        ("ipv6", off.clone()),
+        ("tcp-concurrent", on.clone()),
+        ("unified-delay", on.clone()),
+        ("geo-auto-update", Json::Bool(geo_auto_update)),
+        ("geo-update-interval", Json::Int(72)),
+        (
+            "tun",
+            Json::object([
+                ("enable", on.clone()),
+                ("stack", str_value("mixed")),
+                ("auto-route", on.clone()),
+                ("auto-detect-interface", on.clone()),
+                ("dns-hijack", words(&["any:53"])),
+                ("dns-mode", str_value("native")),
+                ("route-exclude-address", words(&[TAILNET4, TAILNET6])),
+                ("exclude-interface", words(&[iface])),
+            ]),
+        ),
+        (
+            "dns",
+            Json::object([
+                ("enable", on.clone()),
+                ("listen", str_value("127.0.0.1:1053")),
+                ("ipv6", off),
+                ("enhanced-mode", str_value("fake-ip")),
+                ("fake-ip-range", str_value("198.18.0.1/16")),
+                (
+                    "fake-ip-filter",
+                    words(&[
+                        "+.tailscale.com",
+                        "+.tailscale.io",
+                        "+.ts.net",
+                        "+.lan",
+                        "+.local",
+                        "+.home.arpa",
+                        "localhost.*",
+                    ]),
+                ),
+                (
+                    "nameserver-policy",
+                    Json::object([("+.ts.net", Json::String(format!("100.100.100.100#{iface}")))]),
+                ),
+                ("nameserver", words(&["223.5.5.5", "119.29.29.29"])),
+            ]),
+        ),
+        (
+            "sniffer",
+            Json::object([
+                ("enable", on.clone()),
+                (
+                    "sniff",
+                    Json::object([
+                        (
+                            "TLS",
+                            Json::object([(
+                                "ports",
+                                Json::Array(vec![Json::Int(443), Json::Int(8443)]),
+                            )]),
+                        ),
+                        (
+                            "HTTP",
+                            Json::object([("ports", Json::Array(vec![Json::Int(80)]))]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "proxies",
+            Json::Array(vec![
+                Json::object([
+                    ("name", str_value(input.name)),
+                    ("type", str_value("socks5")),
+                    ("server", str_value(input.server)),
+                    ("port", Json::Int(input.port)),
+                    ("udp", on),
+                    ("interface-name", str_value(iface)),
+                ]),
+                Json::object([
+                    ("name", str_value(DIRECT)),
+                    ("type", str_value("direct")),
+                    ("interface-name", str_value(iface)),
+                ]),
+            ]),
+        ),
+        (
+            "proxy-groups",
+            Json::Array(vec![Json::object([
+                ("name", str_value("NMD-EXIT")),
+                ("type", str_value("select")),
+                ("proxies", words(&[input.name])),
+            ])]),
+        ),
+        ("rules", Json::Array(rules)),
+    ]))
+}
+
+pub(super) fn load_config(path: &Path) -> Result<Json, &'static str> {
+    assert_private_ancestors(path, &RealFs, default_aliases()).map_err(|_| "config_untrusted")?;
+    let fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "config_unreadable")?;
+    let meta = fd.metadata().map_err(|_| "config_unreadable")?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o022 != 0 {
+        return Err("config_untrusted");
+    }
+    let mut text = String::new();
+    fd.take(LIMIT + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| "config_unreadable")?;
+    if text.len() as u64 > LIMIT {
+        return Err("config_too_large");
+    }
+    parse_json(&text, true).map_err(|_| "config_invalid_json")
+}
+
+fn exact_keys(value: &Json, keys: &[&str]) -> bool {
+    value.as_object().is_some_and(|fields| {
+        fields.len() == keys.len() && fields.iter().all(|(key, _)| keys.contains(&key.as_str()))
+    })
+}
+
+fn in_range(value: &Json, key: &str, min: i64, max: i64) -> bool {
+    matches!(object_get(value, key), Some(Json::Int(number)) if (min..=max).contains(number))
+}
+
+fn takeover_config(doc: &Json) -> Result<&Json, &'static str> {
+    if !exact_keys(doc, &["schema_version", "dashboard", "takeover"]) {
+        return Err("invalid_daemon_config");
+    }
+    if object_get(doc, "schema_version") != Some(&Json::Int(1)) {
+        return Err("unsupported_schema");
+    }
+    let dash = object_get(doc, "dashboard").ok_or("invalid_dashboard")?;
+    if !exact_keys(dash, &["port"]) || !in_range(dash, "port", 1, 65_535) {
+        return Err("invalid_dashboard");
+    }
+    let takeover = object_get(doc, "takeover").ok_or("invalid_takeover")?;
+    if !exact_keys(
+        takeover,
+        &[
+            "inputs",
+            "profile",
+            "on_boot",
+            "check_interval_seconds",
+            "critical_failures",
+            "mihomo_path",
+            "state_dir",
+        ],
+    ) {
+        return Err("invalid_takeover");
+    }
+    if !matches!(object_get(takeover, "on_boot"), Some(Json::Bool(_))) {
+        return Err("invalid_on_boot");
+    }
+    if !in_range(takeover, "check_interval_seconds", 5, 300) {
+        return Err("invalid_check_interval");
+    }
+    if !in_range(takeover, "critical_failures", 1, 10) {
+        return Err("invalid_critical_failures");
+    }
+    for (name, error) in [
+        ("mihomo_path", "invalid_mihomo_path"),
+        ("state_dir", "invalid_state_dir"),
+    ] {
+        match object_get(takeover, name) {
+            Some(Json::Null) => {}
+            Some(Json::String(path))
+                if Path::new(path).is_absolute()
+                    && !path.chars().any(char::is_control)
+                    && !Path::new(path)
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir) => {}
+            _ => return Err(error),
+        }
+    }
+    Ok(takeover)
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Prepared {
+    pub config: Json,
+    pub snapshot: Json,
+}
+
+pub(super) fn preflight(
+    doc: &Json,
+    host: &mut dyn Host,
+    tailscale: &str,
+) -> Result<Prepared, &'static str> {
+    let takeover = takeover_config(doc)?;
+    let input = inputs(object_get(takeover, "inputs").ok_or("invalid_inputs")?)?;
+    if input.server == PLACEHOLDER {
+        return Err("placeholder_inputs");
+    }
+    let profile = object_get(takeover, "profile").ok_or("invalid_takeover")?;
+    let route_text = read(
+        host,
+        &["/usr/sbin/netstat", "-rn", "-f", "inet"],
+        "preflight_routes_unavailable",
+    )?;
+    let routes = parse_ipv4_routes(&route_text).ok_or("preflight_routes_unavailable")?;
+    if routes.defaults.is_empty() {
+        return Err("preflight_default_route_missing");
+    }
+    let iface = routes
+        .tailnet_interface
+        .filter(|iface| !iface.starts_with("lo"))
+        .ok_or("tailnet_interface_unavailable")?;
+    let rendered = render(profile, input, iface, true)?;
+    let dns = read(
+        host,
+        &["/usr/sbin/scutil", "--dns"],
+        "preflight_dns_unavailable",
+    )?;
+    let dns = parse_scutil_dns(0, &dns);
+    match dns.has_198_18 {
+        Some(false) => {}
+        Some(true) => return Err("preflight_dirty_dns"),
+        None => return Err("preflight_dns_unavailable"),
+    }
+    let ps = read(
+        host,
+        &["/bin/ps", "-axo", "pid=,comm="],
+        "preflight_processes_unavailable",
+    )?;
+    let mut count = 0;
+    for line in ps.lines().filter(|line| !line.trim().is_empty()) {
+        let Some((pid, command)) = line.trim().split_once(char::is_whitespace) else {
+            return Err("preflight_processes_unavailable");
+        };
+        let command = command.trim();
+        if pid.parse::<u32>().is_err() || command.is_empty() {
+            return Err("preflight_processes_unavailable");
+        }
+        count += 1;
+        if command
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("mihomo"))
+        {
+            return Err("preflight_mihomo_running");
+        }
+    }
+    if count == 0 {
+        return Err("preflight_processes_unavailable");
+    }
+    let snapshot = super::preflight_snapshot::collect(host, tailscale, routes, dns)?;
+    Ok(Prepared {
+        config: rendered,
+        snapshot,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    const TAILSCALE: &str = "/usr/local/bin/tailscale";
+    const ROUTES: &str = "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#9 UCS utun12\n";
+    const DNS: &str = "DNS configuration\nresolver #1\n  nameserver[0] : 192.0.2.53\n";
+    const PREFS: &str = r#"{"ExitNodeID":"","ExitNodeIP":"100.64.0.2","CorpDNS":true,"ExitNodeAllowLANAccess":false}"#;
+    const CONFIG: &str = include_str!("../../../../examples/macos-daemon.json");
+
+    struct Fixture {
+        routes: &'static str,
+        dns: &'static str,
+        ps: &'static str,
+        prefs: &'static str,
+    }
+
+    impl Default for Fixture {
+        fn default() -> Self {
+            Self {
+                routes: ROUTES,
+                dns: DNS,
+                ps: "42 /sbin/launchd\n",
+                prefs: PREFS,
+            }
+        }
+    }
+
+    impl Host for Fixture {
+        fn run(
+            &mut self,
+            argv: &[String],
+        ) -> Result<(i32, String), super::super::trust::TakeoverError> {
+            let args = argv.iter().map(String::as_str).collect::<Vec<_>>();
+            let result = match args.as_slice() {
+                ["/usr/sbin/netstat", "-rn", "-f", "inet"] => self.routes,
+                ["/usr/sbin/scutil", "--dns"] => self.dns,
+                ["/bin/ps", "-axo", "pid=,comm="] => self.ps,
+                [TAILSCALE, "debug", "prefs"] => self.prefs,
+                [TAILSCALE, "status", "--json"] => r#"{"Peer":{"nodekey:abc":{"ID":"stable","ExitNodeOption":true,"TailscaleIPs":["fd7a:115c:a1e0::54","100.64.0.54"]}}}"#,
+                ["/usr/sbin/scutil", "--proxy"] => "<dictionary> {\n HTTPEnable : 0\n }",
+                ["/usr/sbin/networksetup", "-listallnetworkservices"] => "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Disabled\n",
+                ["/usr/sbin/networksetup", "-getdnsservers", "Wi-Fi"] => "192.0.2.53\n",
+                _ => panic!("not a preflight command: {argv:?}"),
+            };
+            Ok((0, result.to_string()))
+        }
+        fn mutate(&mut self, _: &[String]) -> Result<(), super::super::trust::TakeoverError> {
+            panic!("preflight must not mutate")
+        }
+        fn sleep(&mut self, _: f64) {
+            panic!("preflight must not sleep")
+        }
+        fn now(&self) -> f64 {
+            0.0
+        }
+    }
+
+    fn document() -> Json {
+        parse_json(&CONFIG.replace(PLACEHOLDER, "100.64.0.2"), true).unwrap()
+    }
+
+    #[test]
+    fn builtin_runtime_document_matches_python() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let py = "import json,sys;sys.path.insert(0,'scripts');import macos_prepare as p;profile=json.load(open('examples/macos-mihomo-coexist.experiment.json'));inputs=p.validate_inputs(json.loads(sys.argv[1]));print(json.dumps(p.build_mihomo_document(profile, inputs, geo_auto_update=sys.argv[2]=='true', tailscale_interface=sys.argv[3])))";
+        for (server, port, geo, iface) in [
+            ("100.64.0.2", 1080, true, "utun12"),
+            ("fd7a:115c:a1e0::35", 65535, false, "utun39"),
+        ] {
+            let raw =
+                format!(r#"{{"server":"{server}","port":{port},"proxy_name":"Exit.Proxy-1"}}"#);
+            let input = parse_json(&raw, true).unwrap();
+            let native = render(&Json::Null, inputs(&input).unwrap(), iface, geo).unwrap();
+            let result = Command::new("python3")
+                .arg("-c")
+                .arg(py)
+                .args([raw.as_str(), if geo { "true" } else { "false" }, iface])
+                .current_dir(&fixture)
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let expected = parse_json(&String::from_utf8(result.stdout).unwrap(), true).unwrap();
+            assert_eq!(sort_keys(&native), sort_keys(&expected));
+        }
+    }
+
+    #[test]
+    fn preflight_refuses_ambiguous_route_dirty_dns_live_mihomo_and_unknown_prefs() {
+        let doc = document();
+        for (mut fixture, expected) in [
+            (Fixture { routes: "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#1 UCS utun1\n100.64/10 link#2 UCS utun2", ..Fixture::default() }, "tailnet_interface_unavailable"),
+            (Fixture { dns: "DNS configuration\nresolver #1\n nameserver[0] : 198.18.0.2\n", ..Fixture::default() }, "preflight_dirty_dns"),
+            (Fixture { dns: "success but no DNS observation", ..Fixture::default() }, "preflight_dns_unavailable"),
+            (Fixture { ps: "9 /Applications/Mihomo/bin/mihomo\n", ..Fixture::default() }, "preflight_mihomo_running"),
+            (Fixture { ps: "", ..Fixture::default() }, "preflight_processes_unavailable"),
+            (Fixture { prefs: "{}", ..Fixture::default() }, "snapshot_prefs_unavailable"),
+        ] {
+            assert_eq!(preflight(&doc, &mut fixture, TAILSCALE), Err(expected));
+        }
+        assert!(preflight(&doc, &mut Fixture::default(), TAILSCALE).is_ok());
+    }
+
+    #[test]
+    fn snapshot_pins_a_restorable_exit_and_captures_dns_without_writes() {
+        let doc = document();
+        let mut host = Fixture {
+            prefs: r#"{"ExitNodeID":"stable","ExitNodeIP":"","CorpDNS":true,"ExitNodeAllowLANAccess":false}"#,
+            ..Fixture::default()
+        };
+        let plan = preflight(&doc, &mut host, TAILSCALE).unwrap();
+        let tail = object_get(&plan.snapshot, "tailscale").unwrap();
+        assert_eq!(
+            object_get(tail, "exit_node_cli").and_then(Json::as_str),
+            Some("100.64.0.54")
+        );
+        let dns = object_get(&plan.snapshot, "dns").unwrap();
+        let services = object_get(dns, "services")
+            .and_then(Json::as_array)
+            .unwrap();
+        assert_eq!(services.len(), 1);
+        assert_eq!(
+            object_get(&services[0], "dnsservers"),
+            Some(&words(&["192.0.2.53"]))
+        );
+        host.prefs = r#"{"ExitNodeID":"someone-else","ExitNodeIP":"","CorpDNS":true,"ExitNodeAllowLANAccess":false}"#;
+        assert_eq!(
+            preflight(&doc, &mut host, TAILSCALE).err(),
+            Some("snapshot_exit_unrestorable")
+        );
+    }
+
+    #[test]
+    fn unsupported_profile_and_invalid_inputs_fail_closed() {
+        let placeholder = parse_json(CONFIG, true).unwrap();
+        assert_eq!(
+            preflight(&placeholder, &mut Fixture::default(), TAILSCALE),
+            Err("placeholder_inputs")
+        );
+        let custom = parse_json(
+            &CONFIG
+                .replace(PLACEHOLDER, "100.64.0.2")
+                .replace(r#""profile": null"#, r#""profile": {"rules":[]}"#),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            preflight(&custom, &mut Fixture::default(), TAILSCALE),
+            Err("native_custom_profile_unsupported")
+        );
+        for (server, port, name, error) in [
+            ("192.0.2.1", "1080", "VPS", "invalid_server"),
+            ("fd7a:115c:a1e1::2", "1080", "VPS", "invalid_server"),
+            ("100.64.0.2", "22", "VPS", "ssh_port_not_allowed"),
+            ("100.64.0.2", "true", "VPS", "invalid_port"),
+            (
+                "100.64.0.2",
+                "1080",
+                "Tailscale-Direct",
+                "invalid_proxy_name",
+            ),
+            (
+                PLACEHOLDER,
+                "8000",
+                "VPS",
+                "placeholder_server_requires_placeholder_port",
+            ),
+        ] {
+            let doc = parse_json(
+                &format!(r#"{{"server":"{server}","port":{port},"proxy_name":"{name}"}}"#),
+                true,
+            )
+            .unwrap();
+            assert_eq!(inputs(&doc).err(), Some(error));
+        }
+    }
+}

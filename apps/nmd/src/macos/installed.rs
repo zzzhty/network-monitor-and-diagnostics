@@ -247,7 +247,7 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
     let on_boot = read_on_boot(config);
     while !STOP.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, _)) => answer(stream, supervisor, state, on_boot),
+            Ok((stream, _)) => answer(stream, supervisor, config, state, on_boot),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -274,7 +274,13 @@ fn chown_admin(path: &Path) {
     }
 }
 
-fn answer(mut stream: UnixStream, supervisor: &Mutex<Supervisor>, state: &Path, on_boot: bool) {
+fn answer(
+    mut stream: UnixStream,
+    supervisor: &Mutex<Supervisor>,
+    config: &Path,
+    state: &Path,
+    on_boot: bool,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let mut buf = [0u8; 4097];
     let mut total = Vec::new();
@@ -298,7 +304,14 @@ fn answer(mut stream: UnixStream, supervisor: &Mutex<Supervisor>, state: &Path, 
     } else {
         let text = String::from_utf8_lossy(&total);
         match parse_json(text.trim(), false) {
-            Ok(message) => dispatch_ipc(&message, peer_uid(&stream), supervisor, state, on_boot),
+            Ok(message) => dispatch_ipc(
+                &message,
+                peer_uid(&stream),
+                supervisor,
+                state,
+                on_boot,
+                || prepare_start(config, &message),
+            ),
             Err(_) => Json::object([("error", Json::String("invalid_payload".into()))]),
         }
     };
@@ -314,6 +327,7 @@ fn dispatch_ipc(
     supervisor: &Mutex<Supervisor>,
     state: &Path,
     on_boot: bool,
+    prepare: impl FnOnce() -> Result<(), &'static str>,
 ) -> Json {
     let Some(cmd) = object_get(message, "cmd").and_then(Json::as_str) else {
         return Json::object([("error", Json::String("invalid_command".into()))]);
@@ -344,6 +358,10 @@ fn dispatch_ipc(
         "takeover.start" => {
             let mut mutated = false;
             match guard.start(&mut || mutated = true) {
+                Err("prepare_unavailable") => Json::object([(
+                    "error",
+                    Json::String(prepare().err().unwrap_or("prepare_unavailable").into()),
+                )]),
                 Err(code) => Json::object([("error", Json::String(code.into()))]),
                 Ok(result) => {
                     let _ = mutated;
@@ -353,6 +371,19 @@ fn dispatch_ipc(
         }
         _ => Json::object([("error", Json::String("invalid_command".into()))]),
     }
+}
+
+fn prepare_start(config: &Path, request: &Json) -> Result<(), &'static str> {
+    super::prepare::rollback_window(request)?;
+    let document = super::prepare::load_config(config)?;
+    // The candidate is memory-only until the snapshot and independent
+    // rollback gate are ready. This path must not start Mihomo or cut over.
+    let candidate =
+        super::prepare::preflight(&document, &mut ShellHost::new(), &first_tailscale())?;
+    // Do not leave a file that recovery could mistake for an armed session.
+    dumps(&candidate.config, None).map_err(|_| "invalid_candidate_config")?;
+    dumps(&candidate.snapshot, None).map_err(|_| "invalid_candidate_snapshot")?;
+    Ok(())
 }
 
 fn status_json(supervisor: &Supervisor, on_boot: bool) -> Json {
@@ -558,10 +589,16 @@ fn read_allowed(argv: &[String]) -> bool {
         [a, b] if a == "/usr/sbin/scutil" && (b == "--dns" || b == "--proxy")
     ) || matches!(
         argv,
-        [a, b, _] if a == "/usr/sbin/networksetup" && b == "-getdnsservers"
+        [a, b] if a == "/usr/sbin/networksetup" && b == "-listallnetworkservices"
     ) || matches!(
         argv,
-        [a, b, c] if a.ends_with("/tailscale") && ((b == "debug" && c == "prefs") || (b == "status" && c == "--json"))
+        [a, b, service] if a == "/usr/sbin/networksetup" && b == "-getdnsservers" && super::allow::service_name_ok(service)
+    ) || matches!(
+        argv,
+        [a, b, c] if super::allow::TAILSCALE_CANDIDATES.contains(&a.as_str()) && ((b == "debug" && c == "prefs") || (b == "status" && c == "--json"))
+    ) || matches!(
+        argv,
+        [a, b, c] if a == "/bin/ps" && b == "-axo" && c == "pid=,comm="
     ) || matches!(
         argv,
         [a, b, pid, c, fields] if a == "/bin/ps" && b == "-p" && c == "-o" && fields == "uid=,lstart=,args=" && pid.parse::<i32>().is_ok_and(|pid| pid > 1)
@@ -1008,6 +1045,38 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = listener.join();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipc_only_runs_readonly_prepare_for_an_authorized_start_and_never_starts() {
+        use super::super::phase::{PHASE_DIRECT, PHASE_NEEDS_ROLLBACK};
+        let request = Json::object([("cmd", Json::String("takeover.start".into()))]);
+        let state = Path::new("/not-a-real-state-dir");
+        let direct = Mutex::new(Supervisor::new(PHASE_DIRECT));
+        let pending = Mutex::new(Supervisor::new(PHASE_NEEDS_ROLLBACK));
+        for (uid, supervisor, error) in [
+            (501, &direct, "not_authorized"),
+            (0, &pending, "rollback_pending"),
+        ] {
+            let reply = dispatch_ipc(&request, uid, supervisor, state, false, || {
+                panic!("start gate bypassed")
+            });
+            assert_eq!(
+                object_get(&reply, "error").and_then(Json::as_str),
+                Some(error)
+            );
+        }
+        for (result, error) in [
+            (Err("preflight_dirty_dns"), "preflight_dirty_dns"),
+            (Ok(()), "prepare_unavailable"),
+        ] {
+            let reply = dispatch_ipc(&request, 0, &direct, state, false, || result);
+            assert_eq!(
+                object_get(&reply, "error").and_then(Json::as_str),
+                Some(error)
+            );
+            assert_eq!(direct.lock().unwrap().phase, PHASE_DIRECT);
+        }
     }
 
     fn private_dir(label: &str) -> PathBuf {
