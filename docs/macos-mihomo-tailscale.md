@@ -90,7 +90,7 @@ rc 不是 0 时，传输不算完成。HTTP 200 不是 App 登录或聊天通过
 | 3 | 显式打开的 macOS 采样字段，默认关闭 | 已接入。`macos_readonly.enabled` 默认为 false |
 | 4 | 配置生成与启动前快照 | 已接入：`scripts/macos_prepare.py`（Phase A）。离线生成 + 只读快照；不启动进程、不改网络、不用 sudo |
 | 5 | 切网或回退控制器 | `scripts/macos_takeover.py`（Phase B）。sudo 前台、绝对截止、幂等回退。验收须覆盖回退与原网恢复 |
-| 6 | 常驻守护与开机自启 | 已接入：`scripts/nmd_daemon.py`（Phase C）。root 管理器 + 用户 daemon、无绝对截止、健康/panic 回退、面板归属 daemon。常驻守护已在实机 Mac 上使用；睡眠唤醒和正式常驻验收仍未核实 |
+| 6 | 常驻守护与开机自启 | 已接入：`scripts/nmd_daemon.py`（Phase C）仍在。新安装的 plist 指向 root 拥有的 `/Library/Application Support/nmd/nmd`，不指向检出的 `target/debug` 或 `target/release`。这次切换没有在真机网卡、Tailscale 或 launchd 系统域上验收。睡眠唤醒和正式常驻验收仍未核实 |
 
 现有采集器 `scripts/nmd_monitor.py` 的 `_run` 在命令输出超过 65536 字节时返回 `output_too_large` 和空正文，不会把截断前缀解析成健康。Tailscale status 另有一条有界读取，上限是解析器的 1 MiB；超过上限或读到一半时丢掉正文，不解析前缀。仓库里没有先切 2000 字节再解析 Tailscale JSON 的实现。Linux 的 `local-setup.sh` 把完整 JSON 交给解析器，这次不改它。
 
@@ -183,7 +183,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 - `system_proxy` 同时带 `sources.scutil` 和 `sources.networksetup`。`disabled_saved_address_is_fault` 为 false。`bypass_reset`、`auto_disable`、`monitoring_prevents_reenable` 为 false。已关闭但保存的本机地址在 `disabled_saved`。失效的已启用代理是高优先级 `dead_proxy`，不能被 Tailscale 连通结果抵消。
 - `vps_tcp` 不保存主机地址，只保存端口、地址类别和指纹。未配置是 `not_configured`。单次 TCP 成功不等于业务稳定。
 
-原第二阶段清单至此全部落地：开机自启已由常驻 daemon 提供（`scripts/nmd_daemon.py`，默认关闭、显式 `nmd macos daemon install` 安装）；配置生成与启动前快照由 `scripts/macos_prepare.py` 提供（离线与只读），单次有界接管由 `scripts/macos_takeover.py` 提供（sudo 前台、绝对截止），常驻接管与面板归属由 daemon 提供（无绝对截止，健康驱动回退与 panic 恢复，策略见 `DAEMON_POLICY`）。常驻守护已在实机 Mac 上使用；睡眠唤醒和正式常驻验收仍未核实。
+原第二阶段清单至此全部落地：开机自启已由常驻 daemon 提供（`scripts/nmd_daemon.py`，默认关闭、显式 `nmd macos daemon install` 安装）；配置生成与启动前快照由 `scripts/macos_prepare.py` 提供（离线与只读），单次有界接管由 `scripts/macos_takeover.py` 提供（sudo 前台、绝对截止），常驻接管与面板归属由 daemon 提供（无绝对截止，健康驱动回退与 panic 恢复，策略见 `DAEMON_POLICY`）。常驻守护已在实机 Mac 上使用。阶段 5 把新安装的 plist 指到已安装二进制，这次切换没有在真机上验收。睡眠唤醒和正式常驻验收仍未核实。同秒重复回退仍未核实。
 
 Linux 的 `config.yaml`、默认采集命令和 `local-setup.sh` 不改。Windows 仍只做原来的检查，不把这套 macOS 命令搬过去。过夜 23 秒窗口的根因未定。
 
@@ -244,6 +244,8 @@ launchctl；这些动作不改 `on_boot`。面板可以停接管，也可以把�
 `bootout` 系统任务，`start` 在 `kickstart` 发现任务未加载时用已安装的 plist
 重新 `bootstrap` 再 `kickstart`。卸载同时 `bootout` 当前用户的 LaunchAgent。
 示例配置 `examples/macos-daemon.json`（占位地址 `203.0.113.20`，`init` / `install` / `start` 都拒绝占位，不会拿它生成一份可用配置）。
+
+阶段 5 新安装的 LaunchDaemon 和 LaunchAgent 把 `ProgramArguments` 指到 `/Library/Application Support/nmd/nmd`。Python 模块留在树上。这份已安装二进制在 `direct` 阶段拒绝 `takeover.start`（`prepare_unavailable`），不清除 exit node。`active`、`starting`、`needs_rollback` 的恢复走这份二进制里的回滚：198.18 还在则 `rollback_blocked_dirty_dns`，并且不改 exit node；全局解析器对不上则 `rollback_incomplete`，阶段留在 `needs_rollback`，并拒绝下一次 `takeover.start`。它不凭 pid 向 mihomo 发信号。身份核对后的发信号，以及 Rust 回滚不能恢复时的操作步骤，仍是 Python `sudo nmd macos rollback`。`sudo nmd macos takeover` 仍走 Python，因为 root 不执行检出里的构建产物。睡眠唤醒和同秒重复回退仍未核实。单元测试里的第二次回退不是真机上的同秒竞态。
 **`nmd update` 只更新磁盘代码，不重载进程。** 已安装守护时，`nmd apply`
 （`refresh` 同义）若这次重载需要地理数据，先补齐缺少的文件，再做只读预检，通过后才执行 `nmd macos daemon restart`。
 它不跑 Linux 的网络部署，不调用 `takeover-start`，也不改 `on_boot`。
@@ -336,3 +338,23 @@ sudo ./nmd macos accept --inputs /PATH/TO/inputs.json \
 ## 后续实机验收
 
 验证长时间运行、真实应用请求、重复回退、睡眠唤醒、原生 IPv6 及原网络恢复。
+## Rust 隔离验收
+
+默认构建不启用 Rust 切网；不要在日用 Mac、仅有 SSH 的机器或原 Python 守护仍运行的机器上做这组试验。使用能在本地控制台撤回网络变更的独立 macOS，保留一个干净系统快照。记录 Git 提交、`nmd version --build`、系统、Mihomo 和 Tailscale 版本。下面只定义验收，不代表已经通过。
+
+- 手动验收构建使用 `cargo build --release --locked --features isolated-cutover --manifest-path apps/nmd/Cargo.toml`。经正常安装路径安装这份二进制，确认进程用的是已安装产物，不用 sudo 执行检出目录里的 `target/`。只有 root 所有的已安装目录旁存在内容为 `nmd-macos-manual-cutover` 的 `native-cutover.experimental` 文件才打开实验入口。先保持 `on_boot=false`。
+- 事先准备可信、root 所有、不可由普通用户置换的 Mihomo 与官方 Tailscale CLI。默认捆绑路径在 `/Library/Application Support/nmd/`；已存在的其他合格 Tailscale 路径也可用。状态目录下私有 `geodata/` 需有 `Country.mmdb` 和 `geosite.dat`，不用临时下载作为就绪条件。先用原网络完成已知域名、出口、Tailnet 地址与源网卡 DNS 基线。至少分别验证普通域名、MagicDNS 和实际使用的 split DNS 后缀。
+- 手动试运行用 `nmd macos daemon takeover-start --rollback-after 5m`，随后查状态；`takeover_starting` 只表示已安全放行启动，不等于切网成功。要看到 `active`，核对 Mihomo 身份、Tailnet 路由、native DNS 和通过代理的请求。分别验证手动停止、绝对截止到时、Mihomo 提前退出和健康故障。失败须留 `needs_rollback` 且拒绝再次接管，不得把 DNS 回读失败当作恢复。
+- 单独测控制器被中断：先阻止 launchd 自动重启掩盖结果，再在隔离环境中停止控制器进程。确认独立守卫按该会话固定快照恢复；恢复结果不能归功于后来启动的新守护。同一用例再用正常 launchd 做重启恢复验证。分别验证健康唤醒和跨截止唤醒；两者都不得启动新接管。
+- 手动用例全部通过后才单独使用 `isolated-on-boot` 构建做开机试验。配置只在该隔离机器上显式开启，安装期的保护保持不变。验证同次开机重启不会重入、真重启后只接管一次、上一会话失败时不自动重试切网。
+  - 先确认 Tailscale 已设置登录时启动。系统守护可以先提供状态查询和恢复服务。获得本次开机接管资格后，最多等待 15 分钟，约每 2 秒检查一次，不并发探测。登录、连接、代理节点 TCP 检查、基线等待和稳定性确认共用这个期限。慢探测完成后再继续，重试不延长截止时间。
+  - 在本机使用的独立版 Tailscale 上，若需要连接，等待 IPv4 默认路由、本地用户登录和该用户的 Tailscale 应用进程。只有 macOS 列出唯一启用且明确为 Disconnected 的 `io.tailscale.ipn.macsys` 服务，才按其 UUID 调用 `/usr/sbin/scutil --nc start`。若同一服务显示 Connected，但 Tailscale 后端明确为 Stopped、无登录请求，偏好确认 WantRunning=false 且 LoggedOut=false，则仅用受信 CLI 执行无参数的 `tailscale up`。单次等待最多 15 秒，期间仍处理状态查询和停止请求。`scutil --nc start` 仍限时 2 秒。命令失败或发出请求后仍处于断开状态时，至少间隔 30 秒再试，两种连接方式合计最多 30 次。每次都重新检查，正在连接、后端已在线或服务身份不明时不发起请求。不修改登录项、按需连接规则或出口偏好，不提供登录凭据。不会按服务名称猜测，不主动启动其他 VPN。手动接管和回退都不执行该步骤。
+  - 轮询守护 IPC 的 `status`，记录连接尝试次数 `boot_connect_attempts`、最近一次方式 `boot_connect_method`（`vpn_start` 或 `tailscale_up`）、最近一次结果 `boot_connect`（未请求 `not_requested`、已请求 `requested`、失败 `failed`）、连续就绪次数 `boot_ready_streak`、`boot_waiting` 和 `boot_reason`。连接命令失败后继续观察，配置或信任校验失败、取消或超时（`boot_network_timeout`）终止本次自动接管，同次开机重载不重试。停止会取消后续动作，不会断开已请求的 Tailscale 连接。接管快照以 Tailscale 在线的原网为准，NMD 回退时保留该连接。
+  - 后端在线且路由就绪后，按已校验的 `takeover.inputs.server` 和 `port` 对实际代理节点做 TCP 握手，不发送应用数据。每次最多 3 秒，剩余时间不足时按剩余时间限时。模拟后端先上线、节点稍后可达。节点不可达时应看到 `boot_proxy_tcp_unavailable`，连续次数清零，在原期限内继续探测。仅节点不可达不会再次触发 `tailscale up`。节点一直不可达时应以 `boot_network_timeout` 结束，保持原网络。
+  - 分别验证已联网和登录后仍断开两条路径。全程不手动点击 Connect，不发送手动接管请求。断开用例要核对请求次数、结果和 VPN 状态从断开变为已连接的过程。必须连续 3 次同时观察到可用的 IPv4 默认路由、唯一的 Tailnet `utun` 接口、`tailscale status --json` 的 `BackendState=Running`、`Self.Online=true` 和节点 TCP 可达，才进入接管预检。任何一次检查未通过，连续次数清零。预检完成后、写入接管会话前再次复核。此时若节点 TCP 失败，仍在原期限内重新等待连续 3 次就绪。开始写入会话后不重试接管。观察到 `active` 并通过上面的网络核对，才能判定接管成功。若 Tailscale 自行连上，只能确认已联网路径。
+  - 单独验证 Rust 主动连接时，须获得临时断开授权。先保存仍在线的原网基线并核对本地恢复作业，确认同次开机不会接管后，才由本机验收控制器执行一次 `tailscale down`，核实同一服务断开后重启。分别记录 VPN 扩展与后端，断开可表现为扩展 Disconnected 且聚合路由撤下，或扩展 Connected 但已登录的后端为 Stopped 且 WantRunning=false。仅看命令退出码或 VPN 的 Connected 无法确认后端状态。不要退出账户、更改登录项或按需连接规则。登录后不手动连接。记录 VPN 状态、Rust 请求计数、请求结果和后续在线及路由证据。若服务自行恢复、计数为零或由撤场救援连上，不能判定 Rust 主动连接通过。失败时先停止试验，再由本地恢复流程重连原服务并核对原出口和偏好。
+  - 需要区分开机变化与回退变化时，隔离验收控制器在重启前于私有测试状态目录创建空文件 `boot-baseline.pending`。Tailscale 连接不受影响。守护首次确认后端在线、路由就绪且实际节点 TCP 可达后报告 `waiting_for_boot_baseline`。观察器用 [macos_boot_acceptance.py](../scripts/macos_boot_acceptance.py) 的 `capture_before_handoff` 在同次开机的 direct 阶段采集并保存原网，核实采样前后仍在等待，才移除文件。随后仍须连续 3 次就绪。采样失败不放行，等待仍受 15 分钟总限约束。未创建文件的启动不依赖观察器。
+  - 同一次开机的回退严格比较原始路由。只有两次采样的系统启动会话 UUID 证实跨重启，且目标、接口、作用域、实际网关、路径和连通性一致，才将单纯的 `link#` 编号变化单列。记录原始差异和比较结果，禁止忽略接口变化。缺少本次开机基线时不能判断回退恢复了双栈。
+  - 仅在跨重启比较时，允许完整样本中的 IPv6 HTTPS 从不可用或仅 IPv4 映射变为真实 IPv6 可用。须保留 IPv4、同时查到 A 和 AAAA 且系统返回双栈，记录原始变化。其他差异照常检查。此例外不适用于同次开机的回退或分时复查。
+  - 切网前后保留普通域名的系统解析地址族，分别查询 A 和 AAAA，并用直连 HTTPS 核对实际 IPv6 对端。原网没有 AAAA 不单独判故障，IPv4 映射地址不能证明 IPv6。按回退确认时刻起算，在第 5、15、30、60 秒只读复查，记录实际时间。短暂波动、持续缺失、反复变化和采样不全分别记录。任何差异都保留并停止后续试验，不能用末次成功覆盖前面的异常。
+- 每次回退后，不能只看退出码：确认原出口、accept-dns、LAN 偏好、服务 DNS、默认/Tailnet 路由和原有代理开关；用基线域名重跑查询与连接。失败从本地控制台恢复，不能继续部署或开新一轮接管。通过前保留 Python 和现有安装保护。

@@ -7,8 +7,12 @@
 //! (`apply`, `refresh`, `install`, `monitor install`, `update`, `adopt`,
 //! `bootstrap`). Anything else, including extra flags, stays on Python so
 //! argparse's error text is unchanged. Root still delegates every command
-//! except that Linux lifecycle. `monitor run` and `gui` defer back here
-//! when argparse would.
+//! except that Linux lifecycle, unless this process is the installed
+//! macOS daemon binary. `monitor run` and `gui` defer back here
+//! when argparse would. Unix delegation is the `python3 -c` trampoline.
+//! Windows delegation from `nmd.ps1` uses `NMD_PYTHON` when
+//! `NMD_REQUIRE_SAFE_PYTHON=1` and does not search `PATH`.
+//! Socket probes and the Python bridge use that same choice.
 
 use crate::capabilities::{capabilities_json, host_platform};
 use crate::checkout::{canonical, find_checkout};
@@ -132,6 +136,17 @@ fn bare_config_path(path: &OsStr) -> Option<PathBuf> {
 }
 
 pub fn execute(args: &[OsString]) -> i32 {
+    // The launchers also scan this literal without running an old artifact.
+    if args.len() == 2 && args[0] == "version" && args[1] == "--build" {
+        return crate::output::print_line(concat!(
+            "NMD_BUILD_REVISION=",
+            env!("NMD_BUILD_REVISION"),
+            ";"
+        ));
+    }
+    if let Some(code) = crate::macos::try_execute(args) {
+        return code;
+    }
     match route(args, current_euid()) {
         Route::Capabilities => write_stdout(&capabilities_json(host_platform())),
         Route::Version => with_checkout(crate::managed::version_at),
@@ -230,8 +245,8 @@ fn python_command(entry: &Path, args: &[OsString]) -> Command {
     command
 }
 
-fn python_launch_error(error: &io::Error) -> i32 {
-    eprintln!("ERROR: 无法执行 python3 ({error})。");
+fn python_launch_error(label: &str, error: &io::Error) -> i32 {
+    eprintln!("ERROR: 无法执行 {label} ({error})。");
     if error.kind() == io::ErrorKind::NotFound {
         127
     } else {
@@ -243,7 +258,7 @@ fn python_launch_error(error: &io::Error) -> i32 {
 fn exec_python(entry: &Path, args: &[OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let error = python_command(entry, args).exec();
-    python_launch_error(&error)
+    python_launch_error("python3", &error)
 }
 
 #[cfg(windows)]
@@ -252,17 +267,206 @@ fn exec_python(entry: &Path, args: &[OsString]) -> i32 {
     // on Windows, so waiting on that python3 drops the manager's status.
     // Run the script directly and return its code. Unix still execs the
     // trampoline, and the trampoline text stays identical to the shell.
+    // `nmd.ps1` sets NMD_REQUIRE_SAFE_PYTHON so this path does not search
+    // PATH for an interpreter Smart App Control would block.
     let Some(root) = entry.parent() else {
         eprintln!("ERROR: 找不到这份检出，不能把命令交给 Python。");
         return 1;
     };
-    let mut command = Command::new("python3");
+    let require_safe =
+        std::env::var_os("NMD_REQUIRE_SAFE_PYTHON").is_some_and(|value| value == OsStr::new("1"));
+    let configured = std::env::var_os("NMD_PYTHON");
+    let program = match choose_windows_python(configured.as_deref(), require_safe) {
+        WindowsPython::Program(program) => program,
+        WindowsPython::Missing => {
+            eprintln!("ERROR: 没有可用的 Python 3.9+，不能把命令交给 Python。");
+            return 127;
+        }
+        WindowsPython::Blocked => {
+            eprintln!("ERROR: 不能使用 NMD_PYTHON 指向的解释器。");
+            return 1;
+        }
+        WindowsPython::Relative => {
+            eprintln!("ERROR: NMD_PYTHON 必须是绝对路径。");
+            return 1;
+        }
+    };
+    let label = if configured.as_ref().is_some_and(|value| !value.is_empty()) {
+        "NMD_PYTHON"
+    } else {
+        "python3"
+    };
+    let mut command = Command::new(&program);
     command.arg(root.join("scripts").join("manager.py"));
     command.args(args);
     match command.status() {
         Ok(status) => status.code().unwrap_or(1),
-        Err(error) => python_launch_error(&error),
+        Err(error) => python_launch_error(label, &error),
     }
+}
+
+/// Which interpreter a Windows delegation may start.
+///
+/// The decision is pure so Linux tests can lock the same path rules Windows
+/// uses. `Path::is_absolute` is not used: on Unix a `C:\...` string is relative.
+#[cfg(any(windows, test))]
+enum WindowsPython {
+    Program(OsString),
+    Missing,
+    Blocked,
+    Relative,
+}
+
+#[cfg(any(windows, test))]
+fn choose_windows_python(nmd_python: Option<&OsStr>, require_safe: bool) -> WindowsPython {
+    let configured = nmd_python.filter(|value| !value.is_empty());
+    let Some(value) = configured else {
+        return if require_safe {
+            WindowsPython::Missing
+        } else {
+            WindowsPython::Program(OsString::from("python3"))
+        };
+    };
+    if blocked_python_reason(value).is_some() {
+        return WindowsPython::Blocked;
+    }
+    if !windows_absolute(value) {
+        return WindowsPython::Relative;
+    }
+    WindowsPython::Program(value.to_os_string())
+}
+
+/// Interpreter selection shared by Windows delegation, socket probes, and the
+/// Python bridge.
+///
+/// `Selected` is an absolute `NMD_PYTHON` that passed the block list.
+/// `Default` means the variable is unset and safe mode is off, so callers
+/// keep their historical PATH lookup. `Refuse` means safe mode is on without
+/// an acceptable interpreter, or `NMD_PYTHON` was set but blocked or relative:
+/// do not search PATH. A PATH search can start at a uv launcher Smart App
+/// Control blocks, or miss an interpreter `Find-NmdPython` found outside PATH.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WindowsPythonChoice {
+    Selected(OsString),
+    Default,
+    Refuse,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_python_choice(
+    nmd_python: Option<&OsStr>,
+    require_safe: bool,
+) -> WindowsPythonChoice {
+    match choose_windows_python(nmd_python, require_safe) {
+        WindowsPython::Program(program) if windows_absolute(&program) => {
+            WindowsPythonChoice::Selected(program)
+        }
+        WindowsPython::Program(_) => WindowsPythonChoice::Default,
+        WindowsPython::Missing | WindowsPython::Blocked | WindowsPython::Relative => {
+            WindowsPythonChoice::Refuse
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn current_windows_python_choice() -> WindowsPythonChoice {
+    let require_safe =
+        std::env::var_os("NMD_REQUIRE_SAFE_PYTHON").is_some_and(|value| value == OsStr::new("1"));
+    let configured = std::env::var_os("NMD_PYTHON");
+    windows_python_choice(configured.as_deref(), require_safe)
+}
+
+#[cfg(any(windows, test))]
+fn windows_absolute(path: &OsStr) -> bool {
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    if bytes
+        .first()
+        .is_some_and(|byte| *byte == b'/' || *byte == b'\\')
+    {
+        return true;
+    }
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Lexical block list shared with `scripts/nmd_windows.py` `blocked_reason`.
+/// Separators are both `\` and `/` so a Windows path is judged the same on
+/// the Linux and macOS test hosts.
+#[cfg(any(windows, test))]
+pub(crate) fn blocked_python_reason(path: &OsStr) -> Option<&'static str> {
+    let text = path.to_string_lossy();
+    if text.contains('\0') {
+        return Some("unsafe_path");
+    }
+    let parts = path_parts(&text);
+    for window in parts.windows(2) {
+        if window[0].eq_ignore_ascii_case(".local") && window[1].eq_ignore_ascii_case("bin") {
+            return Some("smart_app_control_local_bin");
+        }
+        if window[0].eq_ignore_ascii_case("microsoft")
+            && window[1].eq_ignore_ascii_case("windowsapps")
+        {
+            return Some("windowsapps_stub");
+        }
+    }
+    if uv_venv_script(&text) {
+        return Some("smart_app_control_uv_venv");
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn path_parts(text: &str) -> Vec<&str> {
+    text.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn uv_venv_script(text: &str) -> bool {
+    let Some(parent) = parent_str(text) else {
+        return false;
+    };
+    let name = parent.rsplit(['/', '\\']).next().unwrap_or("");
+    if !name.eq_ignore_ascii_case("scripts") {
+        return false;
+    }
+    let Some(grand) = parent_str(parent) else {
+        return false;
+    };
+    let sep = if parent.as_bytes().get(grand.len()) == Some(&b'\\') {
+        '\\'
+    } else {
+        '/'
+    };
+    let cfg = format!("{grand}{sep}pyvenv.cfg");
+    let Ok(body) = std::fs::read_to_string(cfg) else {
+        return false;
+    };
+    body.lines().any(line_is_uv_marker)
+}
+
+#[cfg(any(windows, test))]
+fn parent_str(text: &str) -> Option<&str> {
+    let trimmed = text.trim_end_matches(['/', '\\']);
+    let index = trimmed.rfind(['/', '\\'])?;
+    Some(&trimmed[..index])
+}
+
+#[cfg(any(windows, test))]
+fn line_is_uv_marker(line: &str) -> bool {
+    let line = line.trim();
+    let Some(head) = line.get(..2) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("uv") {
+        return false;
+    }
+    line[2..].trim_start().starts_with('=')
 }
 
 #[cfg(unix)]
@@ -502,7 +706,7 @@ fn shell_trampoline(script: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{route, shell_trampoline, Route, PYTHON_TRAMPOLINE};
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
 
     fn owned(values: &[&str]) -> Vec<OsString> {
         values.iter().copied().map(OsString::from).collect()
@@ -791,5 +995,131 @@ mod tests {
             assert_eq!(route(&owned(argv), Some(1000)), Route::Delegate, "{argv:?}");
             assert_eq!(route(&owned(argv), Some(0)), Route::Delegate, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn windows_delegation_refuses_blocked_and_relative_interpreters() {
+        use super::{blocked_python_reason, choose_windows_python, WindowsPython};
+        assert!(matches!(
+            choose_windows_python(None, false),
+            WindowsPython::Program(program) if program == "python3"
+        ));
+        assert!(matches!(
+            choose_windows_python(Some(OsStr::new("")), true),
+            WindowsPython::Missing
+        ));
+        assert!(matches!(
+            choose_windows_python(None, true),
+            WindowsPython::Missing
+        ));
+        let blocked = [
+            r"C:\Users\a\.local\bin\python.exe",
+            "C:/Users/a/.local/bin/python.exe",
+            r"C:\Users\a\AppData\Local\Microsoft\WindowsApps\python.exe",
+            r"C:\Users\a\AppData\Local\microsoft\windowsapps\python.exe",
+        ];
+        for path in blocked {
+            assert!(blocked_python_reason(OsStr::new(path)).is_some(), "{path}");
+            assert!(matches!(
+                choose_windows_python(Some(OsStr::new(path)), false),
+                WindowsPython::Blocked
+            ));
+        }
+        assert!(matches!(
+            choose_windows_python(Some(OsStr::new(r"python.exe")), false),
+            WindowsPython::Relative
+        ));
+        assert!(matches!(
+            choose_windows_python(Some(OsStr::new(r"C:python.exe")), true),
+            WindowsPython::Relative
+        ));
+        for path in [
+            r"C:\Python\python.exe",
+            "C:/Python/python.exe",
+            r"\\server\share\python.exe",
+        ] {
+            assert!(blocked_python_reason(OsStr::new(path)).is_none(), "{path}");
+            assert!(matches!(
+                choose_windows_python(Some(OsStr::new(path)), true),
+                WindowsPython::Program(_)
+            ));
+        }
+        assert!(
+            blocked_python_reason(OsStr::new(r"D:\repo\apps\nmd\target\release\nmd.exe")).is_none()
+        );
+    }
+
+    #[test]
+    fn windows_python_choice_matches_delegation_rules() {
+        use super::{windows_python_choice, WindowsPythonChoice};
+        assert_eq!(
+            windows_python_choice(None, false),
+            WindowsPythonChoice::Default
+        );
+        assert_eq!(
+            windows_python_choice(None, true),
+            WindowsPythonChoice::Refuse
+        );
+        assert_eq!(
+            windows_python_choice(Some(OsStr::new("")), true),
+            WindowsPythonChoice::Refuse
+        );
+        assert_eq!(
+            windows_python_choice(Some(OsStr::new(r"C:\Users\a\.local\bin\python.exe")), true),
+            WindowsPythonChoice::Refuse
+        );
+        assert_eq!(
+            windows_python_choice(
+                Some(OsStr::new(
+                    r"C:\Users\a\AppData\Local\Microsoft\WindowsApps\python.exe"
+                )),
+                false
+            ),
+            WindowsPythonChoice::Refuse
+        );
+        assert_eq!(
+            windows_python_choice(Some(OsStr::new(r"python.exe")), false),
+            WindowsPythonChoice::Refuse
+        );
+        assert_eq!(
+            windows_python_choice(Some(OsStr::new(r"C:\Python\python.exe")), true),
+            WindowsPythonChoice::Selected(OsString::from(r"C:\Python\python.exe"))
+        );
+        assert_eq!(
+            windows_python_choice(Some(OsStr::new(r"\\server\share\python.exe")), false),
+            WindowsPythonChoice::Selected(OsString::from(r"\\server\share\python.exe"))
+        );
+    }
+
+    #[test]
+    fn windows_delegation_blocks_a_uv_venv_scripts_interpreter() {
+        use super::{blocked_python_reason, line_is_uv_marker};
+        assert!(line_is_uv_marker("uv = 1"));
+        assert!(line_is_uv_marker("UV=1"));
+        assert!(!line_is_uv_marker("# uv = 1"));
+        assert!(!line_is_uv_marker("uvenv = 1"));
+        let root = std::env::temp_dir().join(format!(
+            "nmd-uv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let scripts = root.join("Scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(root.join("pyvenv.cfg"), "home = /usr\nuv = 1\n").unwrap();
+        let python = scripts.join("python.exe");
+        std::fs::write(&python, b"").unwrap();
+        assert_eq!(
+            blocked_python_reason(python.as_os_str()),
+            Some("smart_app_control_uv_venv")
+        );
+        std::fs::write(root.join("pyvenv.cfg"), "home = /usr\n").unwrap();
+        assert_eq!(blocked_python_reason(python.as_os_str()), None);
+        let plain = root.join("python.exe");
+        std::fs::write(&plain, b"").unwrap();
+        assert_eq!(blocked_python_reason(plain.as_os_str()), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

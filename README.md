@@ -27,7 +27,7 @@ cd ~/Projects/network-monitor-and-diagnostics
 普通面板可在「设置与帮助」编辑用户的 `monitor.json`。本机前台采样用 `nmd monitor run`，
 可选的常驻守护负责监督后台采集并提供面板。使用方式见 [macOS 使用说明](docs/macos.md)。
 单次前台接管和常驻守护接管均须显式选用。新机器配置常驻守护从 `nmd onboard` 开始，
-需要已安装的官方 Tailscale。接管与回退细节见 [macOS 共存实验](docs/macos-mihomo-tailscale.md)。
+需要已安装的官方 Tailscale。默认 Rust 构建不切网，管理员可显式启用 [Rust 常驻接管](docs/macos.md#rust-常驻接管)。接管与回退细节见 [macOS 共存实验](docs/macos-mihomo-tailscale.md)。
 
 ## Windows 本机采集
 

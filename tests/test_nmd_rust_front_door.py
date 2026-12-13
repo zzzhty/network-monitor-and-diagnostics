@@ -50,6 +50,33 @@ class ShimPolicyTests(unittest.TestCase):
             self.assertEqual(result.stdout, "ok")
             self.assertFalse(capture.exists())
 
+    def may_exec(self, root, uid, choice):
+        result = _bash(
+            'source "$1"; if nmd_may_exec_checkout_binary "$2" "$3" "$4"; then printf yes; else printf no; fi',
+            str(NMD), str(root), str(uid), str(choice))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_root_never_execs_a_checkout_or_unsafe_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = _executable(root / "apps/nmd/target/release/nmd")
+            self.assertEqual(self.may_exec(root, "0", binary), "no")
+            self.assertEqual(self.may_exec(root, "", binary), "no")
+            self.assertEqual(self.may_exec(root, "1000", binary), "yes")
+            outside = _executable(root / "nmd-bin" / "nmd")
+            self.assertEqual(self.may_exec(root, "1000", outside), "no")
+            link = root / "apps/nmd/target/debug/nmd"
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(binary)
+            self.assertEqual(self.may_exec(root, "1000", link), "no")
+            binary.chmod(0o775)
+            self.assertEqual(self.may_exec(root, "1000", binary), "no")
+            binary.chmod(0o707)
+            self.assertEqual(self.may_exec(root, "1000", binary), "no")
+            binary.chmod(0o755)
+            self.assertEqual(self.may_exec(root, "1000", binary), "yes")
+
     def test_root_and_unknown_uid_stay_on_python(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -115,7 +142,8 @@ class ShimPolicyTests(unittest.TestCase):
             capture = base / "which"
             pwd_path = base / "pwd"
             binary = real / "apps/nmd/target/debug/nmd"
-            _write(binary, "#!/bin/sh\necho real > \"$NMD_TEST_CAPTURE\"\npwd > \"$NMD_TEST_PWD\"\nexit 3\n")
+            marker = _init_revision(real)
+            _write(binary, f"#!/bin/sh\n# {marker}\necho real > \"$NMD_TEST_CAPTURE\"\npwd > \"$NMD_TEST_PWD\"\nexit 3\n")
             decoy = linkdir / "apps/nmd/target/debug/nmd"
             _write(decoy, "#!/bin/sh\necho decoy > \"$NMD_TEST_CAPTURE\"\nexit 4\n")
             invoked = linkdir / "nmd"
@@ -161,9 +189,10 @@ class ShimPolicyTests(unittest.TestCase):
             script.write_text(NMD.read_text(encoding="utf-8"), encoding="utf-8")
             script.chmod(0o755)
             capture = base / "which"
+            marker = _init_revision(base)
             _write(
                 base / "apps/nmd/target/debug/nmd",
-                "#!/bin/sh\necho front-door > \"$NMD_TEST_CAPTURE\"\nexit 3\n")
+                f"#!/bin/sh\n# {marker}\necho front-door > \"$NMD_TEST_CAPTURE\"\nexit 3\n")
             fake_id = base / "bin/id"
             _write(fake_id, "#!/bin/sh\necho 0\n")
             env = os.environ.copy()
@@ -172,6 +201,25 @@ class ShimPolicyTests(unittest.TestCase):
             result = _run([str(script), "status"], env=env)
             self.assertEqual(result.returncode, 3, result.stderr)
             self.assertEqual(capture.read_text(encoding="utf-8").strip(), "front-door")
+
+    def test_stale_release_cannot_mask_current_debug(self):
+        self.assert_non_root()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry = _write(root / "nmd", NMD.read_text(encoding="utf-8"))
+            marker = _init_revision(root)
+            release = root / "apps/nmd/target/release/nmd"
+            debug = root / "apps/nmd/target/debug/nmd"
+            _write(release, "#!/bin/sh\nprintf stale\nexit 42\n")
+            _write(debug, f"#!/bin/sh\n# {marker}\nprintf current\n")
+            result = _run([str(entry), "machine", "capabilities"])
+            self.assertEqual((result.returncode, result.stdout), (0, "current"))
+            debug.unlink()
+            shim = _write(root / "bin/python3", "#!/bin/sh\nexit 47\n")
+            env = dict(os.environ, PATH=str(shim.parent) + os.pathsep + os.environ["PATH"])
+            result = _run([str(entry), "machine", "capabilities"], env=env)
+            self.assertEqual(result.returncode, 47, result.stderr)
+            self.assertIn("重新构建 Rust", result.stderr)
 
     def test_built_front_door_answers_capabilities_without_python(self):
         if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -284,6 +332,17 @@ class ShimPolicyTests(unittest.TestCase):
                 self.assertEqual(native.stderr, real.stderr, args)
 
 
+def _init_revision(root):
+    for argv in (["init", "-q"], ["-c", "user.email=fixture@example.invalid",
+                                  "-c", "user.name=fixture", "-c", "commit.gpgsign=false",
+                                  "commit", "--allow-empty", "-qm", "fixture"]):
+        result = _run(["git", "-C", str(root), *argv])
+        if result.returncode:
+            raise AssertionError(result.stderr)
+    head = _run(["git", "-C", str(root), "rev-parse", "HEAD"]).stdout.strip()
+    return f"NMD_BUILD_REVISION={head};"
+
+
 def _which(name):
     for directory in os.environ.get("PATH", "").split(os.pathsep):
         candidate = Path(directory) / name
@@ -317,7 +376,20 @@ class ShimSyntaxTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         text = NMD.read_text(encoding="utf-8")
         self.assertIn("/usr/bin/id -u", text)
+        self.assertGreaterEqual(text.count("/usr/bin/id -u"), 2)
+        self.assertIn("nmd_may_exec_checkout_binary", text)
+        self.assertLess(text.index("nmd_may_exec_checkout_binary \"$root\""), text.index('exec "$choice"'))
+        self.assertLess(text.index('exec "$choice"'), text.index("python3 -c"))
         self.assertIn("os.execv(sys.executable", text)
+        for relative in (
+            "apps/nmd/target/release/nmd",
+            "apps/nmd/target/release/nmd.exe",
+            "apps/nmd/target/debug/nmd",
+            "apps/nmd/target/debug/nmd.exe",
+        ):
+            self.assertIn(relative, text)
+            self.assertIn(relative, (ROOT / "scripts/install_scope.py").read_text(encoding="utf-8"))
+            self.assertIn(relative, (ROOT / "apps/nmd/src/scope_install.rs").read_text(encoding="utf-8"))
         mode = NMD.stat().st_mode
         self.assertTrue(mode & stat.S_IXUSR)
 

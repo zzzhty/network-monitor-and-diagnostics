@@ -1808,6 +1808,9 @@ _COMMAND_TABLE = (
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if list(argv) == ["version", "--build"]:
+        print("NMD_BUILD_REVISION=python;")
+        return
     command = argv[0] if argv else "help"
     platform = nmd_platform.name()
     if command in _ABSENT_COMMANDS:

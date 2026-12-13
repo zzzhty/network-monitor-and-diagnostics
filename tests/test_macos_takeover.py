@@ -1830,7 +1830,19 @@ class ContractPins(unittest.TestCase):
         self.assertEqual(mod.validate_minutes(480), 480)
 
 
-class CLITests(unittest.TestCase):
+class IsolatedDaemonCase(unittest.TestCase):
+    def setUp(self):
+        # Keep the real presence check but point it at this test's socket path.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.daemon_socket = Path(directory.name) / "nmd-daemon.sock"
+        conflict = mod._daemon_conflict
+        probe = patch.object(mod, "_daemon_conflict", lambda: conflict(self.daemon_socket))
+        probe.start()
+        self.addCleanup(probe.stop)
+
+
+class CLITests(IsolatedDaemonCase):
     def record(self, table, **overrides):
         for record, _ in run_takeover(table, **overrides):
             return record
@@ -2034,9 +2046,9 @@ class CLITests(unittest.TestCase):
                 with self.assertRaisesRegex(mod.TakeoverError, "production_state_forbidden"):
                     mod.assert_acceptance_state(path)
         table = Table()
-        with patch.object(mod, "_daemon_conflict", return_value=True):
-            with self.assertRaisesRegex(mod.TakeoverError, "daemon_conflict"):
-                self.record(table, external_rollback=True)
+        self.daemon_socket.touch()
+        with self.assertRaisesRegex(mod.TakeoverError, "daemon_conflict"):
+            self.record(table, external_rollback=True)
         self.assertEqual(table.mutations, [])
 
     def test_a_live_watchdog_blocks_another_accept_in_the_same_directory(self):
@@ -2305,7 +2317,7 @@ class CLITests(unittest.TestCase):
                 manager.main(["macos", "rollback"])
 
 
-class PowerAndSentinelTests(unittest.TestCase):
+class PowerAndSentinelTests(IsolatedDaemonCase):
     """Watchdog death and sleep/wake. Clocks and observations are injected.
 
     Nothing here sleeps a Mac or touches a live network. ``sleep_wake_verified``

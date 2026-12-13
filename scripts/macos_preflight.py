@@ -343,20 +343,44 @@ def _trusted_file(path, uid):
     return "ok"
 
 
+def _is_checkout_build(path):
+    parts = Path(path).parts
+    return any(parts[index] == "target" and parts[index + 1] in ("debug", "release")
+               for index in range(len(parts) - 1))
+
+
+_INSTALLED_DAEMON = "/Library/Application Support/nmd/nmd"
+
+
 def _program_target(arguments, config_path):
     """How a parsed argv relates to this install's run-user collector.
 
-    The shape has to be the five arguments the installer writes. A path that
-    merely contains the letters ``nmd`` is not this collector.
+    New installs are eight arguments beginning with the root-owned
+    installed binary. Recorded jobs keep the five-argument Python shape.
+    ``target/debug`` and ``target/release`` are not this collector, and a
+    path that merely contains the letters ``nmd`` is not either.
     """
-    if (not isinstance(arguments, list) or len(arguments) != 5
+    if (not isinstance(arguments, list)
             or any(not isinstance(item, str) or not item for item in arguments)):
         return "wrong_instance"
-    python, script, verb, flag, configured = arguments
-    if (not Path(python).is_absolute() or not Path(script).is_absolute()
-            or Path(script).name != "nmd_daemon.py"
-            or verb != "run-user" or flag != "--config"
-            or not Path(configured).is_absolute()):
+    if len(arguments) == 5:
+        python, script, verb, flag, configured = arguments
+        if (not Path(python).is_absolute() or not Path(script).is_absolute()
+                or Path(script).name != "nmd_daemon.py"
+                or verb != "run-user" or flag != "--config"
+                or not Path(configured).is_absolute()
+                or _is_checkout_build(python) or _is_checkout_build(script)
+                or _is_checkout_build(configured)):
+            return "wrong_instance"
+    elif len(arguments) == 8:
+        binary, macos, daemon, verb, flag, configured, home_flag, home = arguments
+        if (binary != _INSTALLED_DAEMON or macos != "macos" or daemon != "daemon"
+                or verb != "run-user" or flag != "--config" or home_flag != "--home"
+                or not Path(configured).is_absolute() or not Path(home).is_absolute()
+                or _is_checkout_build(binary) or _is_checkout_build(configured)
+                or _is_checkout_build(home)):
+            return "wrong_instance"
+    else:
         return "wrong_instance"
     same = _same_regular_file(configured, config_path)
     if same is None:

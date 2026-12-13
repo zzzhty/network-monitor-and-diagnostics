@@ -76,6 +76,7 @@ function Test-NmdPythonCandidate {
 }
 
 function Find-NmdPython {
+    param([switch]$Optional)
     $candidates = New-Object System.Collections.Generic.List[string]
     if ($env:NMD_PYTHON) { $candidates.Add($env:NMD_PYTHON) }
     foreach ($name in @('python', 'python3')) {
@@ -110,5 +111,47 @@ function Find-NmdPython {
         $seen[$candidate] = $true
         if (Test-NmdPythonCandidate $candidate) { return $script:NmdPythonExe }
     }
+    if ($Optional) { return }
     Explain-NmdPython
+}
+
+function Test-NmdAcceptableExecutable {
+    param([Parameter(Mandatory)][string]$Path)
+    # Same launcher block as Python: .local\bin, WindowsApps, and a uv venv
+    # Scripts\python.exe. A checkout nmd.exe is owner-writable; that is not
+    # the POSIX group/other bit the Unix front door rejects.
+    if (Test-NmdBlockedPython $Path) { return $false }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    if ($item.PSIsContainer) { return $false }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+    return $true
+}
+
+function Find-NmdExecutable {
+    param([Parameter(Mandatory)][string]$Root)
+    $git = Get-Command git -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
+    if (-not $git) { return }
+    $result = Invoke-NmdQuiet -Program $git.Source -ArgumentList @('-C', $Root, 'rev-parse', '--verify', 'HEAD')
+    if (-not $result.Ok -or $result.Output -notmatch '^[0-9a-f]{40,64}$') { return }
+    $marker = 'NMD_BUILD_REVISION=' + $result.Output + ';'
+    $skipped = $false
+    foreach ($relative in @(
+            'apps\nmd\target\release\nmd.exe',
+            'apps\nmd\target\debug\nmd.exe')) {
+        $candidate = Join-Path $Root $relative
+        if (-not (Test-NmdAcceptableExecutable $candidate)) { continue }
+        try {
+            $data = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($candidate))
+            if ($data.Contains($marker)) { return $candidate }
+            $skipped = $true
+        } catch { continue }
+    }
+    if ($skipped) {
+        [Console]::Error.WriteLine('NMD: Rust 构建产物与当前检出版本不匹配；回退到 Python。请重新构建 Rust。')
+    }
 }

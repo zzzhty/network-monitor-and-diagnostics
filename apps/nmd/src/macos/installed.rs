@@ -1,0 +1,1577 @@
+//! Native entry for the root-owned installed binary only.
+//!
+//! A checkout `target/debug` or `target/release` path returns `None` so
+//! `dispatch` still execs Python. Root never execs that checkout binary.
+//! `supervise` and `run-user` stay in this process, so launchd's argv
+//! stays the plist. A non-root elevation `exec`s `sudo -- <python>`,
+//! and does not leave this process as a parent.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use std::os::unix::process::CommandExt;
+
+use crate::jsonutil::{dumps, object_get, parse_json, Json};
+use crate::output::{current_euid, error_line};
+
+use super::boot::Boot;
+use super::live::{Live, LiveStatus};
+use super::phase::Supervisor;
+use super::plist::{
+    is_checkout_build, is_installed_daemon_path, launch_verdict, BinaryMeta, DirMeta, SOCKET_PATH,
+};
+use super::rollback::{rollback, rollback_snapshot, Host, RollbackReport};
+use super::trust::{reexec_argv, RealFs, TrustEnv};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_signal: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+pub fn try_execute(args: &[OsString]) -> Option<i32> {
+    let exe = std::env::current_exe().ok()?;
+    dispatch_installed(&exe, args)
+}
+
+pub fn dispatch_installed(exe: &Path, args: &[OsString]) -> Option<i32> {
+    if !is_installed_daemon_path(exe) || is_checkout_build(exe) {
+        return None;
+    }
+    Some(run_installed(exe, args))
+}
+
+fn run_installed(exe: &Path, args: &[OsString]) -> i32 {
+    if let Err(message) = verify_installed(exe) {
+        return error_line(message);
+    }
+    match parse_command(args) {
+        Some(CommandKind::Supervise {
+            config,
+            state,
+            home,
+        }) => supervise(&config, &state, &home),
+        Some(CommandKind::RunUser { config, home }) => run_user(&config, &home),
+        Some(CommandKind::Rollback { state, home }) => rollback_command(&state, &home),
+        Some(CommandKind::ExecChild {
+            state,
+            ticket,
+            binary,
+        }) => super::mihomo::exec_child(&state, &ticket, &binary),
+        Some(CommandKind::Watch { state, ticket }) => {
+            if current_euid() != Some(0) {
+                return error_line("not_authorized");
+            }
+            match super::watch::run(
+                &state,
+                0,
+                &ticket,
+                std::io::stdin(),
+                std::io::stdout(),
+                |name| restore_session(&state, name),
+            ) {
+                Ok(true) => 0,
+                Ok(false) => error_line("rollback_incomplete"),
+                Err(code) => error_line(code),
+            }
+        }
+        None => error_line("invalid_arguments"),
+    }
+}
+
+fn verify_installed(exe: &Path) -> Result<(), &'static str> {
+    let meta = fs::symlink_metadata(exe).map_err(|_| "installed_binary_untrusted")?;
+    let file_type = meta.file_type();
+    launch_verdict(
+        exe,
+        &BinaryMeta {
+            uid: meta.uid(),
+            mode: meta.mode() & 0o7777,
+            symlink: file_type.is_symlink(),
+            regular: file_type.is_file(),
+            nlink: meta.nlink(),
+        },
+        &ancestor_metas(exe)?,
+    )
+}
+
+fn ancestor_metas(path: &Path) -> Result<Vec<DirMeta>, &'static str> {
+    let mut current = path
+        .parent()
+        .ok_or("installed_binary_untrusted")?
+        .to_path_buf();
+    let mut metas = Vec::new();
+    loop {
+        let meta = fs::symlink_metadata(&current).map_err(|_| "installed_binary_untrusted")?;
+        let kind = meta.file_type();
+        metas.push(DirMeta {
+            uid: meta.uid(),
+            mode: meta.mode() & 0o777,
+            symlink: kind.is_symlink(),
+            directory: kind.is_dir(),
+        });
+        match current.parent() {
+            Some(parent) if parent != current => current = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    Ok(metas)
+}
+
+enum CommandKind {
+    Supervise {
+        config: PathBuf,
+        state: PathBuf,
+        home: PathBuf,
+    },
+    RunUser {
+        config: PathBuf,
+        home: PathBuf,
+    },
+    Rollback {
+        state: PathBuf,
+        home: PathBuf,
+    },
+    ExecChild {
+        state: PathBuf,
+        ticket: String,
+        binary: String,
+    },
+    Watch {
+        state: PathBuf,
+        ticket: String,
+    },
+}
+
+fn arg_after(args: &[OsString], name: &str) -> Option<PathBuf> {
+    args.windows(2)
+        .find(|pair| pair[0] == name)
+        .map(|pair| PathBuf::from(&pair[1]))
+}
+
+fn parse_command(args: &[OsString]) -> Option<CommandKind> {
+    if args.len() >= 3 && args[0] == "macos" && args[1] == "daemon" && args[2] == "supervise" {
+        Some(CommandKind::Supervise {
+            config: arg_after(args, "--config")?,
+            state: arg_after(args, "--state-dir")?,
+            home: arg_after(args, "--home")?,
+        })
+    } else if args.len() >= 3 && args[0] == "macos" && args[1] == "daemon" && args[2] == "run-user"
+    {
+        Some(CommandKind::RunUser {
+            config: arg_after(args, "--config")?,
+            home: arg_after(args, "--home")?,
+        })
+    } else if args.len() == 9
+        && args[0] == "macos"
+        && args[1] == "daemon"
+        && args[2] == "exec-child"
+        && args[3] == "--state-dir"
+        && args[5] == "--ticket"
+        && args[7] == "--binary"
+    {
+        Some(CommandKind::ExecChild {
+            state: PathBuf::from(&args[4]),
+            ticket: args[6].to_str()?.into(),
+            binary: args[8].to_str()?.into(),
+        })
+    } else if args.len() == 7
+        && args[0] == "macos"
+        && args[1] == "daemon"
+        && args[2] == "watch"
+        && args[3] == "--state-dir"
+        && args[5] == "--ticket"
+    {
+        Some(CommandKind::Watch {
+            state: PathBuf::from(&args[4]),
+            ticket: args[6].to_str()?.into(),
+        })
+    } else if args.first().is_some_and(|arg| arg == "macos")
+        && args.get(1).is_some_and(|arg| arg == "rollback")
+    {
+        Some(CommandKind::Rollback {
+            state: arg_after(args, "--state-dir")?,
+            home: arg_after(args, "--home").unwrap_or_else(|| PathBuf::from("/")),
+        })
+    } else {
+        None
+    }
+}
+
+fn operator_step() -> i32 {
+    let _ = writeln!(
+        std::io::stderr(),
+        "ERROR: Rust rollback could not restore the network. Run: sudo nmd macos rollback"
+    );
+    2
+}
+
+fn sudo_uid() -> Option<u32> {
+    std::env::var("SUDO_UID")
+        .ok()
+        .and_then(|text| text.parse().ok())
+}
+
+fn reexec_python(home: &Path, script_name: &str, script_argv: &[String]) -> i32 {
+    if is_checkout_build(home) || !home.is_absolute() {
+        return operator_step();
+    }
+    let interpreter = match crate::managed::read_setting(home, "python") {
+        Ok(value) => PathBuf::from(value.trim()),
+        Err(_) => return operator_step(),
+    };
+    if is_checkout_build(&interpreter) {
+        return operator_step();
+    }
+    let script = home.join("scripts").join(script_name);
+    let env = TrustEnv {
+        euid: current_euid().unwrap_or(0),
+        sudo_uid: sudo_uid(),
+    };
+    let argv = match reexec_argv(&interpreter, &script, script_argv, &RealFs, &env) {
+        Ok(argv) => argv,
+        Err(_) => return operator_step(),
+    };
+    if argv.iter().any(|item| is_checkout_build(Path::new(item))) {
+        return operator_step();
+    }
+    let error = Command::new(&argv[0]).args(&argv[1..]).exec();
+    let _ = error;
+    operator_step()
+}
+
+fn supervise(config: &Path, state: &Path, home: &Path) -> i32 {
+    if current_euid() != Some(0) {
+        return reexec_python(
+            home,
+            "nmd_daemon.py",
+            &[
+                "supervise".into(),
+                "--config".into(),
+                config.display().to_string(),
+                "--state-dir".into(),
+                state.display().to_string(),
+            ],
+        );
+    }
+    if is_checkout_build(home) {
+        return error_line("checkout_binary_refused");
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MAX, |elapsed| {
+            elapsed.as_secs().try_into().unwrap_or(i64::MAX)
+        });
+    let recovery =
+        super::session::recover(state, now, 0, |snapshot| restore_session(state, snapshot));
+    match recovery {
+        Ok(supervisor) => serve_socket(config, state, &Mutex::new(supervisor)),
+        Err(error) => error_line(error),
+    }
+}
+
+fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> i32 {
+    let path = Path::new(SOCKET_PATH);
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let kind = meta.file_type();
+        if kind.is_symlink() || kind.is_socket() {
+            let _ = fs::remove_file(path);
+        } else {
+            return error_line("socket_path_not_socket");
+        }
+    }
+    let listener = match UnixListener::bind(path) {
+        Ok(listener) => listener,
+        Err(_) => return error_line("socket_bind_failed"),
+    };
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o660));
+    chown_admin(path);
+    let _ = listener.set_nonblocking(true);
+    STOP.store(false, Ordering::SeqCst);
+    unsafe {
+        let handler = on_signal as *const () as usize;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+    let on_boot = read_on_boot(config);
+    let mut live: Option<Live> = None;
+    let claimed = super::live::enabled()
+        && super::session::claim_boot(
+            state,
+            0,
+            super::power::boot_id(),
+            on_boot && super::live::boot_enabled(),
+        )
+        .unwrap_or_else(|code| {
+            let _ = error_line(code);
+            false
+        });
+    let mut boot = Boot::new(on_boot, claimed, Instant::now());
+    let boot_peer = if boot.waiting() {
+        match super::prepare::load_config(config)
+            .and_then(|doc| super::prepare::boot_endpoint(&doc))
+        {
+            Ok(peer) => Some(peer),
+            Err(code) => {
+                boot.finish_handoff(Some(code));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut retry_at = Instant::now() + Duration::from_secs(20);
+    while !STOP.load(Ordering::SeqCst) {
+        if let Some(active) = live.as_mut() {
+            let Ok(mut guard) = supervisor.lock() else {
+                break;
+            };
+            if !super::phase::recoverable(&guard.phase) {
+                live.take();
+            } else if let Err(outcome) =
+                active.tick(state, &mut guard, &first_tailscale(), &mut ShellHost::new())
+            {
+                if let Some(active) = live.take() {
+                    match active.finish(state, outcome, |pin| restore_session(state, pin)) {
+                        Ok(saved) => *guard = saved,
+                        Err(code) => {
+                            let _ = error_line(code);
+                        }
+                    }
+                }
+            }
+        }
+        if live.is_none() && Instant::now() >= retry_at {
+            if let Ok(mut guard) = supervisor.lock() {
+                if guard.phase == super::phase::PHASE_NEEDS_ROLLBACK {
+                    let now = super::watch::wall().unwrap_or(i64::MAX);
+                    if let Ok(recovery) =
+                        super::session::recover(state, now, 0, |pin| restore_session(state, pin))
+                    {
+                        *guard = recovery;
+                    }
+                }
+            }
+            retry_at = Instant::now() + Duration::from_secs(20);
+        }
+        match listener.accept() {
+            Ok((stream, _)) => answer(stream, supervisor, config, state, &mut boot, &mut live),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(_) => break,
+        }
+        // Process an already queued operator stop before acting on readiness.
+        let Some(peer) = boot_peer.filter(|_| boot.waiting()) else {
+            continue;
+        };
+        let window = boot.window;
+        let trial_state = state.to_owned();
+        if boot.poll(
+            Instant::now(),
+            move || {
+                let uid = fs::metadata("/dev/console").ok().map(|meta| meta.uid());
+                super::boot::observe(&mut ShellHost::new(), &first_tailscale(), uid)
+                    .and_then(|ready| {
+                        ready.with_peer(
+                            peer,
+                            window.remaining(Instant::now()),
+                            super::boot::tcp_reachable,
+                        )
+                    })
+                    .and_then(|ready| ready.after_baseline(&trial_state))
+            },
+            |vpn| connect_tailscale(config, vpn, peer),
+        ) {
+            let Ok(mut guard) = supervisor.lock() else {
+                break;
+            };
+            if STOP.load(Ordering::SeqCst) {
+                break;
+            }
+            let started = super::prepare::load_config(config).and_then(|doc| {
+                begin_live(
+                    state,
+                    &doc,
+                    super::live::Intent::Boot { peer, window },
+                    &mut guard,
+                    &mut live,
+                )
+            });
+            boot.finish_handoff(started.err());
+            if let Err(code) = started {
+                let _ = error_line(code);
+            }
+        }
+    }
+    if let Some(active) = live.take() {
+        if let Err(code) = active.finish(state, "supervisor_stopping", |pin| {
+            restore_session(state, pin)
+        }) {
+            let _ = error_line(code);
+        }
+    }
+    let _ = fs::remove_file(path);
+    0
+}
+
+fn chown_admin(path: &Path) {
+    let Ok(name) = std::ffi::CString::new("admin") else {
+        return;
+    };
+    let Ok(path_c) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
+        return;
+    };
+    unsafe {
+        let group = libc::getgrnam(name.as_ptr());
+        if group.is_null() {
+            return;
+        }
+        libc::chown(path_c.as_ptr(), u32::MAX, (*group).gr_gid);
+    }
+}
+
+fn answer(
+    mut stream: UnixStream,
+    supervisor: &Mutex<Supervisor>,
+    config: &Path,
+    state: &Path,
+    boot: &mut Boot,
+    live: &mut Option<Live>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut buf = [0u8; 4097];
+    let mut total = Vec::new();
+    loop {
+        if total.len() > 4096 {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(count) => {
+                total.extend_from_slice(&buf[..count]);
+                if total.contains(&b'\n') || total.len() > 4096 {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let reply = if total.is_empty() || total.len() > 4096 {
+        Json::object([("error", Json::String("invalid_payload".into()))])
+    } else {
+        let text = String::from_utf8_lossy(&total);
+        match parse_json(text.trim(), false) {
+            Ok(message) => dispatch_ipc(
+                &message,
+                peer_uid(&stream),
+                supervisor,
+                state,
+                boot,
+                live.as_ref().map_or_else(LiveStatus::default, Live::status),
+                |supervisor| start_request(config, state, &message, supervisor, live),
+            ),
+            Err(_) => Json::object([("error", Json::String("invalid_payload".into()))]),
+        }
+    };
+    if let Ok(text) = dumps(&reply, None) {
+        let _ = stream.write_all(text.as_bytes());
+        let _ = stream.write_all(b"\n");
+    }
+}
+
+fn dispatch_ipc(
+    message: &Json,
+    uid: i32,
+    supervisor: &Mutex<Supervisor>,
+    state: &Path,
+    boot: &mut Boot,
+    live_status: LiveStatus,
+    prepare: impl FnOnce(&mut Supervisor) -> Result<&'static str, &'static str>,
+) -> Json {
+    let Some(cmd) = object_get(message, "cmd").and_then(Json::as_str) else {
+        return Json::object([("error", Json::String("invalid_command".into()))]);
+    };
+    let extra_ok = match message.as_object() {
+        Some(pairs) => {
+            let keys: Vec<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
+            keys.iter().all(|key| *key == "cmd")
+                || (cmd == "takeover.start"
+                    && keys.len() == 2
+                    && keys.contains(&"cmd")
+                    && keys.contains(&"rollback_after_seconds"))
+        }
+        None => false,
+    };
+    if !extra_ok {
+        return Json::object([("error", Json::String("invalid_command".into()))]);
+    }
+    let Ok(mut guard) = supervisor.lock() else {
+        return Json::object([("error", Json::String("internal_error".into()))]);
+    };
+    match cmd {
+        "status" => status_json(&guard, boot, &live_status),
+        "takeover.stop" => {
+            boot.cancel();
+            stop_json(&mut guard, state)
+        }
+        "takeover.start" if uid != 0 => {
+            Json::object([("error", Json::String("not_authorized".into()))])
+        }
+        "takeover.start" => {
+            // A deliberate operator start supersedes pending automatic work.
+            boot.cancel();
+            let mut mutated = false;
+            match guard.start(&mut || mutated = true) {
+                Err("prepare_unavailable") => match prepare(&mut guard) {
+                    Ok(result) => Json::object([("result", Json::String(result.into()))]),
+                    Err(code) => Json::object([("error", Json::String(code.into()))]),
+                },
+                Err(code) => Json::object([("error", Json::String(code.into()))]),
+                Ok(result) => {
+                    let _ = mutated;
+                    Json::object([("result", Json::String(result.into()))])
+                }
+            }
+        }
+        _ => Json::object([("error", Json::String("invalid_command".into()))]),
+    }
+}
+
+fn start_request(
+    config: &Path,
+    state: &Path,
+    request: &Json,
+    supervisor: &mut Supervisor,
+    live: &mut Option<Live>,
+) -> Result<&'static str, &'static str> {
+    super::prepare::rollback_window(request)?;
+    if live.is_some() || supervisor.phase == super::phase::PHASE_STARTING {
+        return Err("takeover_starting");
+    }
+    let document = super::prepare::load_config(config)?;
+    let tailscale = first_tailscale();
+    if !super::live::enabled() {
+        // The default installation still permits only a read-only preview.
+        let candidate = super::prepare::preflight(&document, &mut ShellHost::new(), &tailscale)?;
+        dumps(&candidate.config, None).map_err(|_| "invalid_candidate_config")?;
+        dumps(&candidate.snapshot, None).map_err(|_| "invalid_candidate_snapshot")?;
+        return Err("prepare_unavailable");
+    }
+    begin_live(
+        state,
+        &document,
+        super::live::Intent::Manual(request),
+        supervisor,
+        live,
+    )
+}
+
+fn begin_live(
+    state: &Path,
+    document: &Json,
+    intent: super::live::Intent<'_>,
+    supervisor: &mut Supervisor,
+    live: &mut Option<Live>,
+) -> Result<&'static str, &'static str> {
+    let tailscale = first_tailscale();
+    if !super::mihomo::trusted_root_executable(Path::new(&tailscale)) {
+        return Err("native_tailscale_untrusted");
+    }
+    let started = super::live::start(
+        state,
+        document,
+        intent,
+        &tailscale,
+        &mut ShellHost::new(),
+        |argv| bounded(argv).map_err(|_| "mihomo_t_failed"),
+        |pin| restore_session(state, pin),
+    );
+    match started {
+        Ok(started) => {
+            *live = Some(started);
+            *supervisor = Supervisor::new(super::phase::PHASE_STARTING);
+            Ok("takeover_starting")
+        }
+        Err(error) => {
+            if let Ok(saved) = super::session::current(state, 0) {
+                *supervisor = saved;
+            }
+            Err(error)
+        }
+    }
+}
+
+fn status_json(supervisor: &Supervisor, boot: &Boot, live: &LiveStatus) -> Json {
+    Json::object([
+        ("schema_version", Json::Int(1)),
+        ("label", Json::String(super::plist::LABEL.into())),
+        (
+            "takeover_active",
+            Json::Bool(supervisor.phase == super::phase::PHASE_ACTIVE),
+        ),
+        ("phase", Json::String(supervisor.phase.clone())),
+        (
+            "result",
+            supervisor
+                .result
+                .clone()
+                .map(Json::String)
+                .unwrap_or(Json::Null),
+        ),
+        ("on_boot", Json::Bool(boot.on_boot)),
+        (
+            "resident_enabled",
+            Json::Bool(super::live::resident_enabled()),
+        ),
+        ("boot_waiting", Json::Bool(boot.waiting())),
+        ("boot_connect", Json::String(boot.connect_status().into())),
+        (
+            "boot_connect_method",
+            boot.connect_method
+                .map_or(Json::Null, |m| Json::String(m.into())),
+        ),
+        (
+            "boot_connect_attempts",
+            Json::Int(boot.connect_attempts.into()),
+        ),
+        ("boot_ready_streak", Json::Int(boot.ready_streak.into())),
+        (
+            "boot_reason",
+            boot.reason
+                .map_or(Json::Null, |reason| Json::String(reason.into())),
+        ),
+        ("failures", Json::Int(live.failures)),
+        ("mihomo_pid", live.pid.map_or(Json::Null, Json::Int)),
+        (
+            "rollback_after_remaining_seconds",
+            live.deadline_remaining.map_or(Json::Null, Json::Int),
+        ),
+        (
+            "last_rollback_result",
+            supervisor
+                .last_rollback
+                .clone()
+                .map_or(Json::Null, Json::String),
+        ),
+        (
+            "guarantees_restore_if_watchdog_dies",
+            Json::Bool(super::phase::guarantees().0),
+        ),
+        (
+            "guarantees_restore_if_watchdog_and_sampler_die",
+            Json::Bool(super::phase::guarantees().1),
+        ),
+    ])
+}
+
+fn restore_session(state: &Path, snapshot: &str) -> String {
+    match rollback_snapshot(
+        state,
+        &mut ShellHost::new(),
+        &first_tailscale(),
+        Some(snapshot),
+    ) {
+        Ok(report) => report.result,
+        Err(err) => format!("rollback_error:{}", err.code),
+    }
+}
+
+fn stop_json(supervisor: &mut Supervisor, state: &Path) -> Json {
+    match super::session::stop(state, 0, supervisor, |snapshot| {
+        restore_session(state, snapshot)
+    }) {
+        Ok(result) => Json::object([
+            ("result", Json::String(result)),
+            ("reason", Json::String("manual_stop".into())),
+        ]),
+        Err(code) => Json::object([("error", Json::String(code.into()))]),
+    }
+}
+
+// Separate from Host::mutate: neither manual takeover nor rollback can
+// start a VPN. The probe alone cannot authorize a command as root.
+fn connect_tailscale(
+    config: &Path,
+    vpn: &super::allow::BootVpn,
+    peer: std::net::SocketAddr,
+) -> Result<Option<std::process::Child>, &'static str> {
+    if super::prepare::boot_endpoint(&super::prepare::load_config(config)?)? != peer {
+        return Err("boot_endpoint_changed");
+    }
+    if !super::live::boot_enabled() || STOP.load(Ordering::SeqCst) {
+        return Err("boot_cancelled");
+    }
+    if !super::mihomo::trusted_root_executable(Path::new(&first_tailscale())) {
+        return Err("native_tailscale_untrusted");
+    }
+    let argv: Vec<_> = vpn.start_command().into_iter().map(str::to_owned).collect();
+    if !trusted_tailscale_invocation(&argv) {
+        return Err("native_tailscale_untrusted");
+    }
+    if vpn.method() == "tailscale_up" {
+        // Spawn only on the IPC thread, then poll without blocking stop/status.
+        return tool_command(&argv)
+            .map_err(|_| "tailscale_connect_failed")?
+            .spawn()
+            .map(Some)
+            .map_err(|_| "tailscale_connect_failed");
+    }
+    match bounded_until(&argv, Duration::from_secs(2)) {
+        Ok((0, _)) => Ok(None),
+        _ => Err("tailscale_connect_failed"),
+    }
+}
+
+fn read_on_boot(config: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(config) else {
+        return false;
+    };
+    let Ok(document) = parse_json(&text, false) else {
+        return false;
+    };
+    object_get(&document, "takeover")
+        .and_then(|takeover| object_get(takeover, "on_boot"))
+        .and_then(|value| match value {
+            Json::Bool(item) => Some(*item),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+fn peer_uid(stream: &UnixStream) -> i32 {
+    use std::os::unix::io::AsRawFd;
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut cred as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return -1;
+        }
+        cred.uid as i32
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 256];
+        let mut len = buf.len() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                0,
+                0x001,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc != 0 || len < 8 {
+            return -1;
+        }
+        let version = i32::from_ne_bytes(buf[0..4].try_into().unwrap_or([0; 4]));
+        let uid = u32::from_ne_bytes(buf[4..8].try_into().unwrap_or([0; 4]));
+        if version != 0 {
+            return -1;
+        }
+        uid as i32
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = stream;
+        -1
+    }
+}
+
+fn first_tailscale() -> String {
+    super::allow::TAILSCALE_CANDIDATES
+        .iter()
+        .copied()
+        .find(|path| super::mihomo::trusted_root_executable(Path::new(path)))
+        .unwrap_or(super::allow::TAILSCALE_CANDIDATES[0])
+        .to_owned()
+}
+
+fn trusted_tailscale_invocation(argv: &[String]) -> bool {
+    argv.first().is_none_or(|path| {
+        !super::allow::TAILSCALE_CANDIDATES.contains(&path.as_str())
+            || super::mihomo::trusted_root_executable(Path::new(path))
+    })
+}
+
+struct ShellHost {
+    clock_base: Instant,
+}
+
+impl ShellHost {
+    fn new() -> Self {
+        Self {
+            clock_base: Instant::now(),
+        }
+    }
+}
+
+impl Host for ShellHost {
+    fn run(&mut self, argv: &[String]) -> Result<(i32, String), super::trust::TakeoverError> {
+        if !read_allowed(argv) || !trusted_tailscale_invocation(argv) {
+            return Err(super::trust::TakeoverError::new("tool_missing"));
+        }
+        bounded(argv)
+    }
+
+    fn mutate(&mut self, argv: &[String]) -> Result<(), super::trust::TakeoverError> {
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if !super::allow::mutating_allowlisted(&refs, None) || !trusted_tailscale_invocation(argv) {
+            return Err(super::trust::TakeoverError::new("mutation_not_allowlisted"));
+        }
+        let (code, _) = bounded(argv)?;
+        if code != 0 {
+            return Err(super::trust::TakeoverError::new("mutation_failed"));
+        }
+        Ok(())
+    }
+
+    fn signal_owned_session(
+        &mut self,
+        pid: i32,
+        signal: i32,
+    ) -> Result<(), super::trust::TakeoverError> {
+        if pid <= 1 || signal != libc::SIGTERM {
+            return Err(super::trust::TakeoverError::new(
+                "owner_signal_not_allowlisted",
+            ));
+        }
+        // The process must have been launched in its own session. Never signal
+        // our session, a generic user process group or a system-wide group.
+        let sent = unsafe {
+            libc::getpgid(pid) == pid && libc::getsid(pid) == pid && libc::kill(-pid, signal) == 0
+        };
+        if sent {
+            Ok(())
+        } else {
+            Err(super::trust::TakeoverError::new("owner_signal_failed"))
+        }
+    }
+
+    fn sleep(&mut self, seconds: f64) {
+        std::thread::sleep(Duration::from_secs_f64(seconds.max(0.0)));
+    }
+
+    fn now(&self) -> f64 {
+        self.clock_base.elapsed().as_secs_f64()
+    }
+}
+
+fn read_allowed(argv: &[String]) -> bool {
+    matches!(
+        argv,
+        [a, b, c, d] if a == "/usr/sbin/netstat" && b == "-rn" && c == "-f" && d == "inet"
+    ) || matches!(
+        argv,
+        [a, b] if a == "/usr/sbin/scutil" && (b == "--dns" || b == "--proxy")
+    ) || matches!(
+        argv,
+        [a, b] if a == "/usr/sbin/networksetup" && b == "-listallnetworkservices"
+    ) || matches!(
+        argv,
+        [a, b, service] if a == "/usr/sbin/networksetup" && (b == "-getdnsservers" || super::preflight_snapshot::PROXY_READS.contains(&b.as_str()))
+            && super::allow::service_name_ok(service)
+    ) || matches!(
+        argv,
+        [a, b, c] if super::allow::TAILSCALE_CANDIDATES.contains(&a.as_str()) && ((b == "debug" && c == "prefs") || (b == "status" && c == "--json"))
+    ) || matches!(
+        argv,
+        [a, b, c] if a == "/usr/sbin/scutil" && b == "--nc" && c == "list"
+    ) || matches!(
+        argv,
+        [a, b, c] if a == "/bin/ps" && b == "-axo" && (c == "pid=,comm=" || c == "uid=,comm=")
+    ) || matches!(
+        argv,
+        [a, b, pid, c, fields] if a == "/bin/ps" && b == "-p" && c == "-o" && fields == "uid=,lstart=,args=" && pid.parse::<i32>().is_ok_and(|pid| pid > 1)
+    )
+}
+
+const COMMAND_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+fn bounded(argv: &[String]) -> Result<(i32, String), super::trust::TakeoverError> {
+    bounded_until(argv, Duration::from_secs(10))
+}
+
+fn tool_command(argv: &[String]) -> Result<Command, super::trust::TakeoverError> {
+    use super::trust::TakeoverError;
+    if argv.is_empty() || is_checkout_build(Path::new(&argv[0])) {
+        return Err(TakeoverError::new("checkout_binary_refused"));
+    }
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    Ok(cmd)
+}
+
+fn bounded_until(
+    argv: &[String],
+    timeout: Duration,
+) -> Result<(i32, String), super::trust::TakeoverError> {
+    use super::trust::TakeoverError;
+    use std::io::ErrorKind;
+    use std::os::unix::io::AsRawFd;
+    let mut child = tool_command(argv)?
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|_| TakeoverError::new("tool_missing"))?;
+    let mut finished = None;
+    let result = (|| {
+        let mut pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| TakeoverError::new("output_unavailable"))?;
+        let fd = pipe.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(TakeoverError::new("output_unavailable"));
+        }
+        let started = Instant::now();
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut eof = false;
+        loop {
+            if started.elapsed() >= timeout {
+                return Err(TakeoverError::new("timeout"));
+            }
+            if finished.is_none() {
+                finished = child
+                    .try_wait()
+                    .map_err(|_| TakeoverError::new("tool_wait_failed"))?;
+            }
+            if !eof {
+                match pipe.read(&mut buf) {
+                    Ok(0) => eof = true,
+                    Ok(n) => {
+                        if bytes.len().saturating_add(n) > COMMAND_OUTPUT_LIMIT {
+                            return Err(TakeoverError::new("output_too_large"));
+                        }
+                        bytes.extend_from_slice(&buf[..n]);
+                        continue;
+                    }
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => return Err(TakeoverError::new("output_unavailable")),
+                }
+            }
+            if let Some(status) = finished.filter(|_| eof) {
+                let text =
+                    String::from_utf8(bytes).map_err(|_| TakeoverError::new("invalid_text"))?;
+                return Ok((status.code().unwrap_or(1), text));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })();
+    // Do not wait for a reader thread or a pipe held by descendants. Only
+    // signal a still-unreaped direct child's group, never a recycled id.
+    if result.is_err() && finished.is_none() {
+        terminate_command(child);
+    }
+    result
+}
+
+pub(super) fn terminate_command(mut child: std::process::Child) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 1 && unsafe { libc::getpgid(pid) } == pid {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+fn rollback_command(state: &Path, home: &Path) -> i32 {
+    if current_euid() != Some(0) {
+        return reexec_python(
+            home,
+            "macos_takeover.py",
+            &[
+                "rollback".into(),
+                "--state-dir".into(),
+                state.display().to_string(),
+            ],
+        );
+    }
+    let mut host = ShellHost::new();
+    match rollback(state, &mut host, &first_tailscale()) {
+        Ok(report) => {
+            emit_report(&report);
+            if report.result == "rollback_restored" {
+                0
+            } else {
+                operator_step()
+            }
+        }
+        Err(_) => operator_step(),
+    }
+}
+
+fn emit_report(report: &RollbackReport) {
+    let failures = report
+        .failures
+        .iter()
+        .map(|failure| {
+            Json::object([
+                ("step", Json::String(failure.step.clone())),
+                ("error", Json::String(failure.error.clone())),
+            ])
+        })
+        .collect();
+    let value = Json::object([
+        ("result", Json::String(report.result.clone())),
+        ("snapshot", Json::String(report.snapshot.clone())),
+        (
+            "steps",
+            Json::Array(report.steps.iter().cloned().map(Json::String).collect()),
+        ),
+        ("failures", Json::Array(failures)),
+    ]);
+    if let Ok(text) = dumps(&value, Some(2)) {
+        let _ = writeln!(std::io::stdout(), "{text}");
+    }
+}
+
+fn collector_can_lock(path: &Path) -> bool {
+    if !path.exists() {
+        return true;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let kind = meta.file_type();
+    if kind.is_symlink() || !kind.is_dir() {
+        return false;
+    }
+    current_euid() == Some(meta.uid()) && meta.mode() & 0o077 == 0
+}
+
+fn collector_state_dir(preferred: &Path) -> Result<PathBuf, &'static str> {
+    if collector_can_lock(preferred) {
+        return Ok(preferred.to_path_buf());
+    }
+    let name = preferred
+        .file_name()
+        .and_then(|part| part.to_str())
+        .unwrap_or("nmd");
+    let sibling = preferred
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .join(format!("{name}-user"));
+    if preferred.exists() && sibling.exists() && !collector_can_lock(&sibling) {
+        return Err("collector_state_unusable");
+    }
+    Ok(sibling)
+}
+
+fn note_mtime(
+    previous: &mut Option<std::time::SystemTime>,
+    observed: Option<std::time::SystemTime>,
+) -> bool {
+    if *previous == observed {
+        return false;
+    }
+    *previous = observed;
+    true
+}
+
+fn supervise_collector(
+    monitor: PathBuf,
+    state: PathBuf,
+    scripts: PathBuf,
+    stop: &'static AtomicBool,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut seen = None;
+        let mut worker: Option<(std::sync::Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let observed = fs::metadata(&monitor).and_then(|meta| meta.modified()).ok();
+            if note_mtime(&mut seen, observed) && !is_checkout_build(&monitor) {
+                if let Some((flag, handle)) = worker.take() {
+                    flag.store(true, Ordering::SeqCst);
+                    let _ = handle.join();
+                }
+                if let Ok(loaded) = crate::configcheck::load_normalized(&monitor) {
+                    let flag = std::sync::Arc::new(AtomicBool::new(false));
+                    let collect_stop = std::sync::Arc::clone(&flag);
+                    let collect_state = state.clone();
+                    let collect_scripts = scripts.clone();
+                    let handle = std::thread::spawn(move || {
+                        let _ = crate::collect::collect(
+                            &loaded,
+                            &collect_state,
+                            false,
+                            None,
+                            &collect_scripts,
+                            &collect_stop,
+                        );
+                    });
+                    worker = Some((flag, handle));
+                }
+            }
+            for _ in 0..15 {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        if let Some((flag, handle)) = worker {
+            flag.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+        }
+    })
+}
+
+fn run_user(config: &Path, home: &Path) -> i32 {
+    if is_checkout_build(home) || !home.is_absolute() {
+        return error_line("checkout_binary_refused");
+    }
+    let Ok(text) = fs::read_to_string(config) else {
+        return error_line("config_missing");
+    };
+    let Ok(document) = parse_json(&text, false) else {
+        return error_line("config_unreadable");
+    };
+    let port = object_get(&document, "dashboard")
+        .and_then(|dash| object_get(dash, "port"))
+        .and_then(|value| match value {
+            Json::Int(number) => Some(*number),
+            _ => None,
+        })
+        .unwrap_or(8765);
+    if !(1..=65535).contains(&port) {
+        return error_line("invalid_port");
+    }
+    let state = object_get(&document, "takeover")
+        .and_then(|takeover| object_get(takeover, "state_dir"))
+        .and_then(Json::as_str)
+        .map(PathBuf::from)
+        .or_else(|| {
+            crate::managed::read_setting(home, "stateDir")
+                .ok()
+                .map(PathBuf::from)
+        });
+    let Some(state) = state else {
+        return error_line("state_dir_missing");
+    };
+    if is_checkout_build(&state) {
+        return error_line("checkout_binary_refused");
+    }
+    let Ok(state) = collector_state_dir(&state) else {
+        return error_line("collector_state_unusable");
+    };
+    let monitor = crate::managed::read_setting(home, "configDir")
+        .ok()
+        .map(|dir| PathBuf::from(dir.trim()).join("monitor.json"));
+    STOP.store(false, Ordering::SeqCst);
+    unsafe {
+        let handler = on_signal as *const () as usize;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+    let collector = monitor.clone().map(|monitor_path| {
+        supervise_collector(monitor_path, state.clone(), home.join("scripts"), &STOP)
+    });
+    let mut panel = crate::panel::Panel::new(
+        state,
+        None,
+        monitor,
+        None,
+        home.join("scripts"),
+        home.join("web"),
+    );
+    panel = panel.with_daemon(PathBuf::from(SOCKET_PATH), config.to_path_buf());
+    let code = match crate::panel::serve(panel, port as u16, &STOP) {
+        Ok(()) => 0,
+        Err(err) => err.render(),
+    };
+    STOP.store(true, Ordering::SeqCst);
+    if let Some(collector) = collector {
+        let _ = collector.join();
+    }
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_checkout_binary_is_not_the_native_daemon_even_if_the_name_is_nmd() {
+        for path in [
+            "/tmp/repo/apps/nmd/target/release/nmd",
+            "/tmp/repo/apps/nmd/target/debug/nmd",
+            "/opt/nmd/apps/nmd/target/release/nmd",
+        ] {
+            assert!(dispatch_installed(Path::new(path), &[]).is_none(), "{path}");
+        }
+        assert!(dispatch_installed(Path::new("/usr/local/bin/nmd"), &[]).is_none());
+    }
+
+    #[test]
+    fn the_installed_path_does_not_fall_through_when_it_is_not_root_owned() {
+        let code = dispatch_installed(Path::new("/Library/Application Support/nmd/nmd"), &[]);
+        assert!(code.is_some());
+    }
+
+    #[test]
+    fn a_large_stdout_is_read_while_the_child_is_still_running() {
+        let (code, text) = bounded(&[
+            "/usr/bin/python3".into(),
+            "-c".into(),
+            "import sys; sys.stdout.write('a'*200000)".into(),
+        ])
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(text.len(), 200_000);
+    }
+
+    #[test]
+    fn bounded_child_times_out_if_a_descendant_retains_stdout() {
+        let before = Instant::now();
+        let result = bounded_until(&[
+            "/usr/bin/python3".into(), "-c".into(),
+            "import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time;time.sleep(4)'])".into()
+        ], Duration::from_millis(500));
+        assert_eq!(result.unwrap_err().code, "timeout");
+        assert!(before.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_group_writable_takeover_directory_uses_the_user_sibling() {
+        let root = private_dir("collector");
+        let preferred = root.join("state");
+        fs::create_dir(&preferred).unwrap();
+        let mut mode = fs::metadata(&preferred).unwrap().permissions();
+        mode.set_mode(0o770);
+        fs::set_permissions(&preferred, mode).unwrap();
+        let chosen = collector_state_dir(&preferred).unwrap();
+        assert_eq!(chosen, root.join("state-user"));
+        let file = root.join("not-dir");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            collector_state_dir(&file).unwrap(),
+            root.join("not-dir-user")
+        );
+        fs::create_dir(&chosen).unwrap();
+        let mut sibling_mode = fs::metadata(&chosen).unwrap().permissions();
+        sibling_mode.set_mode(0o770);
+        fs::set_permissions(&chosen, sibling_mode).unwrap();
+        assert_eq!(
+            collector_state_dir(&preferred).unwrap_err(),
+            "collector_state_unusable"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_mtime_changes_restart_collection() {
+        let mut seen = None;
+        assert!(!note_mtime(&mut seen, None));
+        let stamp = std::time::SystemTime::UNIX_EPOCH;
+        assert!(note_mtime(&mut seen, Some(stamp)));
+        assert!(!note_mtime(&mut seen, Some(stamp)));
+        assert!(note_mtime(&mut seen, None));
+    }
+
+    #[test]
+    fn the_installed_dashboard_talks_to_the_daemon_socket() {
+        let root = private_dir("dash");
+        let sock = root.join("daemon.sock");
+        let config = root.join("daemon.json");
+        fs::write(
+            &config,
+            r#"{"schema_version":1,"dashboard":{"port":8765},"takeover":{"inputs":{"proxy_name":"VPS","server":"203.0.113.20","port":1080},"profile":null,"on_boot":false,"check_interval_seconds":20,"critical_failures":3,"mihomo_path":null,"state_dir":null}}"#,
+        )
+        .unwrap();
+        let mut file_mode = fs::metadata(&config).unwrap().permissions();
+        file_mode.set_mode(0o600);
+        fs::set_permissions(&config, file_mode).unwrap();
+        let before = fs::read(&config).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let listen_stop = std::sync::Arc::clone(&stop);
+        let incoming = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        incoming.set_nonblocking(true).unwrap();
+        let listener = std::thread::spawn(move || {
+            while !listen_stop.load(Ordering::SeqCst) {
+                match incoming.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        // Stream reads are not message boundaries. If we close
+                        // with the terminating newline still unread, Linux may
+                        // reset the socket and discard a valid reply.
+                        use std::io::{BufRead, BufReader};
+                        let mut line = Vec::new();
+                        let frame =
+                            BufReader::new((&mut stream).take(4097)).read_until(b'\n', &mut line);
+                        if frame.is_err() || line.len() > 4096 || line.last() != Some(&b'\n') {
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&line);
+                        let reply = if text.contains("takeover.stop") {
+                            "{\"result\": \"not_active\", \"reason\": \"manual_stop\"}\n"
+                        } else {
+                            "{\"schema_version\": 1, \"takeover_active\": false, \"phase\": \"direct\", \"on_boot\": false}\n"
+                        };
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let panel = crate::panel::Panel::new(
+            root.join("missing"),
+            None,
+            None,
+            None,
+            repo.join("scripts"),
+            repo.join("web"),
+        )
+        .with_daemon(sock, config.clone());
+        let running = crate::panel::spawn(panel, 0).unwrap();
+        let (status, caps) = http(running.port, "GET", "/api/capabilities", None);
+        assert_eq!(status, 200, "{caps}");
+        assert!(caps.contains("\"daemon\": true"), "{caps}");
+        let (status, body) = http(running.port, "GET", "/api/daemon/status", None);
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"phase\": \"direct\""), "{body}");
+        let (status, body) = http(
+            running.port,
+            "POST",
+            "/api/daemon/takeover/stop",
+            Some("{}"),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("stop_requested"), "{body}");
+        let (status, body) = http(running.port, "GET", "/api/daemon/exits", None);
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains("tailscale_missing") || body.contains("availability"),
+            "{body}"
+        );
+        let (status, body) = http(
+            running.port,
+            "POST",
+            "/api/daemon/takeover/exit",
+            Some("{\"server\":\"8.8.8.8\",\"port\":1080}"),
+        );
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(fs::read(&config).unwrap(), before);
+        drop(running);
+        stop.store(true, Ordering::SeqCst);
+        let _ = listener.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipc_only_runs_readonly_prepare_for_an_authorized_start_and_never_starts() {
+        use super::super::phase::{PHASE_DIRECT, PHASE_NEEDS_ROLLBACK};
+        let request = Json::object([("cmd", Json::String("takeover.start".into()))]);
+        let state = Path::new("/not-a-real-state-dir");
+        let direct = Mutex::new(Supervisor::new(PHASE_DIRECT));
+        let pending = Mutex::new(Supervisor::new(PHASE_NEEDS_ROLLBACK));
+        for (uid, supervisor, error) in [
+            (501, &direct, "not_authorized"),
+            (0, &pending, "rollback_pending"),
+        ] {
+            let reply = dispatch_ipc(
+                &request,
+                uid,
+                supervisor,
+                state,
+                &mut Boot::new(false, false, Instant::now()),
+                LiveStatus::default(),
+                |_| panic!("start gate bypassed"),
+            );
+            assert_eq!(
+                object_get(&reply, "error").and_then(Json::as_str),
+                Some(error)
+            );
+        }
+        for (result, error) in [
+            (Err("preflight_dirty_dns"), "preflight_dirty_dns"),
+            (Err("prepare_unavailable"), "prepare_unavailable"),
+        ] {
+            let reply = dispatch_ipc(
+                &request,
+                0,
+                &direct,
+                state,
+                &mut Boot::new(false, false, Instant::now()),
+                LiveStatus::default(),
+                |_| result,
+            );
+            assert_eq!(
+                object_get(&reply, "error").and_then(Json::as_str),
+                Some(error)
+            );
+            assert_eq!(direct.lock().unwrap().phase, PHASE_DIRECT);
+        }
+    }
+
+    #[test]
+    fn boot_wait_allows_status_and_stop_without_giving_an_unprivileged_start_control() {
+        let direct = Mutex::new(Supervisor::new(super::super::phase::PHASE_DIRECT));
+        let mut boot = Boot::new(true, true, Instant::now());
+        let mut request = |cmd: &str| {
+            dispatch_ipc(
+                &Json::object([("cmd", Json::String(cmd.into()))]),
+                501,
+                &direct,
+                Path::new("/not-a-real-state-dir"),
+                &mut boot,
+                LiveStatus::default(),
+                |_| panic!("no takeover during IPC test"),
+            )
+        };
+        let denied = request("takeover.start");
+        assert_eq!(
+            object_get(&denied, "error").and_then(Json::as_str),
+            Some("not_authorized")
+        );
+        let status = request("status");
+        assert_eq!(object_get(&status, "boot_waiting"), Some(&Json::Bool(true)));
+        assert_eq!(
+            object_get(&status, "boot_connect_attempts"),
+            Some(&Json::Int(0))
+        );
+        assert_eq!(
+            object_get(&status, "boot_ready_streak"),
+            Some(&Json::Int(0))
+        );
+        assert_eq!(
+            object_get(&status, "boot_connect").and_then(Json::as_str),
+            Some("not_requested")
+        );
+        assert_eq!(
+            object_get(&status, "takeover_active"),
+            Some(&Json::Bool(false))
+        );
+        let stopped = request("takeover.stop");
+        assert_eq!(
+            object_get(&stopped, "result").and_then(Json::as_str),
+            Some("not_active")
+        );
+        let status = request("status");
+        assert_eq!(
+            object_get(&status, "boot_waiting"),
+            Some(&Json::Bool(false))
+        );
+        assert_eq!(
+            object_get(&status, "boot_reason").and_then(Json::as_str),
+            Some("boot_cancelled")
+        );
+    }
+
+    #[test]
+    fn native_status_exposes_timer_health_and_last_rollback_without_claiming_network_recovery() {
+        let mut supervisor = Supervisor::new(super::super::phase::PHASE_ACTIVE);
+        let reply = status_json(
+            &supervisor,
+            &Boot::new(true, false, Instant::now()),
+            &LiveStatus {
+                pid: Some(420),
+                failures: 2,
+                deadline_remaining: Some(18),
+            },
+        );
+        assert_eq!(object_get(&reply, "failures"), Some(&Json::Int(2)));
+        assert_eq!(object_get(&reply, "mihomo_pid"), Some(&Json::Int(420)));
+        assert_eq!(
+            object_get(&reply, "rollback_after_remaining_seconds"),
+            Some(&Json::Int(18))
+        );
+        supervisor.finish("wake_restore", "rollback_incomplete");
+        let status = status_json(
+            &supervisor,
+            &Boot::new(true, false, Instant::now()),
+            &LiveStatus::default(),
+        );
+        assert_eq!(
+            object_get(&status, "takeover_active"),
+            Some(&Json::Bool(false))
+        );
+        assert_eq!(
+            object_get(&status, "phase").and_then(Json::as_str),
+            Some("needs_rollback")
+        );
+        assert_eq!(
+            object_get(&status, "last_rollback_result").and_then(Json::as_str),
+            Some("rollback_incomplete")
+        );
+    }
+
+    fn private_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nmd-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut perms = fs::metadata(&dir).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&dir, perms).unwrap();
+        dir
+    }
+
+    fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+        use std::io::Write;
+        use std::net::TcpStream;
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let payload = body.unwrap_or("");
+        let headers = if body.is_some() {
+            format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            )
+        } else {
+            String::new()
+        };
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}Connection: close\r\n\r\n{payload}"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let (head, response) = text.split_once("\r\n\r\n").unwrap();
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, response.to_string())
+    }
+}

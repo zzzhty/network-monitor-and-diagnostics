@@ -86,6 +86,12 @@ rollback_after, not manual_stop. DURATION is 5m, 90s, 1h, 1h30m, 5m30s, or
 a bare number of seconds, from 60 through 28800. Omitting the flag leaves
 this start, and every later start, without a deadline. The flag is not
 written to daemon.json and does not change on_boot.
+
+A new install writes ProgramArguments that start with the root-owned
+/Library/Application Support/nmd/nmd. It does not point at a checkout
+target/debug or target/release binary. The Python implementation stays.
+If that installed binary cannot restore the network, run:
+sudo nmd macos rollback
 """
 
 
@@ -1345,15 +1351,204 @@ def _plist(label, program_arguments):
             '</dict>\n</plist>\n')
 
 
-def root_plist_text(python, script, config_path, state_dir):
-    """The root supervisor bakes install-time paths: root must never resolve
-    an XDG default (that would land under /var/root)."""
-    return _plist(LABEL, [python, script, "supervise",
-                          "--config", str(config_path), "--state-dir", str(state_dir)])
+INSTALLED_DAEMON_BINARY = Path("/Library/Application Support/nmd/nmd")
+_STAGED_FRONT_DOORS = (
+    Path("apps/nmd/target/release/nmd"),
+    Path("apps/nmd/target/release/nmd.exe"),
+    Path("apps/nmd/target/debug/nmd"),
+    Path("apps/nmd/target/debug/nmd.exe"),
+)
 
 
-def user_plist_text(python, script, config_path):
-    return _plist(LABEL, [python, script, "run-user", "--config", str(config_path)])
+def is_checkout_build(path):
+    """True when a path walks through target/debug or target/release."""
+    parts = Path(path).parts
+    return any(parts[index] == "target" and parts[index + 1] in ("debug", "release")
+               for index in range(len(parts) - 1))
+
+
+def _require_launch_target(binary):
+    if is_checkout_build(binary):
+        raise DaemonError("checkout_binary_refused")
+    if Path(binary) != INSTALLED_DAEMON_BINARY:
+        raise DaemonError("installed_binary_untrusted")
+
+
+def _require_absolute(path):
+    if is_checkout_build(path):
+        raise DaemonError("checkout_binary_refused")
+    if not Path(path).is_absolute():
+        raise DaemonError("installed_binary_untrusted")
+
+
+def _require_home(home):
+    _require_absolute(home)
+
+
+def root_plist_text(binary, config_path, state_dir, home):
+    """Root supervisor argv. The program is the installed binary, not a
+    checkout build, and not an XDG path under /var/root."""
+    _require_launch_target(binary)
+    _require_absolute(config_path)
+    _require_absolute(state_dir)
+    _require_home(home)
+    return _plist(LABEL, [str(binary), "macos", "daemon", "supervise",
+                          "--config", str(config_path),
+                          "--state-dir", str(state_dir),
+                          "--home", str(home)])
+
+
+def user_plist_text(binary, config_path, home):
+    _require_launch_target(binary)
+    _require_absolute(config_path)
+    _require_home(home)
+    return _plist(LABEL, [str(binary), "macos", "daemon", "run-user",
+                          "--config", str(config_path),
+                          "--home", str(home)])
+
+
+def _installed_directory_trusted(info):
+    """A real root-owned directory that neither group nor other can write."""
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False
+    if info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o022:
+        return False
+    return True
+
+
+def _require_installed_ancestors(binary):
+    """Parent through `/` must each be a real root-owned private directory.
+
+    A group-writable ancestor, including ``/Library/Application Support``
+    on a stock Mac, can replace the next component. A symlink is refused.
+    This walk uses ``lstat`` and does not follow links.
+    """
+    current = Path(binary).parent
+    while True:
+        try:
+            info = os.lstat(current)
+        except OSError as exc:
+            raise DaemonError("installed_binary_untrusted") from exc
+        if not _installed_directory_trusted(info):
+            raise DaemonError("installed_binary_untrusted")
+        if current.parent == current:
+            return
+        current = current.parent
+
+
+def _lock_new_directory(directory):
+    """A directory this install just created. Existing directories are not restamped."""
+    try:
+        os.chmod(directory, 0o755)
+        os.chown(directory, 0, 0)
+        info = os.lstat(directory)
+    except OSError as exc:
+        raise DaemonError("installed_binary_untrusted") from exc
+    if not _installed_directory_trusted(info):
+        raise DaemonError("installed_binary_untrusted")
+
+
+def _prepare_installed_parent(parent):
+    """Create only the missing tail, after the existing ancestor chain is trusted."""
+    parent = Path(parent)
+    missing = []
+    current = parent
+    while True:
+        try:
+            os.lstat(current)
+        except FileNotFoundError:
+            if current.parent == current:
+                raise DaemonError("installed_binary_untrusted")
+            missing.append(current)
+            current = current.parent
+            continue
+        except OSError as exc:
+            raise DaemonError("installed_binary_untrusted") from exc
+        break
+    _require_installed_ancestors(current / "nmd")
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o755)
+        except OSError as exc:
+            raise DaemonError("installed_binary_untrusted") from exc
+        _lock_new_directory(directory)
+
+
+def installed_binary_ready():
+    """True when the installed file and every ancestor are root-owned and private."""
+    try:
+        info = INSTALLED_DAEMON_BINARY.lstat()
+    except OSError:
+        return False
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1 or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) & 0o022):
+        return False
+    try:
+        _require_installed_ancestors(INSTALLED_DAEMON_BINARY)
+    except DaemonError:
+        return False
+    return True
+
+
+def _checkout_binary_for_install(home):
+    """Select a current artifact without executing it as root."""
+    tree = subprocess.run(["/usr/bin/git", "-c", f"safe.directory={home}", "-C", str(home),
+                           "rev-parse", "--verify", "HEAD"],
+                          capture_output=True, text=True)
+    revision = tree.stdout.strip()
+    if tree.returncode or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+        raise DaemonError("installed_binary_checkout_revision_unavailable")
+    marker = f"NMD_BUILD_REVISION={revision};".encode("ascii")
+    skipped = False
+    for relative in _STAGED_FRONT_DOORS:
+        candidate = home / relative
+        try:
+            info = candidate.lstat()
+            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o022:
+                continue
+            if marker in candidate.read_bytes():
+                return candidate
+            skipped = True
+        except OSError:
+            continue
+    if skipped:
+        raise DaemonError("installed_binary_stale")
+    return None
+
+
+def _copy_binary_atomically(source, dest):
+    import shutil
+    import tempfile
+    fd, temporary = tempfile.mkstemp(dir=str(dest.parent), prefix=".nmd.")
+    os.close(fd)
+    try:
+        shutil.copyfile(source, temporary, follow_symlinks=False)
+        os.chmod(temporary, 0o755)
+        os.chown(temporary, 0, 0)
+        os.replace(temporary, dest)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+
+
+def stage_installed_binary(home, source=None):
+    """Copy a verified artifact to the trusted installed path. Never exec it."""
+    home = Path(home)
+    _require_home(home)
+    dest = INSTALLED_DAEMON_BINARY
+    _prepare_installed_parent(dest.parent)
+    if (dest.exists() or dest.is_symlink()) and not installed_binary_ready():
+        raise DaemonError("installed_binary_untrusted")
+    source = source or _checkout_binary_for_install(home)
+    if source is None:
+        raise DaemonError("installed_binary_missing")
+    try:
+        _copy_binary_atomically(source, dest)
+    except OSError as exc:
+        raise DaemonError("installed_binary_copy_failed") from exc
+    if not installed_binary_ready():
+        raise DaemonError("installed_binary_untrusted")
 
 
 def _fingerprint(path):
@@ -1399,22 +1594,27 @@ def check_daemon_file(path, fingerprint, expected_uid):
     return True
 
 
-def _atomic_public_write(path, text):
-    import tempfile as temp_module
+@contextlib.contextmanager
+def _staged_public_file(path, text):
+    import tempfile
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = temp_module.mkstemp(dir=str(path.parent), prefix="." + path.name + ".")
+    fd, temporary = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temporary, 0o644)
-        os.replace(temporary, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
+        yield temporary
+    finally:
+        with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
-        raise
+
+
+def _atomic_public_write(path, text):
+    with _staged_public_file(path, text) as temporary:
+        os.replace(temporary, path)
 
 
 def _run_helper(argv):
@@ -1429,35 +1629,84 @@ def _run_helper(argv):
     return reply
 
 
-def install_root_plist(config_path, state_dir):
-    """euid-0 helper: write + bootstrap the root plist, print its fingerprint."""
+_RUST_ON_BOOT_UNSUPPORTED = "rust_daemon_on_boot_unsupported"
+
+
+def install_root_plist(config_path, state_dir, home=None):
+    """euid-0 helper: write + bootstrap the root plist, print its fingerprint.
+
+    The plist names the installed binary. A checkout build is copied into
+    that path and is not executed. The symlink check happens before the
+    copy, so a foreign plist is left alone and nothing is staged.
+    """
     if os.geteuid() != 0:
         raise DaemonError("root_required")
     config_path, state_dir = Path(config_path).resolve(), Path(state_dir).resolve()
     if not config_path.is_file():
         raise DaemonError("config_missing")
-    text = root_plist_text(sys.executable, str(Path(__file__).resolve()),
-                           config_path, state_dir)
+    if load_daemon_config(config_path)["takeover"]["on_boot"]:
+        raise DaemonError(_RUST_ON_BOOT_UNSUPPORTED)
+    if home is None:
+        home = Path(__file__).resolve().parents[1]
+    else:
+        home = Path(home).resolve()
     ROOT_PLIST_DIR.mkdir(parents=True, exist_ok=True)
     path = ROOT_PLIST_DIR / f"{LABEL}.plist"
     if path.is_symlink():
         raise DaemonError("daemon_file_not_owned")
-    if path.exists():
-        try:
-            if _fingerprint(path) != _fingerprint_of_text(text):
-                raise DaemonError("daemon_file_not_owned")
-        except OSError:
-            raise DaemonError("daemon_file_not_owned") from None
-    _atomic_public_write(path, text)
-    # Written by root for root; tolerate EPERM for non-root test harnesses.
-    with contextlib.suppress(PermissionError, OSError):
-        os.chown(path, 0, 0)
-    bootstrap = subprocess.run(["/bin/launchctl", "bootstrap", "system", str(path)],
-                               capture_output=True, text=True)
-    if bootstrap.returncode != 0 and "already" not in (bootstrap.stderr or ""):
-        with contextlib.suppress(OSError):
-            path.unlink()
-        raise DaemonError("launchctl_bootstrap_failed")
+    text = root_plist_text(INSTALLED_DAEMON_BINARY, config_path, state_dir, home)
+    existed = path.exists()
+    if existed:
+        check_daemon_file(path, _fingerprint_of_text(text), 0)
+
+    ready = installed_binary_ready()
+    source = _checkout_binary_for_install(home)
+    replacement = ready and source is not None and (
+        _fingerprint(source) != _fingerprint(INSTALLED_DAEMON_BINARY))
+    if replacement:
+        # Do not replace the executable under a loaded root job. Stop first
+        # through the normal rollback-aware operator path.
+        job = subprocess.run(["/bin/launchctl", "print", f"system/{LABEL}"],
+                             capture_output=True, text=True)
+        if job.returncode == 0 or not any(token in (job.stderr or "") for token in
+                                          ("Could not find service", "No such process", "not loaded")):
+            raise DaemonError("installed_binary_update_requires_stop")
+    elif ready and source is None:
+        # A managed install that claims a new source HEAD needs a matching
+        # build; an existing root-owned file is not evidence of that.
+        raise DaemonError("installed_binary_missing")
+
+    if replacement:
+        import tempfile
+        with tempfile.NamedTemporaryFile(dir=str(INSTALLED_DAEMON_BINARY.parent)) as backup:
+            backup.write(INSTALLED_DAEMON_BINARY.read_bytes())
+            backup.flush()
+            try:
+                stage_installed_binary(home, source)
+                return _bootstrap_root_plist(path, text, existed)
+            except BaseException:
+                _copy_binary_atomically(Path(backup.name), INSTALLED_DAEMON_BINARY)
+                raise
+    if not ready:
+        stage_installed_binary(home, source)
+    return _bootstrap_root_plist(path, text, existed)
+
+
+def _bootstrap_root_plist(path, text, existed):
+    if not existed:
+        _atomic_public_write(path, text)
+        with contextlib.suppress(PermissionError, OSError):
+            os.chown(path, 0, 0)
+    try:
+        bootstrap = subprocess.run(["/bin/launchctl", "bootstrap", "system", str(path)],
+                                   capture_output=True, text=True)
+        if bootstrap.returncode != 0 and "already" not in (bootstrap.stderr or ""):
+            raise DaemonError("launchctl_bootstrap_failed")
+    except BaseException:
+        if not existed:
+            with contextlib.suppress(OSError):
+                path.unlink()
+        raise
     return {"root_plist": str(path), "fingerprint": _fingerprint(path)}
 
 
@@ -1470,11 +1719,12 @@ def uninstall_root_plist():
     if os.geteuid() != 0:
         raise DaemonError("root_required")
     path = ROOT_PLIST_DIR / f"{LABEL}.plist"
-    subprocess.run(["/bin/launchctl", "bootout", f"system/{LABEL}"],
-                   capture_output=True, text=True)
-    if path.exists() or path.is_symlink():
-        if path.is_symlink() or not path.is_file():
-            raise DaemonError("daemon_file_not_owned")
+    existed = check_daemon_file(path, None, 0)
+    stopped = subprocess.run(["/bin/launchctl", "bootout", f"system/{LABEL}"],
+                             capture_output=True, text=True)
+    if not _launchctl_ok(stopped):
+        raise DaemonError("launchctl_stop_failed")
+    if existed:
         path.unlink()
     return {"uninstalled": str(path)}
 
@@ -1929,12 +2179,18 @@ def cli_daemon(argv):
         if config["takeover"]["inputs"]["server"] == macos_coexist.PLACEHOLDER_SOCKS_HOST:
             print(json.dumps({"error": "placeholder_inputs"}), file=sys.stderr)
             return 1
+        if config["takeover"]["on_boot"]:
+            _print_json({"error": _RUST_ON_BOOT_UNSUPPORTED,
+                         "hint": "安装时须关闭开机接管。请保留原守护，先按 macOS 常驻接管说明准备迁移和恢复。"},
+                        error=True)
+            return 1
         state_dir = Path(config["takeover"]["state_dir"]
                          if config["takeover"]["state_dir"] is not None
                          else manager.setting(root, "stateDir"))
         user_plist = USER_PLIST_DIR / f"{LABEL}.plist"
-        user_text = user_plist_text(sys.executable, str(Path(__file__).resolve()),
-                                    Path(config_path).resolve())
+        home = Path(root).resolve()
+        user_text = user_plist_text(INSTALLED_DAEMON_BINARY,
+                                    Path(config_path).resolve(), home)
         expected = {"size": len(user_text.encode()),
                     "sha256": _fingerprint_of_text(user_text)["sha256"]}
         uid = os.geteuid()
@@ -1942,16 +2198,17 @@ def cli_daemon(argv):
             check_daemon_file(user_plist, receipt["files"]["user_plist"], uid)
         elif user_plist.exists() or user_plist.is_symlink():
             raise DaemonError("daemon_file_not_owned")
-        USER_PLIST_DIR.mkdir(parents=True, exist_ok=True)
-        _atomic_public_write(user_plist, user_text)
-        helper = _run_helper(["sudo", "--", sys.executable, str(Path(__file__).resolve()),
-                              "install-root", "--config", str(Path(config_path).resolve()),
-                              "--state-dir", str(state_dir)])
-        if "error" in helper:
-            with contextlib.suppress(OSError):
-                user_plist.unlink()
-            print(json.dumps(helper), file=sys.stderr)
-            return 1
+        # Prepare the new LaunchAgent but do not publish it before the
+        # privileged install succeeds. Refusals leave the prior agent intact.
+        with _staged_public_file(user_plist, user_text) as temporary:
+            helper = _run_helper(["sudo", "--", sys.executable, str(Path(__file__).resolve()),
+                                  "install-root", "--config", str(Path(config_path).resolve()),
+                                  "--state-dir", str(state_dir),
+                                  "--home", str(home)])
+            if "error" in helper:
+                print(json.dumps(helper), file=sys.stderr)
+                return 1
+            os.replace(temporary, user_plist)
         receipt = {"version": 1, "root": str(root),
                    "paths": {"root_plist": helper["root_plist"], "user_plist": str(user_plist)},
                    "files": {"root_plist": helper["fingerprint"],
@@ -1971,14 +2228,23 @@ def cli_daemon(argv):
         for key, path in receipt["paths"].items():
             expected_uid = 0 if key == "root_plist" else uid
             check_daemon_file(path, receipt["files"][key], expected_uid)
-        with contextlib.suppress(DaemonError):
-            DaemonIPCClient(SOCKET_PATH, timeout=1.5).stop_takeover()
-        _bootout_user_agent()
+        try:
+            stopped = DaemonIPCClient(SOCKET_PATH, timeout=_stop_ipc_timeout()).stop_takeover()
+        except DaemonError as exc:
+            if str(exc) not in _STOP_ABSENT:
+                print(json.dumps({"error": str(exc)}), file=sys.stderr)
+                return 1
+        else:
+            if not stop_result_finished(stopped):
+                print(json.dumps({"error": "rollback_incomplete", "rollback": stopped}),
+                      file=sys.stderr)
+                return 1
         helper = _run_helper(["sudo", "--", sys.executable, str(Path(__file__).resolve()),
                               "uninstall-root"])
         if "error" in helper:
             print(json.dumps(helper), file=sys.stderr)
             return 1
+        _bootout_user_agent()
         user_plist = Path(receipt["paths"]["user_plist"])
         if user_plist.exists() or user_plist.is_symlink():
             user_plist.unlink()
@@ -2074,7 +2340,7 @@ def cli_root_helper(argv):
         return 1
     try:
         if argv[0] == "install-root":
-            config_path = state_dir = None
+            config_path = state_dir = home = None
             rest = argv[1:]
             index = 0
             while index < len(rest):
@@ -2082,10 +2348,12 @@ def cli_root_helper(argv):
                     config_path = rest[index + 1]
                 elif rest[index] == "--state-dir" and index + 1 < len(rest):
                     state_dir = rest[index + 1]
+                elif rest[index] == "--home" and index + 1 < len(rest):
+                    home = rest[index + 1]
                 index += 2
             if config_path is None or state_dir is None:
                 raise DaemonError("invalid_arguments")
-            reply = install_root_plist(config_path, state_dir)
+            reply = install_root_plist(config_path, state_dir, home)
         elif argv[0] == "uninstall-root":
             reply = uninstall_root_plist()
         else:
