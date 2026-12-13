@@ -518,6 +518,28 @@ impl Host for ShellHost {
         Ok(())
     }
 
+    fn signal_owned_session(
+        &mut self,
+        pid: i32,
+        signal: i32,
+    ) -> Result<(), super::trust::TakeoverError> {
+        if pid <= 1 || signal != libc::SIGTERM {
+            return Err(super::trust::TakeoverError::new(
+                "owner_signal_not_allowlisted",
+            ));
+        }
+        // The process must have been launched in its own session. Never signal
+        // our session, a generic user process group or a system-wide group.
+        let sent = unsafe {
+            libc::getpgid(pid) == pid && libc::getsid(pid) == pid && libc::kill(-pid, signal) == 0
+        };
+        if sent {
+            Ok(())
+        } else {
+            Err(super::trust::TakeoverError::new("owner_signal_failed"))
+        }
+    }
+
     fn sleep(&mut self, seconds: f64) {
         std::thread::sleep(Duration::from_secs_f64(seconds.max(0.0)));
     }
@@ -530,6 +552,9 @@ impl Host for ShellHost {
 fn read_allowed(argv: &[String]) -> bool {
     matches!(
         argv,
+        [a, b, c, d] if a == "/usr/sbin/netstat" && b == "-rn" && c == "-f" && d == "inet"
+    ) || matches!(
+        argv,
         [a, b] if a == "/usr/sbin/scutil" && (b == "--dns" || b == "--proxy")
     ) || matches!(
         argv,
@@ -539,7 +564,7 @@ fn read_allowed(argv: &[String]) -> bool {
         [a, b, c] if a.ends_with("/tailscale") && ((b == "debug" && c == "prefs") || (b == "status" && c == "--json"))
     ) || matches!(
         argv,
-        [a, b, _, c, _] if a == "/bin/ps" && b == "-p" && c == "-o"
+        [a, b, pid, c, fields] if a == "/bin/ps" && b == "-p" && c == "-o" && fields == "uid=,lstart=,args=" && pid.parse::<i32>().is_ok_and(|pid| pid > 1)
     )
 }
 

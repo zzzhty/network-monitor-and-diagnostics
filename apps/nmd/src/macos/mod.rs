@@ -19,10 +19,14 @@ pub(crate) fn mac_absolute(path: &std::path::Path) -> bool {
 mod dns;
 #[cfg(unix)]
 mod installed;
+#[cfg(unix)]
+mod owner;
 mod phase;
 mod plist;
 #[cfg(unix)]
 mod rollback;
+#[cfg(unix)]
+mod routes;
 #[cfg(unix)]
 mod session;
 #[cfg(unix)]

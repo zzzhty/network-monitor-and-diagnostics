@@ -47,6 +47,9 @@ pub trait Host {
     fn mutate(&mut self, argv: &[String]) -> Result<(), TakeoverError>;
     fn sleep(&mut self, seconds: f64);
     fn now(&self) -> f64;
+    fn signal_owned_session(&mut self, _pid: i32, _signal: i32) -> Result<(), TakeoverError> {
+        Err(TakeoverError::new("owner_signal_unavailable"))
+    }
 }
 
 struct LockGuard {
@@ -99,14 +102,14 @@ pub(super) fn snapshot_name_ok(name: &str) -> bool {
         && time.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn owned_regular(meta: &fs::Metadata) -> bool {
+pub(super) fn owned_regular(meta: &fs::Metadata) -> bool {
     meta.is_file()
         && meta.uid() == unsafe { libc::geteuid() }
         && meta.nlink() == 1
         && meta.mode() & 0o022 == 0
 }
 
-fn read_limited(path: &Path, limit: usize) -> Result<String, TakeoverError> {
+pub(super) fn read_limited(path: &Path, limit: usize) -> Result<String, TakeoverError> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -207,24 +210,6 @@ fn load_snapshot(path: &Path) -> Result<Json, TakeoverError> {
         return Err(TakeoverError::new("snapshot_unreadable"));
     }
     Ok(document)
-}
-
-fn stop_owned_mihomo(state: &Path, host: &mut dyn Host) -> String {
-    let path = state.join("owned-mihomo.json");
-    match fs::symlink_metadata(&path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => "no_owner".to_string(),
-        Err(_) => "owner_untrusted".to_string(),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            "owner_untrusted".to_string()
-        }
-        Ok(_) => {
-            // A pid is not an identity. Do not signal a process we have not
-            // proved by start time, full argv, and work directory. The Python
-            // rollback remains the path that performs that check.
-            let _ = host;
-            "owner_unconfirmed".to_string()
-        }
-    }
 }
 
 fn scutil_has_no_198_18(host: &mut dyn Host) -> bool {
@@ -675,6 +660,33 @@ fn confirm_global(
     }
 }
 
+fn verify_routes(snapshot: &Json, host: &mut dyn Host) -> Option<bool> {
+    let ipv4 = object_get(object_get(snapshot, "routes")?, "inet")?;
+    if object_get(ipv4, "status").and_then(Json::as_str) != Some("observed") {
+        return None;
+    }
+    let defaults = object_get(ipv4, "default").and_then(Json::as_array)?;
+    let check_default = !defaults.is_empty();
+    let check_tailnet = object_get(ipv4, "tailnet")
+        .and_then(|tailnet| object_get(tailnet, "status"))
+        .and_then(Json::as_str)
+        == Some("observed");
+    if !check_default && !check_tailnet {
+        return None;
+    }
+    let live = host.run(&[
+        "/usr/sbin/netstat".into(),
+        "-rn".into(),
+        "-f".into(),
+        "inet".into(),
+    ]);
+    Some(
+        matches!(live, Ok((0, ref text)) if super::routes::parse_ipv4_routes(text)
+        .is_some_and(|table| (!check_default || !table.defaults.is_empty())
+            && (!check_tailnet || table.tailnet_interface.is_some()))),
+    )
+}
+
 fn incomplete(steps: &[String]) -> bool {
     if steps.iter().any(|step| {
         step == "prefs_unreadable"
@@ -730,7 +742,19 @@ pub(super) fn rollback_snapshot(
         .unwrap_or("")
         .to_string();
     let _ = fs::write(state.join(ENGAGED_FILE), format!("{snapshot_name}\n"));
-    let mut steps = vec![stop_owned_mihomo(&state, host)];
+    let owner = super::owner::stop_owned_mihomo(&state, host);
+    let mut steps = vec![owner.into()];
+    if !matches!(
+        owner,
+        "no_owner" | "owner_not_running" | "owner_stopped" | "owner_identity_mismatch"
+    ) {
+        return Ok(RollbackReport {
+            result: "rollback_incomplete".into(),
+            steps,
+            snapshot: snapshot_name,
+            failures: Vec::new(),
+        });
+    }
     let clean = scutil_has_no_198_18(host);
     steps.push(
         if clean {
@@ -790,6 +814,19 @@ pub(super) fn rollback_snapshot(
             expected,
             observed,
         });
+    }
+    match verify_routes(&snapshot, host) {
+        Some(true) => steps.push("ipv4_routes_present".into()),
+        Some(false) => {
+            steps.push("ipv4_routes_readback:failed".into());
+            failures.push(RollbackFailure {
+                step: "ipv4_routes_readback".into(),
+                error: "expected_ipv4_routes_missing_or_unreadable".into(),
+                expected: None,
+                observed: None,
+            });
+        }
+        None => steps.push("ipv4_routes_unobserved".into()),
     }
     let result = if incomplete(&steps) {
         "rollback_incomplete"
@@ -1031,6 +1068,70 @@ resolver #1\n\
         .unwrap();
         assert_eq!(retry.result, "rollback_restored");
         assert!(table.mutations.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_tailnet_route_prevents_success_even_when_dns_and_prefs_match() {
+        struct RouteHost {
+            table: Table,
+            routes: &'static str,
+        }
+        impl Host for RouteHost {
+            fn run(&mut self, argv: &[String]) -> Result<(i32, String), TakeoverError> {
+                if argv == ["/usr/sbin/netstat", "-rn", "-f", "inet"] {
+                    return Ok((0, self.routes.into()));
+                }
+                self.table.run(argv)
+            }
+            fn mutate(&mut self, argv: &[String]) -> Result<(), TakeoverError> {
+                self.table.mutate(argv)
+            }
+            fn sleep(&mut self, seconds: f64) {
+                self.table.sleep(seconds)
+            }
+            fn now(&self) -> f64 {
+                self.table.now()
+            }
+        }
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "nmd-rollback-routes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        write_snapshot(
+            &dir,
+            r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}},"dns":{"services":[]},"routes":{"inet":{"status":"observed","default":[{"gateway":"192.0.2.1","interface":"en0"}],"tailnet":{"status":"observed","interface":"utun4"}}}}"#,
+        );
+        let mut host = RouteHost {
+            table: Table {
+                clock: 0.0,
+                dns: "resolver #1\n  nameserver[0] : 192.0.2.53\n".into(),
+                prefs: r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}"#.into(),
+                servers: String::new(),
+                mutations: Vec::new(),
+                signals: Vec::new(),
+            },
+            routes: "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0\n",
+        };
+        let initial = rollback(&dir, &mut host, TS).unwrap();
+        assert_eq!(initial.result, "rollback_incomplete");
+        assert!(initial
+            .steps
+            .iter()
+            .any(|s| s == "ipv4_routes_readback:failed"));
+        // The utun index is dynamic; recovery verifies a unique current owner, not the old number.
+        host.routes = "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#9 UCS utun9\n";
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap().result,
+            "rollback_restored"
+        );
+        assert!(host.table.mutations.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
