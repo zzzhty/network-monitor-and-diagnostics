@@ -134,7 +134,7 @@ function Test-NmdAcceptableExecutable {
 
 function Find-NmdExecutable {
     param([Parameter(Mandatory)][string]$Root)
-    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue
+    $git = Get-Command git -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
     if (-not $git) { return }
     $result = Invoke-NmdQuiet -Program $git.Source -ArgumentList @('-C', $Root, 'rev-parse', '--verify', 'HEAD')
     if (-not $result.Ok -or $result.Output -notmatch '^[0-9a-f]{40,64}$') { return }

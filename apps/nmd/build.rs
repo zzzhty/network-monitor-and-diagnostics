@@ -10,15 +10,22 @@ fn git(args: &[&str]) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    // Track the worktree HEAD, its branch and the packed-ref fallback.
-    let mut refs = vec!["HEAD".to_owned(), "packed-refs".to_owned()];
-    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        refs.push(branch);
-    }
-    for name in refs {
-        if let Some(path) = git(&["rev-parse", "--git-path", &name]) {
-            if std::path::Path::new(&path).exists() {
+    // HEAD covers branch switches/detached commits; the worktree's common
+    // packed-refs and loose branch cover commits without a HEAD file change.
+    for name in ["HEAD", "packed-refs"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", name]) {
+            if std::path::Path::new(&path).is_file() {
                 println!("cargo:rerun-if-changed={path}");
+            }
+        }
+    }
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        if let Some(path) = git(&["rev-parse", "--git-path", &branch]) {
+            let path = std::path::Path::new(&path);
+            // A packed branch gets a new loose ref on its next commit. The
+            // nearest existing ancestor also covers nested branch names.
+            if let Some(watch) = path.ancestors().find(|p| p.exists()) {
+                println!("cargo:rerun-if-changed={}", watch.display());
             }
         }
     }
