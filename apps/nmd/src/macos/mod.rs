@@ -37,6 +37,9 @@ mod session;
 mod trust;
 #[cfg(unix)]
 mod watch;
+#[cfg(unix)]
+#[allow(dead_code)] // The production actuator remains gated; see watch_controller.
+mod watch_controller;
 
 pub fn try_execute(args: &[std::ffi::OsString]) -> Option<i32> {
     #[cfg(unix)]

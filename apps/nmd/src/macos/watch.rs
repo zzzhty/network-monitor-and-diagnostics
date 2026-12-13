@@ -9,12 +9,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::session::{watch_deadline, watch_restore};
 
-const READY: u8 = b'R';
-const PULSE: u8 = b'H';
+pub(super) const READY: u8 = b'R';
+pub(super) const PULSE: u8 = b'H';
 const LEASE: Duration = Duration::from_secs(30);
 const POLL_MS: i32 = 250;
 
-fn wall() -> Option<i64> {
+pub(super) fn wall() -> Option<i64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()?

@@ -130,6 +130,122 @@ pub(super) fn ticket_ok(ticket: &str) -> bool {
     ticket.len() == 32 && ticket.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+// Used by the startup transaction once native execution is enabled. Until
+// then, the offline controller tests exercise this writer without network IO.
+#[allow(dead_code)]
+pub(super) fn stage_start(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    name: &str,
+    snapshot: &Json,
+    deadline: Option<i64>,
+) -> Result<(), &'static str> {
+    if !ticket_ok(ticket) || !super::rollback::snapshot_name_ok(name) {
+        return Err("invalid_start_evidence");
+    }
+    if object_get(snapshot, "kind").and_then(Json::as_str) != Some("macos_pre_start_snapshot")
+        || object_get(snapshot, "schema_version") != Some(&Json::Int(1))
+    {
+        return Err("invalid_start_snapshot");
+    }
+    let _lock = lock_session(state, owner)?.ok_or("daemon_session_missing")?;
+    let previous = read_session(state, owner)?;
+    if previous
+        .as_ref()
+        .is_some_and(|(_, sup)| recoverable(&sup.phase))
+    {
+        return Err("rollback_pending");
+    }
+    let bytes = dumps(&sort_keys(snapshot), Some(2)).map_err(|_| "invalid_start_snapshot")?;
+    // Publish a complete file under a name nobody has used. If a second
+    // start falls in the same timestamp second, it must wait, not replace
+    // the material that a stopped or current session still points at.
+    write_private(state, &state.join(name), &bytes, false).map_err(|error| {
+        if error.kind() == ErrorKind::AlreadyExists {
+            "snapshot_name_collision"
+        } else {
+            "snapshot_write_failed"
+        }
+    })?;
+    let boot_id = previous
+        .and_then(|(doc, _)| object_get(&doc, "boot_id").cloned())
+        .unwrap_or(Json::Null);
+    let to_text = |value: &str| Json::String(value.to_owned());
+    let doc = Json::object([
+        ("schema_version", Json::Int(1)),
+        ("label", to_text(super::plist::LABEL)),
+        ("boot_id", boot_id),
+        ("phase", to_text(PHASE_STARTING)),
+        ("result", Json::Null),
+        ("snapshot_name", to_text(name)),
+        ("watch_ticket", to_text(ticket)),
+        ("mutation_eligible", Json::Bool(false)),
+        (
+            "rollback_deadline_unix",
+            deadline.map_or(Json::Null, Json::Int),
+        ),
+    ]);
+    let text = dumps(&sort_keys(&doc), Some(2)).map_err(|_| "daemon_session_invalid")?;
+    write_session(state, &state.join(SESSION_FILE), &text)
+        .map_err(|_| "daemon_session_write_failed")
+}
+
+#[allow(dead_code)]
+pub(super) fn commit_start<T>(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    evidence_now: i64,
+    confirm_watch: impl FnOnce() -> Result<(), &'static str>,
+    initial_mutation: impl FnOnce() -> T,
+) -> Result<T, &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (mut doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if !uncommitted_start(&doc, &sup)
+        || object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+    {
+        return Err("watch_session_changed");
+    }
+    let snapshot = pinned_snapshot(&doc)?;
+    super::rollback::check_named_snapshot(state, snapshot)
+        .map_err(|_| "watch_snapshot_unreadable")?;
+    match object_get(&doc, "rollback_deadline_unix") {
+        Some(Json::Null) => {}
+        Some(Json::Int(deadline)) if *deadline > evidence_now => {}
+        _ => return Err("watch_deadline_expired"),
+    }
+    confirm_watch()?;
+    let Json::Object(pairs) = &mut doc else {
+        return Err("daemon_session_invalid");
+    };
+    upsert(pairs, "mutation_eligible", Json::Bool(true));
+    let text = dumps(&sort_keys(&doc), Some(2)).map_err(|_| "daemon_session_invalid")?;
+    write_session(state, &state.join(SESSION_FILE), &text)
+        .map_err(|_| "daemon_session_write_failed")?;
+    // The lock stays held through this first bounded mutation. A watchdog
+    // awakened by EOF cannot restore and then get overwritten by this call.
+    Ok(initial_mutation())
+}
+
+#[allow(dead_code)]
+pub(super) fn abandon_uncommitted(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+) -> Result<(), &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if uncommitted_start(&doc, &sup)
+        && object_get(&doc, "watch_ticket").and_then(Json::as_str) == Some(ticket)
+    {
+        let mut aborted = Supervisor::new(PHASE_DIRECT);
+        aborted.result = Some("start_abandoned".into());
+        save_outcome(state, doc, &aborted)?;
+    }
+    Ok(())
+}
+
 pub(super) fn watch_deadline(
     state: &Path,
     owner: u32,
@@ -305,6 +421,10 @@ fn save_outcome(state: &Path, mut doc: Json, supervisor: &Supervisor) -> Result<
 }
 
 fn write_session(state: &Path, path: &Path, text: &str) -> std::io::Result<()> {
+    write_private(state, path, text, true)
+}
+
+fn write_private(state: &Path, path: &Path, text: &str, replace: bool) -> std::io::Result<()> {
     let tick = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -322,7 +442,12 @@ fn write_session(state: &Path, path: &Path, text: &str) -> std::io::Result<()> {
     let result = (|| {
         writeln!(file, "{text}")?;
         file.sync_all()?;
-        fs::rename(&name, path)?;
+        if replace {
+            fs::rename(&name, path)?;
+        } else {
+            fs::hard_link(&name, path)?;
+            fs::remove_file(&name)?;
+        }
         fs::File::open(state)?.sync_all()
     })();
     if result.is_err() {
