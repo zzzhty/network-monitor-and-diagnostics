@@ -125,6 +125,12 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
+      - name: macOS resident daemon and opt-in boundaries
+        if: runner.os == 'macOS'
+        run: |
+          cargo clippy --locked --features macos-resident --all-targets -- -D warnings
+          cargo test --locked --features macos-resident --lib macos::
+          cargo test --locked --all-features --lib resident_requires_its_own_trusted_marker
       - name: Built front door matches the Python CLI contract
         if: runner.os != 'Windows'
         working-directory: .

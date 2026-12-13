@@ -2181,7 +2181,7 @@ def cli_daemon(argv):
             return 1
         if config["takeover"]["on_boot"]:
             _print_json({"error": _RUST_ON_BOOT_UNSUPPORTED,
-                         "hint": "Rust 守护尚不支持开机自动接管；如果依赖此功能，请保留现有 Python 守护。"},
+                         "hint": "安装时须关闭开机接管。请保留原守护，先按 macOS 常驻接管说明准备迁移和恢复。"},
                         error=True)
             return 1
         state_dir = Path(config["takeover"]["state_dir"]

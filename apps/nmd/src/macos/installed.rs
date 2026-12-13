@@ -628,6 +628,10 @@ fn status_json(supervisor: &Supervisor, boot: &Boot, live: &LiveStatus) -> Json 
                 .unwrap_or(Json::Null),
         ),
         ("on_boot", Json::Bool(boot.on_boot)),
+        (
+            "resident_enabled",
+            Json::Bool(super::live::resident_enabled()),
+        ),
         ("boot_waiting", Json::Bool(boot.waiting())),
         ("boot_connect", Json::String(boot.connect_status().into())),
         (

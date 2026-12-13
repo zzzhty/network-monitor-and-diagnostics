@@ -1,5 +1,5 @@
-//! Experimental manual cutover. The launcher will not reach this path unless
-//! a root-owned installed opt-in explicitly selects it. On-boot stays closed.
+//! Installed macOS takeover. Build selection and the administrator's
+//! opt-in must agree. Trial markers never authorize a resident session.
 
 use std::io::Write;
 use std::path::Path;
@@ -16,11 +16,6 @@ use super::rollback::{owned_regular, read_limited, Host};
 use super::routes::parse_ipv4_routes;
 use super::watch_controller::{guarded_start, Guard};
 use super::{plist, power, prepare, session, watch};
-
-// Keep real starts closed until the exec/owner handoff survives a
-// controller crash and the isolated Mac acceptance run is recorded.
-const EXPERIMENTAL_START_ACCEPTED: bool = cfg!(feature = "isolated-cutover");
-const EXPERIMENTAL_BOOT_ACCEPTED: bool = cfg!(feature = "isolated-on-boot");
 
 const VALIDATION_WINDOW: Duration = Duration::from_secs(15);
 const STARTING_POLL: Duration = Duration::from_secs(2);
@@ -42,21 +37,68 @@ pub(super) struct Live {
     previous_power: Option<power::Sample>,
 }
 
-pub(super) fn enabled() -> bool {
-    if !EXPERIMENTAL_START_ACCEPTED || !cfg!(target_os = "macos") || unsafe { libc::geteuid() } != 0
-    {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    ManualTrial,
+    BootTrial,
+    Resident,
+}
+
+impl Mode {
+    fn selected() -> Option<Self> {
+        match (
+            cfg!(feature = "macos-resident"),
+            cfg!(feature = "isolated-cutover"),
+        ) {
+            (true, false) => Some(Self::Resident),
+            (false, true) if cfg!(feature = "isolated-on-boot") => Some(Self::BootTrial),
+            (false, true) => Some(Self::ManualTrial),
+            // Default and mixed production/trial builds stay read-only.
+            _ => None,
+        }
     }
+
+    fn authorized(self, installed: &Path) -> bool {
+        let (name, expected) = match self {
+            Self::Resident => ("native-cutover.enabled", "nmd-macos-resident-v1"),
+            _ => ("native-cutover.experimental", "nmd-macos-manual-cutover"),
+        };
+        read_limited(&installed.with_file_name(name), 128)
+            .is_ok_and(|value| value.trim() == expected)
+    }
+
+    fn manual_window(self, request: &Json, on_boot: bool) -> Result<Option<i64>, &'static str> {
+        if on_boot && self == Self::ManualTrial {
+            return Err("experimental_on_boot_unsupported");
+        }
+        let seconds = prepare::rollback_window(request)?;
+        if seconds.is_none() && self != Self::Resident {
+            return Err("experimental_timer_required");
+        }
+        Ok(seconds)
+    }
+}
+
+fn installed_mode() -> Option<Mode> {
+    let mode = Mode::selected()?;
     let installed = Path::new(plist::INSTALLED_DAEMON);
-    if !mihomo::trusted_root_executable(installed) {
-        return false;
-    }
-    let marker = installed.with_file_name("native-cutover.experimental");
-    read_limited(&marker, 128).is_ok_and(|value| value.trim() == "nmd-macos-manual-cutover")
+    (cfg!(target_os = "macos")
+        && unsafe { libc::geteuid() } == 0
+        && mihomo::trusted_root_executable(installed)
+        && mode.authorized(installed))
+    .then_some(mode)
+}
+
+pub(super) fn enabled() -> bool {
+    installed_mode().is_some()
 }
 
 pub(super) fn boot_enabled() -> bool {
-    EXPERIMENTAL_BOOT_ACCEPTED && enabled()
+    matches!(installed_mode(), Some(Mode::BootTrial | Mode::Resident))
+}
+
+pub(super) fn resident_enabled() -> bool {
+    installed_mode() == Some(Mode::Resident)
 }
 
 pub(super) enum Intent<'a> {
@@ -119,12 +161,9 @@ pub(super) fn start(
     let takeover = object_get(doc, "takeover").ok_or("invalid_takeover")?;
     let on_boot = object_get(takeover, "on_boot") == Some(&Json::Bool(true));
     let seconds = match intent {
-        Intent::Manual(request) => {
-            if on_boot && !boot_enabled() {
-                return Err("experimental_on_boot_unsupported");
-            }
-            Some(prepare::rollback_window(request)?.ok_or("experimental_timer_required")?)
-        }
+        Intent::Manual(request) => installed_mode()
+            .ok_or("prepare_unavailable")?
+            .manual_window(request, on_boot)?,
         Intent::Boot { peer, window } if on_boot && boot_enabled() => {
             window.check()?;
             if prepare::boot_endpoint(doc)? != peer {
@@ -396,6 +435,58 @@ mod tests {
     use super::*;
 
     const TS: &str = "/usr/local/bin/tailscale";
+
+    #[test]
+    fn resident_requires_its_own_trusted_marker_and_preserves_explicit_timers() {
+        let directory = std::env::temp_dir().join(format!("nmd-mode-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let binary = directory.join("nmd");
+        let trial = directory.join("native-cutover.experimental");
+        let marker = directory.join("native-cutover.enabled");
+        std::fs::write(&trial, "nmd-macos-manual-cutover").unwrap();
+        assert!(Mode::BootTrial.authorized(&binary));
+        assert!(!Mode::Resident.authorized(&binary));
+        std::fs::write(&marker, "nmd-macos-manual-cutover").unwrap();
+        assert!(!Mode::Resident.authorized(&binary));
+        std::fs::write(&marker, "nmd-macos-resident-v1\n").unwrap();
+        assert!(Mode::Resident.authorized(&binary));
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(!Mode::Resident.authorized(&binary));
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let request = |seconds| Json::object([("rollback_after_seconds", seconds)]);
+        let untimed = request(Json::Null);
+        for mode in [Mode::BootTrial, Mode::ManualTrial] {
+            assert_eq!(
+                mode.manual_window(&untimed, false),
+                Err("experimental_timer_required")
+            );
+        }
+        assert_eq!(
+            Mode::ManualTrial.manual_window(&request(Json::Int(300)), true),
+            Err("experimental_on_boot_unsupported")
+        );
+        for on_boot in [true, false] {
+            assert_eq!(Mode::Resident.manual_window(&untimed, on_boot), Ok(None));
+            assert_eq!(
+                Mode::Resident.manual_window(&request(Json::Int(300)), on_boot),
+                Ok(Some(300))
+            );
+            assert_eq!(
+                Mode::Resident.manual_window(&request(Json::Int(0)), on_boot),
+                Err("invalid_rollback_after")
+            );
+        }
+        if cfg!(feature = "macos-resident") {
+            assert_eq!(
+                Mode::selected(),
+                (!cfg!(feature = "isolated-cutover")).then_some(Mode::Resident)
+            );
+        } else {
+            assert_ne!(Mode::selected(), Some(Mode::Resident));
+        }
+    }
 
     #[test]
     fn discarding_a_manually_stopped_session_reaps_its_child() {
