@@ -27,7 +27,7 @@ pub(super) fn read(
     }
 }
 
-fn proxy_snapshot(host: &mut dyn Host) -> Result<Json, &'static str> {
+pub(super) fn proxy_snapshot(host: &mut dyn Host) -> Result<Json, &'static str> {
     const ERROR: &str = "snapshot_proxy_unavailable";
     let text = read(host, &["/usr/sbin/scutil", "--proxy"], ERROR)?;
     if !text.trim_start().starts_with("<dictionary>") {

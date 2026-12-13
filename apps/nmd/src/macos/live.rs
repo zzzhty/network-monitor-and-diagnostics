@@ -14,14 +14,14 @@ use super::phase::{self, Supervisor};
 use super::rollback::{owned_regular, read_limited, Host};
 use super::routes::parse_ipv4_routes;
 use super::watch_controller::{guarded_start, Guard};
-use super::{plist, prepare, session, watch};
+use super::{plist, power, preflight_snapshot, prepare, session, watch};
 
 // Keep real starts closed until the exec/owner handoff survives a
 // controller crash and the isolated Mac acceptance run is recorded.
 const EXPERIMENTAL_START_ACCEPTED: bool = false;
 
 const VALIDATION_WINDOW: Duration = Duration::from_secs(15);
-const HEALTH_PERIOD: Duration = Duration::from_secs(5);
+const STARTING_POLL: Duration = Duration::from_secs(2);
 const PULSE_PERIOD: Duration = Duration::from_secs(1);
 const STARTUP_WINDOW: Duration = Duration::from_secs(60);
 
@@ -34,6 +34,9 @@ pub(super) struct Live {
     next_pulse: Instant,
     failures: u32,
     failure_limit: u32,
+    active_period: Duration,
+    expected_proxy: Json,
+    previous_power: Option<power::Sample>,
 }
 
 pub(super) fn enabled() -> bool {
@@ -121,6 +124,9 @@ pub(super) fn start(
     if fresh.config != candidate.config {
         return Err("preflight_interface_changed");
     }
+    let expected_proxy = object_get(&fresh.snapshot, "proxy")
+        .cloned()
+        .ok_or("snapshot_proxy_unavailable")?;
     existing_live_owner(state)?;
     let now = watch::wall().ok_or("snapshot_clock_unavailable")?;
     let deadline = now.checked_add(seconds).ok_or("watch_deadline_invalid")?;
@@ -178,6 +184,14 @@ pub(super) fn start(
                 next_pulse: now,
                 failures: 0,
                 failure_limit,
+                active_period: Duration::from_secs(
+                    match object_get(takeover, "check_interval_seconds") {
+                        Some(Json::Int(value)) => u64::try_from(*value).unwrap_or(5),
+                        _ => 5,
+                    },
+                ),
+                expected_proxy,
+                previous_power: power::sample(),
             })
         }
         Err(error) => {
@@ -202,6 +216,38 @@ fn read(host: &mut dyn Host, tokens: &[&str]) -> Option<String> {
 fn native_dns(host: &mut dyn Host) -> bool {
     read(host, &["/usr/sbin/scutil", "--dns"])
         .is_some_and(|dns| parse_scutil_dns(0, &dns).has_198_18 == Some(true))
+}
+
+fn enabled_proxies(snapshot: &Json) -> Option<std::collections::BTreeSet<String>> {
+    if object_get(snapshot, "status").and_then(Json::as_str) != Some("observed") {
+        return None;
+    }
+    let fields = object_get(snapshot, "protocols")?.as_object()?;
+    if fields.is_empty() {
+        return None;
+    }
+    let mut enabled = std::collections::BTreeSet::new();
+    for (name, config) in fields {
+        match object_get(config, "enabled") {
+            Some(Json::Bool(true)) => {
+                enabled.insert(name.to_ascii_lowercase());
+            }
+            Some(Json::Bool(false)) => {}
+            _ => return None,
+        }
+    }
+    Some(enabled)
+}
+
+fn proxy_unchanged(host: &mut dyn Host, expected: &Json) -> bool {
+    let Some(expected) = enabled_proxies(expected) else {
+        return false;
+    };
+    preflight_snapshot::proxy_snapshot(host)
+        .ok()
+        .and_then(|live| enabled_proxies(&live))
+        .as_ref()
+        == Some(&expected)
 }
 
 fn healthy(host: &mut dyn Host, tailscale: &str) -> bool {
@@ -244,17 +290,45 @@ impl Live {
             Ok(None) => {}
             _ => return Err("mihomo_exited"),
         }
+        let wake = match (self.previous_power, power::sample()) {
+            (previous, Some(current)) => {
+                self.previous_power = Some(current);
+                previous.is_some_and(|previous| power::woke(previous, current))
+            }
+            _ => false,
+        };
+        if wake {
+            // On wake don't wait several failure intervals before restoring.
+            // Starting can still be waiting for the native resolver, but its
+            // exit route and proxy must already be consistent.
+            let routes_ok = healthy(host, tailscale) && proxy_unchanged(host, &self.expected_proxy);
+            if !routes_ok || (supervisor.phase == phase::PHASE_ACTIVE && !native_dns(host)) {
+                return Err("wake_restore");
+            }
+        }
         if now < self.next_health {
             return Ok(());
         }
-        self.next_health = now + HEALTH_PERIOD;
+        self.next_health = now
+            + if supervisor.phase == phase::PHASE_STARTING {
+                STARTING_POLL
+            } else {
+                self.active_period
+            };
         if supervisor.phase == phase::PHASE_STARTING {
-            if native_dns(host) && healthy(host, tailscale) {
-                *supervisor = session::mark_active(state, 0, &self.ticket)?;
-            } else if self.start.elapsed() >= STARTUP_WINDOW {
+            if self.start.elapsed() >= STARTUP_WINDOW {
                 return Err("ready_timeout");
             }
-        } else if native_dns(host) && healthy(host, tailscale) {
+            if native_dns(host)
+                && healthy(host, tailscale)
+                && proxy_unchanged(host, &self.expected_proxy)
+            {
+                *supervisor = session::mark_active(state, 0, &self.ticket)?;
+            }
+        } else if native_dns(host)
+            && healthy(host, tailscale)
+            && proxy_unchanged(host, &self.expected_proxy)
+        {
             self.failures = 0;
         } else {
             self.failures += 1;
@@ -277,5 +351,68 @@ impl Live {
             Some(supervisor) => Ok(supervisor),
             None => session::current(state, 0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TS: &str = "/usr/local/bin/tailscale";
+
+    struct Mock {
+        proxy: &'static str,
+        dns: &'static str,
+        prefs: &'static str,
+    }
+    impl Host for Mock {
+        fn run(
+            &mut self,
+            argv: &[String],
+        ) -> Result<(i32, String), super::super::trust::TakeoverError> {
+            let args: Vec<_> = argv.iter().map(String::as_str).collect();
+            let text = match args.as_slice() {
+                ["/usr/sbin/scutil", "--proxy"] => self.proxy,
+                ["/usr/sbin/scutil", "--dns"] => self.dns,
+                [TS, "debug", "prefs"] => self.prefs,
+                ["/usr/sbin/netstat", "-rn", "-f", "inet"] =>
+                    "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#9 UCS utun12\n",
+                _ => panic!("unexpected health observation {argv:?}"),
+            };
+            Ok((0, text.into()))
+        }
+        fn mutate(&mut self, _: &[String]) -> Result<(), super::super::trust::TakeoverError> {
+            panic!("health is read-only")
+        }
+        fn sleep(&mut self, _: f64) {}
+        fn now(&self) -> f64 {
+            0.0
+        }
+    }
+
+    #[test]
+    fn native_health_distinguishes_valid_live_state_from_proxy_drift_and_unknown_dns() {
+        let mut host = Mock {
+            proxy: "<dictionary> {\n HTTPEnable : 0\n ProxyAutoConfigEnable : 1\n }",
+            dns: "DNS configuration\nresolver #1\n nameserver[0] : 198.18.0.2\n",
+            prefs: r#"{"ExitNodeID":"","ExitNodeIP":""}"#,
+        };
+        let proxy = preflight_snapshot::proxy_snapshot(&mut host).unwrap();
+        assert!(proxy_unchanged(&mut host, &proxy));
+        assert!(native_dns(&mut host));
+        assert!(healthy(&mut host, TS));
+        host.proxy = "<dictionary> {\n ProxyAutoConfigEnable : 1\n }";
+        assert!(
+            proxy_unchanged(&mut host, &proxy),
+            "disabled and absent are equivalent"
+        );
+        host.proxy = "<dictionary> {\n HTTPEnable : 1\n ProxyAutoConfigEnable : 1\n }";
+        assert!(!proxy_unchanged(&mut host, &proxy));
+        host.proxy = "<dictionary> {\n }";
+        assert!(!proxy_unchanged(&mut host, &proxy));
+        host.dns = "not a resolver observation";
+        assert!(!native_dns(&mut host));
+        host.prefs = r#"{"ExitNodeID":"different"}"#;
+        assert!(!healthy(&mut host, TS));
     }
 }

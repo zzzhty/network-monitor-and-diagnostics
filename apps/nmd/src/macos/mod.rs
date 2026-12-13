@@ -28,6 +28,8 @@ mod owner;
 mod phase;
 mod plist;
 #[cfg(unix)]
+mod power;
+#[cfg(unix)]
 mod preflight_snapshot;
 #[cfg(unix)]
 mod prepare;

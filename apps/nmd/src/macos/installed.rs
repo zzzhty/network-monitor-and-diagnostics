@@ -302,6 +302,7 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
     }
     let on_boot = read_on_boot(config);
     let mut live: Option<Live> = None;
+    let mut retry_at = Instant::now() + Duration::from_secs(20);
     while !STOP.load(Ordering::SeqCst) {
         if let Some(active) = live.as_mut() {
             let Ok(mut guard) = supervisor.lock() else {
@@ -321,6 +322,19 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
                     }
                 }
             }
+        }
+        if live.is_none() && Instant::now() >= retry_at {
+            if let Ok(mut guard) = supervisor.lock() {
+                if guard.phase == super::phase::PHASE_NEEDS_ROLLBACK {
+                    let now = super::watch::wall().unwrap_or(i64::MAX);
+                    if let Ok(recovery) =
+                        super::session::recover(state, now, 0, |pin| restore_session(state, pin))
+                    {
+                        *guard = recovery;
+                    }
+                }
+            }
+            retry_at = Instant::now() + Duration::from_secs(20);
         }
         match listener.accept() {
             Ok((stream, _)) => answer(stream, supervisor, config, state, on_boot, &mut live),
