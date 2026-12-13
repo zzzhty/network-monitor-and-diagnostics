@@ -19,6 +19,7 @@ use super::{plist, power, preflight_snapshot, prepare, session, watch};
 // Keep real starts closed until the exec/owner handoff survives a
 // controller crash and the isolated Mac acceptance run is recorded.
 const EXPERIMENTAL_START_ACCEPTED: bool = false;
+const EXPERIMENTAL_BOOT_ACCEPTED: bool = false;
 
 const VALIDATION_WINDOW: Duration = Duration::from_secs(15);
 const STARTING_POLL: Duration = Duration::from_secs(2);
@@ -50,6 +51,15 @@ pub(super) fn enabled() -> bool {
     }
     let marker = installed.with_file_name("native-cutover.experimental");
     read_limited(&marker, 128).is_ok_and(|value| value.trim() == "nmd-macos-manual-cutover")
+}
+
+pub(super) fn boot_enabled() -> bool {
+    EXPERIMENTAL_BOOT_ACCEPTED && enabled()
+}
+
+pub(super) enum Intent<'a> {
+    Manual(&'a Json),
+    Boot,
 }
 
 fn ticket() -> Result<String, &'static str> {
@@ -95,17 +105,24 @@ fn existing_live_owner(state: &Path) -> Result<(), &'static str> {
 pub(super) fn start(
     state: &Path,
     doc: &Json,
-    request: &Json,
+    intent: Intent<'_>,
     tailscale: &str,
     host: &mut dyn Host,
     validate: impl FnOnce(&[String]) -> Result<(i32, String), &'static str>,
     restore: impl FnOnce(&str) -> String,
 ) -> Result<Live, &'static str> {
-    let seconds = prepare::rollback_window(request)?.ok_or("experimental_timer_required")?;
     let takeover = object_get(doc, "takeover").ok_or("invalid_takeover")?;
-    if object_get(takeover, "on_boot") != Some(&Json::Bool(false)) {
-        return Err("experimental_on_boot_unsupported");
-    }
+    let on_boot = object_get(takeover, "on_boot") == Some(&Json::Bool(true));
+    let seconds = match intent {
+        Intent::Manual(request) => {
+            if on_boot && !boot_enabled() {
+                return Err("experimental_on_boot_unsupported");
+            }
+            Some(prepare::rollback_window(request)?.ok_or("experimental_timer_required")?)
+        }
+        Intent::Boot if on_boot && boot_enabled() => None,
+        Intent::Boot => return Err("experimental_on_boot_unsupported"),
+    };
     if let Some(path) = object_get(takeover, "state_dir").and_then(Json::as_str) {
         if Path::new(path) != state {
             return Err("daemon_state_path_changed");
@@ -129,10 +146,12 @@ pub(super) fn start(
         .ok_or("snapshot_proxy_unavailable")?;
     existing_live_owner(state)?;
     let now = watch::wall().ok_or("snapshot_clock_unavailable")?;
-    let deadline = now.checked_add(seconds).ok_or("watch_deadline_invalid")?;
+    let deadline = seconds
+        .map(|seconds| now.checked_add(seconds).ok_or("watch_deadline_invalid"))
+        .transpose()?;
     let ticket = ticket()?;
     let name = snapshot_name(now)?;
-    session::stage_start(state, ROOT, &ticket, &name, &fresh.snapshot, Some(deadline))?;
+    session::stage_start(state, ROOT, &ticket, &name, &fresh.snapshot, deadline)?;
 
     let mut helper = Command::new(plist::INSTALLED_DAEMON);
     helper

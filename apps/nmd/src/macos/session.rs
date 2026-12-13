@@ -32,6 +32,9 @@ const SUPPRESS_BOOT: &[&str] = &[
     "watchdog_controller_lost",
     "watchdog_heartbeat_lost",
     "watchdog_channel_lost",
+    "wake_restore",
+    "manual_stop",
+    "ready_timeout",
 ];
 
 fn read_session(state: &Path, owner: u32) -> Result<Option<(Json, Supervisor)>, &'static str> {
@@ -284,9 +287,10 @@ pub(super) fn while_exec_permitted<T>(
         return Err("watch_session_changed");
     }
     let now = super::watch::wall().ok_or("watch_clock_unavailable")?;
-    if !matches!(object_get(&doc, "rollback_deadline_unix"), Some(Json::Int(deadline)) if *deadline > now)
-    {
-        return Err("watch_deadline_expired");
+    match object_get(&doc, "rollback_deadline_unix") {
+        Some(Json::Null) => {}
+        Some(Json::Int(deadline)) if *deadline > now => {}
+        _ => return Err("watch_deadline_expired"),
     }
     let pin = pinned_snapshot(&doc)?;
     super::rollback::check_named_snapshot(state, pin).map_err(|_| "watch_snapshot_unreadable")?;
@@ -316,6 +320,53 @@ pub(super) fn mark_active(
     write_session(state, &state.join(SESSION_FILE), &text)
         .map_err(|_| "daemon_session_write_failed")?;
     Ok(Supervisor::new(PHASE_ACTIVE))
+}
+
+pub(super) fn claim_boot(
+    state: &Path,
+    owner: u32,
+    boot: Option<i64>,
+    enabled: bool,
+) -> Result<bool, &'static str> {
+    let Some(boot) = boot.filter(|epoch| *epoch > 0) else {
+        return Ok(false);
+    };
+    let _lock = lock_session(state, owner)?.ok_or("daemon_session_missing")?;
+    let (mut doc, supervisor) = read_session(state, owner)?.unwrap_or_else(|| {
+        (
+            Json::object([
+                ("schema_version", Json::Int(1)),
+                ("label", Json::String(super::plist::LABEL.into())),
+                ("phase", Json::String(PHASE_DIRECT.into())),
+                ("result", Json::Null),
+            ]),
+            Supervisor::new(PHASE_DIRECT),
+        )
+    });
+    let previous = match object_get(&doc, "boot_id") {
+        Some(Json::Int(previous)) => Some(*previous),
+        None | Some(Json::Null) => None,
+        _ => return Err("daemon_boot_id_untrusted"),
+    };
+    if previous == Some(boot) {
+        return Ok(false);
+    }
+    let can_start = enabled
+        && !recoverable(&supervisor.phase)
+        && !supervisor
+            .result
+            .as_deref()
+            .is_some_and(|result| SUPPRESS_BOOT.contains(&result));
+    // Consume the boot even when takeover is disabled, pending, or refused.
+    // A KeepAlive restart, config edit, or later wake cannot replay it.
+    let Json::Object(pairs) = &mut doc else {
+        return Err("daemon_session_invalid");
+    };
+    upsert(pairs, "boot_id", Json::Int(boot));
+    let text = dumps(&sort_keys(&doc), Some(2)).map_err(|_| "daemon_session_invalid")?;
+    write_session(state, &state.join(SESSION_FILE), &text)
+        .map_err(|_| "daemon_session_write_failed")?;
+    Ok(can_start)
 }
 
 pub(super) fn current(state: &Path, owner: u32) -> Result<Supervisor, &'static str> {
@@ -672,6 +723,30 @@ mod tests {
             state.recover(0, |_| panic!("must not restore a different snapshot")),
             Err("daemon_session_snapshot_untrusted")
         );
+    }
+
+    #[test]
+    fn boot_claim_survives_restart_and_never_replays_after_recovery_or_enablement() {
+        let state = Fixture::new();
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(claim_boot(&state.0, uid, None, true), Ok(false));
+        assert!(!state.file().exists());
+        assert_eq!(claim_boot(&state.0, uid, Some(10), false), Ok(false));
+        assert_eq!(claim_boot(&state.0, uid, Some(10), true), Ok(false));
+        assert_eq!(claim_boot(&state.0, uid, Some(11), true), Ok(true));
+        assert_eq!(claim_boot(&state.0, uid, Some(11), true), Ok(false));
+
+        use crate::jsonutil::parse_json;
+        let pending = r#"{"schema_version":1,"label":"io.github.zzzhty.nmd-daemon","phase":"needs_rollback","result":"wake_restore","boot_id":11,"snapshot_name":"pre-start-20261213T000001Z.json"}"#;
+        fs::write(state.file(), pending).unwrap();
+        assert_eq!(claim_boot(&state.0, uid, Some(12), true), Ok(false));
+        let restored = state.recover(0, |_| "rollback_restored".into()).unwrap();
+        assert_eq!(restored.phase, PHASE_ROLLED_BACK);
+        assert_eq!(restored.result.as_deref(), Some("wake_restore"));
+        assert_eq!(claim_boot(&state.0, uid, Some(12), true), Ok(false));
+        assert_eq!(claim_boot(&state.0, uid, Some(13), true), Ok(false));
+        let saved = parse_json(&fs::read_to_string(state.file()).unwrap(), true).unwrap();
+        assert_eq!(object_get(&saved, "boot_id"), Some(&Json::Int(13)));
     }
 
     #[test]

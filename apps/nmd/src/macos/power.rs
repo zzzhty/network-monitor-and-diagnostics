@@ -37,6 +37,29 @@ pub(super) fn woke(previous: Sample, current: Sample) -> bool {
     wall >= 0 && awake >= 0 && wall - awake >= 2_000_000_000
 }
 
+pub(super) fn boot_id() -> Option<i64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut boot: libc::timeval = unsafe { std::mem::zeroed() };
+        let mut size = std::mem::size_of::<libc::timeval>();
+        let status = unsafe {
+            libc::sysctlbyname(
+                c"kern.boottime".as_ptr(),
+                (&mut boot as *mut libc::timeval).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (status == 0 && size == std::mem::size_of::<libc::timeval>() && boot.tv_sec > 0)
+            .then_some(boot.tv_sec)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

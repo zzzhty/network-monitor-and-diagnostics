@@ -302,6 +302,31 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
     }
     let on_boot = read_on_boot(config);
     let mut live: Option<Live> = None;
+    if super::live::enabled() {
+        let allow_boot = on_boot && super::live::boot_enabled();
+        match super::session::claim_boot(state, 0, super::power::boot_id(), allow_boot) {
+            Ok(true) => {
+                if let Ok(mut guard) = supervisor.lock() {
+                    let started = super::prepare::load_config(config).and_then(|doc| {
+                        begin_live(
+                            state,
+                            &doc,
+                            super::live::Intent::Boot,
+                            &mut guard,
+                            &mut live,
+                        )
+                    });
+                    if let Err(code) = started {
+                        let _ = error_line(code);
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(code) => {
+                let _ = error_line(code);
+            }
+        }
+    }
     let mut retry_at = Instant::now() + Duration::from_secs(20);
     while !STOP.load(Ordering::SeqCst) {
         if let Some(active) = live.as_mut() {
@@ -491,13 +516,30 @@ fn start_request(
         dumps(&candidate.snapshot, None).map_err(|_| "invalid_candidate_snapshot")?;
         return Err("prepare_unavailable");
     }
+    begin_live(
+        state,
+        &document,
+        super::live::Intent::Manual(request),
+        supervisor,
+        live,
+    )
+}
+
+fn begin_live(
+    state: &Path,
+    document: &Json,
+    intent: super::live::Intent<'_>,
+    supervisor: &mut Supervisor,
+    live: &mut Option<Live>,
+) -> Result<&'static str, &'static str> {
+    let tailscale = first_tailscale();
     if !super::mihomo::trusted_root_executable(Path::new(&tailscale)) {
         return Err("native_tailscale_untrusted");
     }
     let started = super::live::start(
         state,
-        &document,
-        request,
+        document,
+        intent,
         &tailscale,
         &mut ShellHost::new(),
         |argv| bounded(argv).map_err(|_| "mihomo_t_failed"),
@@ -639,14 +681,19 @@ fn peer_uid(stream: &UnixStream) -> i32 {
 }
 
 fn first_tailscale() -> String {
-    for candidate in super::allow::TAILSCALE_CANDIDATES {
-        if let Ok(meta) = fs::symlink_metadata(candidate) {
-            if meta.is_file() && !meta.file_type().is_symlink() {
-                return (*candidate).to_string();
-            }
-        }
-    }
-    super::allow::TAILSCALE_CANDIDATES[0].to_string()
+    super::allow::TAILSCALE_CANDIDATES
+        .iter()
+        .copied()
+        .find(|path| super::mihomo::trusted_root_executable(Path::new(path)))
+        .unwrap_or(super::allow::TAILSCALE_CANDIDATES[0])
+        .to_owned()
+}
+
+fn trusted_tailscale_invocation(argv: &[String]) -> bool {
+    argv.first().is_none_or(|path| {
+        !super::allow::TAILSCALE_CANDIDATES.contains(&path.as_str())
+            || super::mihomo::trusted_root_executable(Path::new(path))
+    })
 }
 
 struct ShellHost {
@@ -663,7 +710,7 @@ impl ShellHost {
 
 impl Host for ShellHost {
     fn run(&mut self, argv: &[String]) -> Result<(i32, String), super::trust::TakeoverError> {
-        if !read_allowed(argv) {
+        if !read_allowed(argv) || !trusted_tailscale_invocation(argv) {
             return Err(super::trust::TakeoverError::new("tool_missing"));
         }
         bounded(argv)
@@ -671,7 +718,7 @@ impl Host for ShellHost {
 
     fn mutate(&mut self, argv: &[String]) -> Result<(), super::trust::TakeoverError> {
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        if !super::allow::mutating_allowlisted(&refs, None) {
+        if !super::allow::mutating_allowlisted(&refs, None) || !trusted_tailscale_invocation(argv) {
             return Err(super::trust::TakeoverError::new("mutation_not_allowlisted"));
         }
         let (code, _) = bounded(argv)?;

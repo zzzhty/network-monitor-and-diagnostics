@@ -7,6 +7,7 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 pub const TAILSCALE_CANDIDATES: &[&str] = &[
+    "/Library/Application Support/nmd/tailscale",
     "/usr/bin/tailscale",
     "/usr/local/bin/tailscale",
     "/opt/homebrew/bin/tailscale",
