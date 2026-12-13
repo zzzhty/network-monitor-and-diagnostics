@@ -1025,8 +1025,8 @@ mod tests {
                         // reset the socket and discard a valid reply.
                         use std::io::{BufRead, BufReader};
                         let mut line = Vec::new();
-                        let frame = BufReader::new((&mut stream).take(4097))
-                            .read_until(b'\n', &mut line);
+                        let frame =
+                            BufReader::new((&mut stream).take(4097)).read_until(b'\n', &mut line);
                         if frame.is_err() || line.len() > 4096 || line.last() != Some(&b'\n') {
                             continue;
                         }
