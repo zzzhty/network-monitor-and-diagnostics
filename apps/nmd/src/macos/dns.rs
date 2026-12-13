@@ -15,6 +15,7 @@ pub const SCOPE_CLASSIFICATION: &str = "section_and_flag";
 pub struct Resolver {
     pub scope: String,
     pub nameservers: Vec<String>,
+    pub domain: Option<String>,
     pub if_index: Option<u32>,
 }
 
@@ -63,6 +64,7 @@ pub fn parse_scutil_dns(code: i32, text: &str) -> DnsParse {
                 current = Some(Resolver {
                     scope: section.clone(),
                     nameservers: Vec::new(),
+                    domain: None,
                     if_index: None,
                 });
                 continue;
@@ -76,6 +78,10 @@ pub fn parse_scutil_dns(code: i32, text: &str) -> DnsParse {
                 row.nameservers.push(value);
                 continue;
             }
+        }
+        if let Some(value) = prefixed_value(stripped, "domain") {
+            row.domain = Some(value.trim_end_matches('.').to_ascii_lowercase());
+            continue;
         }
         if let Some(value) = prefixed_value(stripped, "flags") {
             let flags: Vec<&str> = value.split(',').map(str::trim).collect();

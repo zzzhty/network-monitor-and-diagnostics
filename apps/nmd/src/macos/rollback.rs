@@ -602,6 +602,9 @@ fn resolvers_from_json(rows: &[Json]) -> Vec<super::dns::Resolver> {
         out.push(super::dns::Resolver {
             scope,
             nameservers,
+            domain: object_get(row, "domain")
+                .and_then(Json::as_str)
+                .map(str::to_owned),
             if_index: None,
         });
     }
@@ -621,15 +624,28 @@ fn expected_global(snapshot: &Json) -> Option<BTreeSet<String>> {
     Some(global_nameserver_set(&resolvers_from_json(resolvers)))
 }
 
-fn read_global(host: &mut dyn Host) -> Option<BTreeSet<String>> {
+type ResolverDomains = BTreeSet<(String, Option<String>, BTreeSet<String>)>;
+
+fn domain_resolvers(rows: &[super::dns::Resolver]) -> ResolverDomains {
+    rows.iter()
+        .filter(|row| !row.nameservers.is_empty())
+        .map(|row| {
+            let names = row
+                .nameservers
+                .iter()
+                .filter_map(|name| super::dns::normalize_nameserver(name))
+                .collect();
+            (row.scope.clone(), row.domain.clone(), names)
+        })
+        .collect()
+}
+
+fn resolver_readback(host: &mut dyn Host) -> Option<DnsParse> {
     let (code, text) = host
         .run(&["/usr/sbin/scutil".into(), "--dns".into()])
         .ok()?;
-    let parsed: DnsParse = parse_scutil_dns(code, &text);
-    if parsed.status != "observed" {
-        return None;
-    }
-    Some(global_nameserver_set(&parsed.resolvers))
+    let parse = parse_scutil_dns(code, &text);
+    (parse.status == "observed" && parse.has_198_18 == Some(false)).then_some(parse)
 }
 
 fn publish(values: &BTreeSet<String>) -> Vec<String> {
@@ -643,10 +659,28 @@ fn confirm_global(
     let Some(expected) = expected_global(snapshot) else {
         return ("unobserved", None, None);
     };
+    let domains = object_get(snapshot, "dns").and_then(|dns| {
+        if object_get(dns, "resolver_domains_observed") == Some(&Json::Bool(true)) {
+            object_get(dns, "resolvers")?
+                .as_array()
+                .map(|rows| domain_resolvers(&resolvers_from_json(rows)))
+        } else {
+            None
+        }
+    });
     let stop_at = host.now() + RESOLVER_MATCH_SECONDS;
     loop {
-        let live = read_global(host);
-        if live.as_ref() == Some(&expected) {
+        let parsed = resolver_readback(host);
+        let live = parsed
+            .as_ref()
+            .map(|read| global_nameserver_set(&read.resolvers));
+        let same_global = live.as_ref() == Some(&expected);
+        let same_domains = domains.as_ref().is_none_or(|expected| {
+            parsed
+                .as_ref()
+                .is_some_and(|read| domain_resolvers(&read.resolvers) == *expected)
+        });
+        if same_global && same_domains {
             return (
                 "match",
                 Some(publish(&expected)),
@@ -654,11 +688,12 @@ fn confirm_global(
             );
         }
         if host.now() >= stop_at {
-            return (
-                "failed",
-                Some(publish(&expected)),
-                live.as_ref().map(publish),
-            );
+            let status = if same_global {
+                "domains_failed"
+            } else {
+                "failed"
+            };
+            return (status, Some(publish(&expected)), live.as_ref().map(publish));
         }
         host.sleep(1.0);
     }
@@ -805,6 +840,14 @@ pub(super) fn rollback_snapshot(
     let (confirmed, expected, observed) = confirm_global(&snapshot, host);
     if confirmed == "match" {
         steps.push("global_resolvers_match".into());
+    } else if confirmed == "domains_failed" {
+        steps.push("resolver_domain_mapping:failed".into());
+        failures.push(RollbackFailure {
+            step: "resolver_domain_mapping".into(),
+            error: "resolver_domain_mapping_mismatch".into(),
+            expected: None,
+            observed: None,
+        });
     } else if confirmed == "failed" {
         steps.push("global_resolvers:failed".into());
         let error = if observed.is_none() {
@@ -1136,6 +1179,48 @@ resolver #1\n\
             "rollback_restored"
         );
         assert!(host.table.mutations.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn same_nameserver_set_with_swapped_domains_must_not_report_restored() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "nmd-rollback-domain-map-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        write_snapshot(
+            &dir,
+            r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}},"dns":{"status":"observed","scope_classification":"section_and_flag","resolver_domains_observed":true,"services":[],"resolvers":[{"scope":"global","domain":"a.example","nameservers":["192.0.2.53"]},{"scope":"global","domain":"b.example","nameservers":["192.0.2.54"]}]}}"#,
+        );
+        let listing = |a, b| {
+            format!("DNS configuration\nresolver #1\n  domain : a.example\n  nameserver[0] : {a}\nresolver #2\n  domain : b.example\n  nameserver[0] : {b}\n")
+        };
+        let mut host = Table {
+            clock: 0.0,
+            dns: listing("192.0.2.54", "192.0.2.53"),
+            prefs: r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}"#.into(),
+            servers: String::new(),
+            mutations: Vec::new(),
+            signals: Vec::new(),
+        };
+        let failed = rollback(&dir, &mut host, TS).unwrap();
+        assert_eq!(failed.result, "rollback_incomplete");
+        assert!(failed
+            .steps
+            .iter()
+            .any(|step| step == "resolver_domain_mapping:failed"));
+        host.dns = listing("192.0.2.53", "192.0.2.54");
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap().result,
+            "rollback_restored"
+        );
+        assert!(host.mutations.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 

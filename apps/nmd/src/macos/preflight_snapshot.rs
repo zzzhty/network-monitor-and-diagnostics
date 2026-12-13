@@ -214,6 +214,7 @@ pub(super) fn collect(
         .map(|row| {
             Json::object([
                 ("scope", Json::String(row.scope)),
+                ("domain", row.domain.map_or(Json::Null, Json::String)),
                 (
                     "nameservers",
                     Json::Array(row.nameservers.into_iter().map(Json::String).collect()),
@@ -256,6 +257,7 @@ pub(super) fn collect(
             Json::object([
                 ("status", str_value("observed")),
                 ("scope_classification", str_value(SCOPE_CLASSIFICATION)),
+                ("resolver_domains_observed", Json::Bool(true)),
                 ("resolvers", Json::Array(resolvers)),
                 ("services", services),
                 ("has_198_18", Json::Bool(false)),

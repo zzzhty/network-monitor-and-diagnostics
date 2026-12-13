@@ -31,6 +31,7 @@ pub(super) struct Live {
     child: Child,
     guard: Guard,
     start: Instant,
+    deadline: Option<i64>,
     next_health: Instant,
     next_pulse: Instant,
     failures: u32,
@@ -199,6 +200,7 @@ pub(super) fn start(
                 child,
                 guard,
                 start: now,
+                deadline,
                 next_health: now,
                 next_pulse: now,
                 failures: 0,
@@ -290,7 +292,25 @@ fn healthy(host: &mut dyn Host, tailscale: &str) -> bool {
         })
 }
 
+#[derive(Default)]
+pub(super) struct LiveStatus {
+    pub pid: Option<i64>,
+    pub failures: i64,
+    pub deadline_remaining: Option<i64>,
+}
+
 impl Live {
+    pub(super) fn status(&self) -> LiveStatus {
+        LiveStatus {
+            pid: Some(i64::from(self.child.id())),
+            failures: i64::from(self.failures),
+            deadline_remaining: self
+                .deadline
+                .zip(watch::wall())
+                .map(|(deadline, now)| deadline.saturating_sub(now).max(0)),
+        }
+    }
+
     pub(super) fn tick(
         &mut self,
         state: &Path,
