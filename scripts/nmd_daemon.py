@@ -1629,6 +1629,9 @@ def _run_helper(argv):
     return reply
 
 
+_RUST_ON_BOOT_UNSUPPORTED = "rust_daemon_on_boot_unsupported"
+
+
 def install_root_plist(config_path, state_dir, home=None):
     """euid-0 helper: write + bootstrap the root plist, print its fingerprint.
 
@@ -1641,6 +1644,8 @@ def install_root_plist(config_path, state_dir, home=None):
     config_path, state_dir = Path(config_path).resolve(), Path(state_dir).resolve()
     if not config_path.is_file():
         raise DaemonError("config_missing")
+    if load_daemon_config(config_path)["takeover"]["on_boot"]:
+        raise DaemonError(_RUST_ON_BOOT_UNSUPPORTED)
     if home is None:
         home = Path(__file__).resolve().parents[1]
     else:
@@ -2173,6 +2178,11 @@ def cli_daemon(argv):
         config = load_daemon_config(config_path)
         if config["takeover"]["inputs"]["server"] == macos_coexist.PLACEHOLDER_SOCKS_HOST:
             print(json.dumps({"error": "placeholder_inputs"}), file=sys.stderr)
+            return 1
+        if config["takeover"]["on_boot"]:
+            _print_json({"error": _RUST_ON_BOOT_UNSUPPORTED,
+                         "hint": "Rust 守护尚不支持开机自动接管；如果依赖此功能，请保留现有 Python 守护。"},
+                        error=True)
             return 1
         state_dir = Path(config["takeover"]["state_dir"]
                          if config["takeover"]["state_dir"] is not None

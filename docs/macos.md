@@ -231,7 +231,7 @@ cargo build --locked --release --manifest-path apps/nmd/Cargo.toml
 nmd macos daemon install
 ```
 
-旧的 Python LaunchDaemon 不会由 `install` 就地覆盖。若已经安装旧守护，且确认不再需要旧版的开机自接管，按顺序执行 `nmd macos daemon stop`、`nmd macos daemon uninstall`、`nmd macos daemon install`。前一步失败就停止，不绕过所有权或回滚检查；卸载保留配置和状态，安装拒绝时也保留已有的 LaunchAgent 和安装收据。已使用 Rust 守护而仅升级产物时，不必卸载：构建、`daemon stop` 成功后再 `daemon install`。安装只使用匹配当前源码提交的产物，不会把旧构建当成新版本。
+旧的 Python LaunchDaemon 不会由 `install` 就地覆盖。**先用 `nmd macos daemon on-boot` 查看策略，不要先停止或卸载。** 如仍依赖开机自接管，继续使用旧 Python 守护；Rust 安装遇到 `on_boot=true` 会在写入或加载前返回 `rust_daemon_on_boot_unsupported`，不会替你关闭该设置。若已经安装旧守护，且已明确停用该策略并确认不再需要旧版的自动接管，按顺序执行 `nmd macos daemon stop`、`nmd macos daemon uninstall`、`nmd macos daemon install`。前一步失败就停止，不绕过所有权或回滚检查；卸载保留配置和状态，安装拒绝时也保留已有的 LaunchAgent 和安装收据。已使用 Rust 守护而仅升级产物时，不必卸载：构建、`daemon stop` 成功后再 `daemon install`。安装只使用匹配当前源码提交的产物，不会把旧构建当成新版本。
 
 这一步会调用 `sudo`，写入 `/Library/LaunchDaemons` 并 `launchctl bootstrap` 系统任务。它不改 `on_boot`。因为上一步把标志留在 false，这次加载会启动 root 管理器，但不会开始接管。用户 LaunchAgent 写好后下次登录才生效，这次不启动它。`install` 自己不做上面的预检，所以先跑预检再安装。缺配置或仍是占位地址时，install 直接拒绝。
 

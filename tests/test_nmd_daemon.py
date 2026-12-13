@@ -1050,6 +1050,32 @@ class DaemonInstallTests(unittest.TestCase):
         self.assertEqual(self.launchctl, [])
         self.assertEqual(list(user.parent.iterdir()), [user])
 
+    def test_rust_install_cannot_silently_drop_boot_takeover(self):
+        # Model an existing installation. Compare bytes and receipt, not
+        # just a return code: neither install path should stage or unload it.
+        self.assertEqual(self.run_cli("install")[0], 0)
+        config = self.config_dir / "daemon.json"
+        d.write_daemon_config(config, dict(CONFIG, takeover=dict(CONFIG["takeover"], on_boot=True)))
+        user = self.user_agents / f"{d.LABEL}.plist"
+        root = self.root_daemons / f"{d.LABEL}.plist"
+        root.write_text("existing root plist", encoding="utf-8")
+        before = {p: p.read_bytes() for p in (config, user, root)}
+        receipt = d.daemon_receipt(self.checkout)
+        with patch.object(d, "_run_helper") as helper, \
+                patch.object(d, "stage_installed_binary") as stage, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(self.run_cli("install")[0], 1)
+            self.assertEqual(json.loads(stderr.getvalue())["error"],
+                             "rust_daemon_on_boot_unsupported")
+            with patch.object(d.os, "geteuid", return_value=0):
+                with self.assertRaisesRegex(d.DaemonError, "^rust_daemon_on_boot_unsupported$"):
+                    d.install_root_plist(config, self.state_dir, self.checkout)
+        helper.assert_not_called()
+        stage.assert_not_called()
+        self.assertEqual(self.launchctl, [])
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+        self.assertEqual(d.daemon_receipt(self.checkout), receipt)
+
     def test_binary_update_only_when_stopped_and_restores_on_bootstrap_error(self):
         old_binary = self.base / "installed"
         candidate = self.base / "candidate"
