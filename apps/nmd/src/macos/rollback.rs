@@ -192,6 +192,10 @@ fn select_snapshot(state: &Path, snapshot_name: Option<&str>) -> Result<PathBuf,
         .ok_or_else(|| TakeoverError::new("no_snapshot"))
 }
 
+pub(super) fn check_named_snapshot(state: &Path, name: &str) -> Result<(), TakeoverError> {
+    load_snapshot(&select_snapshot(state, Some(name))?).map(|_| ())
+}
+
 fn load_snapshot(path: &Path) -> Result<Json, TakeoverError> {
     let text = read_limited(path, 1_048_576)?;
     let document =

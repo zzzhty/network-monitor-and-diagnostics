@@ -4,6 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,6 +91,98 @@ fn read_session(state: &Path, owner: u32) -> Result<Option<(Json, Supervisor)>, 
     Ok(Some((doc, supervisor)))
 }
 
+// Separate from rollback.lock (which protects the network operation). Keep
+// this lock across checking the generation, rollback, and saving the result.
+fn lock_session(state: &Path, owner: u32) -> Result<Option<fs::File>, &'static str> {
+    match fs::symlink_metadata(state) {
+        Ok(meta) if meta.is_dir() && meta.uid() == owner && meta.mode() & 0o022 == 0 => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        _ => return Err("daemon_session_untrusted"),
+    };
+    assert_private_ancestors(state, &RealFs, default_aliases())
+        .map_err(|_| "daemon_session_untrusted")?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(state.join("daemon-session.lock"))
+        .map_err(|_| "daemon_session_lock_failed")?;
+    let meta = lock.metadata().map_err(|_| "daemon_session_lock_failed")?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != owner || meta.mode() & 0o022 != 0 {
+        return Err("daemon_session_lock_untrusted");
+    }
+    loop {
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(Some(lock));
+        }
+        if std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            return Err("daemon_session_lock_failed");
+        }
+    }
+}
+
+pub(super) fn ticket_ok(ticket: &str) -> bool {
+    ticket.len() == 32 && ticket.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(super) fn watch_deadline(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+) -> Result<Option<i64>, &'static str> {
+    if !ticket_ok(ticket) {
+        return Err("watch_ticket_invalid");
+    }
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+        || sup.phase != PHASE_STARTING
+    {
+        return Err("watch_session_changed");
+    }
+    let name = pinned_snapshot(&doc)?;
+    super::rollback::check_named_snapshot(state, name).map_err(|_| "watch_snapshot_unreadable")?;
+    match object_get(&doc, "rollback_deadline_unix") {
+        Some(Json::Null) => Ok(None),
+        Some(Json::Int(deadline)) if *deadline > 0 => Ok(Some(*deadline)),
+        _ => Err("watch_deadline_invalid"),
+    }
+}
+
+pub(super) fn watch_restore(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    outcome: &str,
+    restore: impl FnOnce(&str) -> String,
+) -> Result<Option<Supervisor>, &'static str> {
+    if !ticket_ok(ticket) {
+        return Err("watch_ticket_invalid");
+    }
+    let Some(_lock) = lock_session(state, owner)? else {
+        return Ok(None);
+    };
+    let Some((doc, mut sup)) = read_session(state, owner)? else {
+        return Ok(None);
+    };
+    if object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+        || !recoverable(&sup.phase)
+    {
+        return Ok(None);
+    }
+    let name = pinned_snapshot(&doc)?;
+    let reason = if sup.phase == PHASE_NEEDS_ROLLBACK {
+        sup.result.clone().unwrap_or_else(|| outcome.to_owned())
+    } else {
+        outcome.to_owned()
+    };
+    sup.finish(&reason, &restore(name));
+    save_outcome(state, doc, &sup)?;
+    Ok(Some(sup))
+}
+
 fn pinned_snapshot(doc: &Json) -> Result<&str, &'static str> {
     object_get(doc, "snapshot_name")
         .and_then(Json::as_str)
@@ -103,6 +196,7 @@ pub(super) fn recover(
     owner: u32,
     restore: impl FnOnce(&str) -> String,
 ) -> Result<Supervisor, &'static str> {
+    let _lock = lock_session(state, owner)?;
     let Some((doc, mut supervisor)) = read_session(state, owner)? else {
         return Ok(Supervisor::new(PHASE_DIRECT));
     };
@@ -140,7 +234,14 @@ pub(super) fn stop(
     if !recoverable(&supervisor.phase) {
         return Ok("not_active".into());
     }
+    let _lock = lock_session(state, owner)?;
     let (doc, saved) = read_session(state, owner)?.ok_or("daemon_session_missing")?;
+    if saved.phase == PHASE_ROLLED_BACK
+        && saved.last_rollback.as_deref() == Some("rollback_restored")
+    {
+        *supervisor = saved;
+        return Ok("rollback_restored".into());
+    }
     if !recoverable(&saved.phase) {
         return Err("daemon_session_conflict");
     }

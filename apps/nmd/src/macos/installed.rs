@@ -59,6 +59,23 @@ fn run_installed(exe: &Path, args: &[OsString]) -> i32 {
         }) => supervise(&config, &state, &home),
         Some(CommandKind::RunUser { config, home }) => run_user(&config, &home),
         Some(CommandKind::Rollback { state, home }) => rollback_command(&state, &home),
+        Some(CommandKind::Watch { state, ticket }) => {
+            if current_euid() != Some(0) {
+                return error_line("not_authorized");
+            }
+            match super::watch::run(
+                &state,
+                0,
+                &ticket,
+                std::io::stdin(),
+                std::io::stdout(),
+                |name| restore_session(&state, name),
+            ) {
+                Ok(true) => 0,
+                Ok(false) => error_line("rollback_incomplete"),
+                Err(code) => error_line(code),
+            }
+        }
         None => error_line("invalid_arguments"),
     }
 }
@@ -116,6 +133,10 @@ enum CommandKind {
         state: PathBuf,
         home: PathBuf,
     },
+    Watch {
+        state: PathBuf,
+        ticket: String,
+    },
 }
 
 fn arg_after(args: &[OsString], name: &str) -> Option<PathBuf> {
@@ -136,6 +157,17 @@ fn parse_command(args: &[OsString]) -> Option<CommandKind> {
         Some(CommandKind::RunUser {
             config: arg_after(args, "--config")?,
             home: arg_after(args, "--home")?,
+        })
+    } else if args.len() == 7
+        && args[0] == "macos"
+        && args[1] == "daemon"
+        && args[2] == "watch"
+        && args[3] == "--state-dir"
+        && args[5] == "--ticket"
+    {
+        Some(CommandKind::Watch {
+            state: PathBuf::from(&args[4]),
+            ticket: args[6].to_str()?.into(),
         })
     } else if args.first().is_some_and(|arg| arg == "macos")
         && args.get(1).is_some_and(|arg| arg == "rollback")

@@ -35,6 +35,8 @@ mod routes;
 mod session;
 #[cfg(unix)]
 mod trust;
+#[cfg(unix)]
+mod watch;
 
 pub fn try_execute(args: &[std::ffi::OsString]) -> Option<i32> {
     #[cfg(unix)]
