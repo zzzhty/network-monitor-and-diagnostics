@@ -96,7 +96,12 @@ fn run_with_lease(
         wait(input, deadline, lease)
     };
     let result = watch_restore(state, owner, ticket, outcome, restore)?;
-    Ok(result.is_none_or(|sup| sup.phase == super::phase::PHASE_ROLLED_BACK))
+    Ok(result.is_none_or(|sup| {
+        matches!(
+            sup.phase.as_str(),
+            super::phase::PHASE_ROLLED_BACK | super::phase::PHASE_DIRECT
+        )
+    }))
 }
 
 #[cfg(test)]
@@ -265,6 +270,27 @@ mod tests {
             assert!(!state.ready());
             assert_eq!(state.0.join("restored-from").exists(), expected);
         }
+    }
+
+    #[test]
+    fn independent_watchdog_does_not_mutate_an_uncommitted_cutover() {
+        let state = Fixture::new();
+        state.session(TICKET, "starting", SNAPSHOT, "null");
+        let journal = state.0.join("daemon-session.json");
+        let uncommitted = fs::read_to_string(&journal).unwrap().replacen(
+            '{',
+            r#"{"mutation_eligible":false,"#,
+            1,
+        );
+        fs::write(&journal, uncommitted).unwrap();
+        let mut child = state.spawn(4000);
+        state.wait_for_ready(&mut child);
+        drop(child.stdin.take());
+        assert!(Fixture::wait(&mut child));
+        assert!(!state.0.join("restored-from").exists());
+        assert!(fs::read_to_string(journal)
+            .unwrap()
+            .contains("start_abandoned"));
     }
 
     #[test]

@@ -29,6 +29,9 @@ const SUPPRESS_BOOT: &[&str] = &[
     "takeover_error",
     "preflight_failed",
     "rollback_after",
+    "watchdog_controller_lost",
+    "watchdog_heartbeat_lost",
+    "watchdog_channel_lost",
 ];
 
 fn read_session(state: &Path, owner: u32) -> Result<Option<(Json, Supervisor)>, &'static str> {
@@ -151,6 +154,14 @@ pub(super) fn watch_deadline(
     }
 }
 
+fn uncommitted_start(doc: &Json, supervisor: &Supervisor) -> bool {
+    supervisor.phase == PHASE_STARTING
+        && object_get(doc, "watch_ticket")
+            .and_then(Json::as_str)
+            .is_some_and(ticket_ok)
+        && object_get(doc, "mutation_eligible") == Some(&Json::Bool(false))
+}
+
 pub(super) fn watch_restore(
     state: &Path,
     owner: u32,
@@ -173,6 +184,14 @@ pub(super) fn watch_restore(
         return Ok(None);
     }
     let name = pinned_snapshot(&doc)?;
+    if uncommitted_start(&doc, &sup) {
+        // The controller never passed the guarded mutation boundary. Restoring
+        // an old snapshot would itself be an unnecessary network mutation.
+        sup = Supervisor::new(PHASE_DIRECT);
+        sup.result = Some("start_abandoned".into());
+        save_outcome(state, doc, &sup)?;
+        return Ok(Some(sup));
+    }
     let reason = if sup.phase == PHASE_NEEDS_ROLLBACK {
         sup.result.clone().unwrap_or_else(|| outcome.to_owned())
     } else {
@@ -202,6 +221,12 @@ pub(super) fn recover(
     };
     let phase = supervisor.phase.as_str();
     if !recoverable(phase) {
+        return Ok(supervisor);
+    }
+    if uncommitted_start(&doc, &supervisor) {
+        supervisor = Supervisor::new(PHASE_DIRECT);
+        supervisor.result = Some("start_abandoned".into());
+        save_outcome(state, doc, &supervisor)?;
         return Ok(supervisor);
     }
     let snapshot = pinned_snapshot(&doc)?;
@@ -244,6 +269,13 @@ pub(super) fn stop(
     }
     if !recoverable(&saved.phase) {
         return Err("daemon_session_conflict");
+    }
+    if uncommitted_start(&doc, &saved) {
+        let mut stopped = Supervisor::new(PHASE_DIRECT);
+        stopped.result = Some("stopped".into());
+        save_outcome(state, doc, &stopped)?;
+        *supervisor = stopped;
+        return Ok("not_active".into());
     }
     let snapshot = pinned_snapshot(&doc)?;
     let mut next = supervisor.clone();
