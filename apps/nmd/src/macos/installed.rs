@@ -26,7 +26,7 @@ use super::phase::Supervisor;
 use super::plist::{
     is_checkout_build, is_installed_daemon_path, launch_verdict, BinaryMeta, DirMeta, SOCKET_PATH,
 };
-use super::rollback::{rollback, Host, RollbackReport};
+use super::rollback::{rollback, rollback_snapshot, Host, RollbackReport};
 use super::trust::{reexec_argv, RealFs, TrustEnv};
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -213,13 +213,8 @@ fn supervise(config: &Path, state: &Path, home: &Path) -> i32 {
         .map_or(i64::MAX, |elapsed| {
             elapsed.as_secs().try_into().unwrap_or(i64::MAX)
         });
-    let recovery = super::session::recover(state, now, 0, || {
-        let mut host = ShellHost::new();
-        match rollback(state, &mut host, &first_tailscale()) {
-            Ok(report) => report.result,
-            Err(err) => format!("rollback_error:{}", err.code),
-        }
-    });
+    let recovery =
+        super::session::recover(state, now, 0, |snapshot| restore_session(state, snapshot));
     match recovery {
         Ok(supervisor) => serve_socket(config, state, &Mutex::new(supervisor)),
         Err(error) => error_line(error),
@@ -390,27 +385,28 @@ fn status_json(supervisor: &Supervisor, on_boot: bool) -> Json {
     ])
 }
 
+fn restore_session(state: &Path, snapshot: &str) -> String {
+    match rollback_snapshot(
+        state,
+        &mut ShellHost::new(),
+        &first_tailscale(),
+        Some(snapshot),
+    ) {
+        Ok(report) => report.result,
+        Err(err) => format!("rollback_error:{}", err.code),
+    }
+}
+
 fn stop_json(supervisor: &mut Supervisor, state: &Path) -> Json {
-    let needs_work = matches!(
-        supervisor.phase.as_str(),
-        super::phase::PHASE_NEEDS_ROLLBACK
-            | super::phase::PHASE_ACTIVE
-            | super::phase::PHASE_STARTING
-    );
-    let rollback_result = if needs_work {
-        let mut host = ShellHost::new();
-        match rollback(state, &mut host, &first_tailscale()) {
-            Ok(report) => report.result,
-            Err(err) => format!("rollback_error:{}", err.code),
-        }
-    } else {
-        String::new()
-    };
-    let (_reason, result) = supervisor.stop(&rollback_result);
-    Json::object([
-        ("result", Json::String(result)),
-        ("reason", Json::String("manual_stop".into())),
-    ])
+    match super::session::stop(state, 0, supervisor, |snapshot| {
+        restore_session(state, snapshot)
+    }) {
+        Ok(result) => Json::object([
+            ("result", Json::String(result)),
+            ("reason", Json::String("manual_stop".into())),
+        ]),
+        Err(code) => Json::object([("error", Json::String(code.into()))]),
+    }
 }
 
 fn read_on_boot(config: &Path) -> bool {
