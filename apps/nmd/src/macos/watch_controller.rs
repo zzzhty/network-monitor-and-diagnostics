@@ -123,9 +123,14 @@ pub(super) fn guarded_start<T>(
 ) -> Result<(Guard, T), &'static str> {
     let start = (|| {
         let mut guard = Guard::spawn(command, ready_timeout)?;
-        let now = watch::wall().ok_or("watch_clock_unavailable")?;
-        let result =
-            session::commit_start(state, owner, ticket, now, || guard.heartbeat(), mutation)?;
+        let result = session::commit_start(
+            state,
+            owner,
+            ticket,
+            watch::wall,
+            || guard.heartbeat(),
+            mutation,
+        )?;
         Ok((guard, result))
     })();
     if start.is_err() {
@@ -264,6 +269,28 @@ while os.read(0,1):
         );
         assert_eq!(result.err(), Some("watch_deadline_expired"));
         assert!(b.journal().contains("start_abandoned"));
+    }
+
+    #[test]
+    fn durable_commit_that_crosses_the_deadline_cannot_mutate() {
+        let temp = Temp::new();
+        temp.stage(Some(100));
+        let calls = std::cell::Cell::new(0);
+        let result = session::commit_start(
+            &temp.0,
+            temp.owner(),
+            TICKET,
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                Some(if n < 2 { 99 } else { 100 })
+            },
+            || Ok(()),
+            || panic!("deadline crossed while committing session"),
+        );
+        assert_eq!(result, Err("watch_deadline_expired"));
+        assert!(temp.journal().contains(r#""phase": "direct""#));
+        assert!(temp.journal().contains(r#""result": "rollback_after""#));
     }
 
     #[test]

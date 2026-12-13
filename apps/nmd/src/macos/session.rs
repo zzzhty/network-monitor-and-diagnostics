@@ -196,7 +196,7 @@ pub(super) fn commit_start<T>(
     state: &Path,
     owner: u32,
     ticket: &str,
-    evidence_now: i64,
+    clock: impl Fn() -> Option<i64>,
     confirm_watch: impl FnOnce() -> Result<(), &'static str>,
     initial_mutation: impl FnOnce() -> T,
 ) -> Result<T, &'static str> {
@@ -210,12 +210,19 @@ pub(super) fn commit_start<T>(
     let snapshot = pinned_snapshot(&doc)?;
     super::rollback::check_named_snapshot(state, snapshot)
         .map_err(|_| "watch_snapshot_unreadable")?;
-    match object_get(&doc, "rollback_deadline_unix") {
-        Some(Json::Null) => {}
-        Some(Json::Int(deadline)) if *deadline > evidence_now => {}
-        _ => return Err("watch_deadline_expired"),
+    let deadline = match object_get(&doc, "rollback_deadline_unix") {
+        Some(Json::Null) => None,
+        Some(Json::Int(deadline)) if *deadline > 0 => Some(*deadline),
+        _ => return Err("watch_deadline_invalid"),
+    };
+    let time_left = || clock().is_some_and(|now| deadline.is_none_or(|deadline| now < deadline));
+    if !time_left() {
+        return Err("watch_deadline_expired");
     }
     confirm_watch()?;
+    if !time_left() {
+        return Err("watch_deadline_expired");
+    }
     // Keep manual Python rollback pointed to the same verified material.
     // A controller that never became ready never replaces the existing pin.
     let pin = Json::object([
@@ -233,6 +240,14 @@ pub(super) fn commit_start<T>(
     let text = dumps(&sort_keys(&doc), Some(2)).map_err(|_| "daemon_session_invalid")?;
     write_session(state, &state.join(SESSION_FILE), &text)
         .map_err(|_| "daemon_session_write_failed")?;
+    if !time_left() {
+        // The durable write itself might have crossed the deadline. We still
+        // hold the session lock and have not invoked the first mutation.
+        let mut expired = Supervisor::new(PHASE_DIRECT);
+        expired.result = Some("rollback_after".into());
+        save_outcome(state, doc, &expired)?;
+        return Err("watch_deadline_expired");
+    }
     // The lock stays held through this first bounded mutation. A watchdog
     // awakened by EOF cannot restore and then get overwritten by this call.
     Ok(initial_mutation())
