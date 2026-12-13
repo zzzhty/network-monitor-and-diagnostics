@@ -1020,9 +1020,17 @@ mod tests {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let mut buf = [0u8; 512];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let text = String::from_utf8_lossy(&buf[..n]);
+                        // Stream reads are not message boundaries. If we close
+                        // with the terminating newline still unread, Linux may
+                        // reset the socket and discard a valid reply.
+                        use std::io::{BufRead, BufReader};
+                        let mut line = Vec::new();
+                        let frame = BufReader::new((&mut stream).take(4097))
+                            .read_until(b'\n', &mut line);
+                        if frame.is_err() || line.len() > 4096 || line.last() != Some(&b'\n') {
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&line);
                         let reply = if text.contains("takeover.stop") {
                             "{\"result\": \"not_active\", \"reason\": \"manual_stop\"}\n"
                         } else {
