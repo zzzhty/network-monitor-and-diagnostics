@@ -785,7 +785,8 @@ fn read_allowed(argv: &[String]) -> bool {
         [a, b] if a == "/usr/sbin/networksetup" && b == "-listallnetworkservices"
     ) || matches!(
         argv,
-        [a, b, service] if a == "/usr/sbin/networksetup" && b == "-getdnsservers" && super::allow::service_name_ok(service)
+        [a, b, service] if a == "/usr/sbin/networksetup" && (b == "-getdnsservers" || super::preflight_snapshot::PROXY_READS.contains(&b.as_str()))
+            && super::allow::service_name_ok(service)
     ) || matches!(
         argv,
         [a, b, c] if super::allow::TAILSCALE_CANDIDATES.contains(&a.as_str()) && ((b == "debug" && c == "prefs") || (b == "status" && c == "--json"))

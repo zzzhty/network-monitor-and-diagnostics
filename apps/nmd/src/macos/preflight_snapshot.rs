@@ -54,7 +54,33 @@ pub(super) fn proxy_snapshot(host: &mut dyn Host) -> Result<Json, &'static str> 
         }
     }
     if flags.is_empty() {
-        return Err(ERROR);
+        // With a VPN exit macOS can publish just FTPPassive. This is
+        // not a proxy switch. Require independent, explicit negative
+        // observations for all enabled services before accepting it.
+        let mut lines = text.trim().lines().map(str::trim);
+        if lines.next() != Some("<dictionary> {")
+            || lines.next() != Some("FTPPassive : 1")
+            || lines.next() != Some("}")
+            || lines.next().is_some()
+        {
+            return Err(ERROR);
+        }
+        for service in enabled_services(host, ERROR)? {
+            for verb in PROXY_READS {
+                let output = read(host, &[NET, verb, &service], ERROR)?;
+                let disabled = if verb == "-getproxyautodiscovery" {
+                    output.trim() == "Auto Proxy Discovery: Off"
+                } else {
+                    let mut flags = output
+                        .lines()
+                        .filter_map(|line| line.trim().strip_prefix("Enabled:"));
+                    flags.next().map(str::trim) == Some("No") && flags.next().is_none()
+                };
+                if !disabled {
+                    return Err(ERROR);
+                }
+            }
+        }
     }
     Ok(Json::object([
         ("status", str_value("observed")),
@@ -75,17 +101,55 @@ pub(super) fn proxy_snapshot(host: &mut dyn Host) -> Result<Json, &'static str> 
     ]))
 }
 
-fn service_snapshot(host: &mut dyn Host) -> Result<Json, &'static str> {
-    const NET: &str = "/usr/sbin/networksetup";
-    const ERROR: &str = "snapshot_service_dns_unavailable";
-    let list = read(host, &[NET, "-listallnetworkservices"], ERROR)?;
+fn enabled_proxies(snapshot: &Json) -> Option<std::collections::BTreeSet<String>> {
+    if object_get(snapshot, "status").and_then(Json::as_str) != Some("observed") {
+        return None;
+    }
+    let fields = object_get(snapshot, "protocols")?.as_object()?;
+    // Python can record an observed, empty protocols map. A fresh read
+    // still has to pass the stricter proxy_snapshot checks above.
+    let mut enabled = std::collections::BTreeSet::new();
+    for (name, config) in fields {
+        match object_get(config, "enabled") {
+            Some(Json::Bool(true)) => {
+                enabled.insert(name.to_ascii_lowercase());
+            }
+            Some(Json::Bool(false)) => {}
+            _ => return None,
+        }
+    }
+    Some(enabled)
+}
+
+pub(super) fn proxy_unchanged(host: &mut dyn Host, expected: &Json) -> bool {
+    let Some(expected) = enabled_proxies(expected) else {
+        return false;
+    };
+    proxy_snapshot(host)
+        .ok()
+        .and_then(|live| enabled_proxies(&live))
+        .as_ref()
+        == Some(&expected)
+}
+
+const NET: &str = "/usr/sbin/networksetup";
+pub(super) const PROXY_READS: [&str; 5] = [
+    "-getwebproxy",
+    "-getsecurewebproxy",
+    "-getsocksfirewallproxy",
+    "-getautoproxyurl",
+    "-getproxyautodiscovery",
+];
+
+fn enabled_services(host: &mut dyn Host, error: &'static str) -> Result<Vec<String>, &'static str> {
+    let list = read(host, &[NET, "-listallnetworkservices"], error)?;
     let mut services = Vec::new();
     let mut rows = list.lines().filter(|row| !row.trim().is_empty());
     if !rows
         .next()
         .is_some_and(|line| line.starts_with("An asterisk"))
     {
-        return Err(ERROR);
+        return Err(error);
     }
     for name in rows {
         if name.starts_with('*') {
@@ -93,20 +157,26 @@ fn service_snapshot(host: &mut dyn Host) -> Result<Json, &'static str> {
         }
         if !super::allow::service_name_ok(name) || services.contains(&name) || services.len() >= 32
         {
-            return Err(ERROR);
+            return Err(error);
         }
         services.push(name);
     }
     if services.is_empty() {
-        return Err(ERROR);
+        return Err(error);
     }
+    Ok(services.into_iter().map(str::to_owned).collect())
+}
+
+fn service_snapshot(host: &mut dyn Host) -> Result<Json, &'static str> {
+    const ERROR: &str = "snapshot_service_dns_unavailable";
+    let services = enabled_services(host, ERROR)?;
     let observations = services
         .into_iter()
         .map(|name| {
-            let text = read(host, &[NET, "-getdnsservers", name], ERROR)?;
+            let text = read(host, &[NET, "-getdnsservers", &name], ERROR)?;
             let servers = super::dns::parse_dnsservers(&text).ok_or(ERROR)?;
             Ok(Json::object([
-                ("service", str_value(name)),
+                ("service", Json::String(name)),
                 ("status", str_value("observed")),
                 (
                     "dnsservers",

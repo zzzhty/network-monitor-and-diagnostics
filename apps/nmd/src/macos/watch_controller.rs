@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::{session, watch};
 
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Guard {
     child: Option<Child>,
     pipe: Option<ChildStdin>,
@@ -72,11 +73,17 @@ impl Drop for Guard {
         // EOF requests the independent process to unwind. Killing the
         // child here could destroy the only remaining rollback agent.
         self.pipe.take();
-        if let Some(mut child) = self.child.take() {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        if let Some(child) = self.child.take() {
+            reap(child);
         }
+    }
+}
+
+pub(super) fn reap(mut child: Child) {
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 }
 

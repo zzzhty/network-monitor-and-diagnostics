@@ -11,10 +11,11 @@ use crate::jsonutil::{object_get, Json};
 use super::dns::parse_scutil_dns;
 use super::mihomo;
 use super::phase::{self, Supervisor};
+use super::preflight_snapshot::proxy_unchanged;
 use super::rollback::{owned_regular, read_limited, Host};
 use super::routes::parse_ipv4_routes;
 use super::watch_controller::{guarded_start, Guard};
-use super::{plist, power, preflight_snapshot, prepare, session, watch};
+use super::{plist, power, prepare, session, watch};
 
 // Keep real starts closed until the exec/owner handoff survives a
 // controller crash and the isolated Mac acceptance run is recorded.
@@ -28,7 +29,7 @@ const STARTUP_WINDOW: Duration = Duration::from_secs(60);
 
 pub(super) struct Live {
     ticket: String,
-    child: Child,
+    child: Option<Child>,
     guard: Guard,
     start: Instant,
     deadline: Option<i64>,
@@ -197,7 +198,7 @@ pub(super) fn start(
             };
             Ok(Live {
                 ticket,
-                child,
+                child: Some(child),
                 guard,
                 start: now,
                 deadline,
@@ -239,38 +240,6 @@ fn native_dns(host: &mut dyn Host) -> bool {
         .is_some_and(|dns| parse_scutil_dns(0, &dns).has_198_18 == Some(true))
 }
 
-fn enabled_proxies(snapshot: &Json) -> Option<std::collections::BTreeSet<String>> {
-    if object_get(snapshot, "status").and_then(Json::as_str) != Some("observed") {
-        return None;
-    }
-    let fields = object_get(snapshot, "protocols")?.as_object()?;
-    if fields.is_empty() {
-        return None;
-    }
-    let mut enabled = std::collections::BTreeSet::new();
-    for (name, config) in fields {
-        match object_get(config, "enabled") {
-            Some(Json::Bool(true)) => {
-                enabled.insert(name.to_ascii_lowercase());
-            }
-            Some(Json::Bool(false)) => {}
-            _ => return None,
-        }
-    }
-    Some(enabled)
-}
-
-fn proxy_unchanged(host: &mut dyn Host, expected: &Json) -> bool {
-    let Some(expected) = enabled_proxies(expected) else {
-        return false;
-    };
-    preflight_snapshot::proxy_snapshot(host)
-        .ok()
-        .and_then(|live| enabled_proxies(&live))
-        .as_ref()
-        == Some(&expected)
-}
-
 fn healthy(host: &mut dyn Host, tailscale: &str) -> bool {
     let prefs = read(host, &[tailscale, "debug", "prefs"])
         .map(|text| super::rollback::parse_prefs(0, &text));
@@ -299,10 +268,20 @@ pub(super) struct LiveStatus {
     pub deadline_remaining: Option<i64>,
 }
 
+impl Drop for Live {
+    fn drop(&mut self) {
+        // Manual IPC stop bypasses finish(). Collect the direct child on
+        // every exit path, without signalling it or blocking the watchdog.
+        if let Some(child) = self.child.take() {
+            super::watch_controller::reap(child);
+        }
+    }
+}
+
 impl Live {
     pub(super) fn status(&self) -> LiveStatus {
         LiveStatus {
-            pid: Some(i64::from(self.child.id())),
+            pid: self.child.as_ref().map(|child| i64::from(child.id())),
             failures: i64::from(self.failures),
             deadline_remaining: self
                 .deadline
@@ -325,8 +304,8 @@ impl Live {
                 .map_err(|_| "watchdog_channel_lost")?;
             self.next_pulse = now + PULSE_PERIOD;
         }
-        match self.child.try_wait() {
-            Ok(None) => {}
+        match self.child.as_mut().map(Child::try_wait) {
+            Some(Ok(None)) => {}
             _ => return Err("mihomo_exited"),
         }
         let wake = match (self.previous_power, power::sample()) {
@@ -379,13 +358,12 @@ impl Live {
     }
 
     pub(super) fn finish(
-        mut self,
+        self,
         state: &Path,
         outcome: &str,
         restore: impl FnOnce(&str) -> String,
     ) -> Result<Supervisor, &'static str> {
         let recovered = session::watch_restore(state, 0, &self.ticket, outcome, restore);
-        let _ = self.child.try_wait();
         match recovered? {
             Some(supervisor) => Ok(supervisor),
             None => session::current(state, 0),
@@ -399,7 +377,42 @@ mod tests {
 
     const TS: &str = "/usr/local/bin/tailscale";
 
+    #[test]
+    fn discarding_a_manually_stopped_session_reaps_its_child() {
+        let child = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let now = Instant::now();
+        let mut live = Some(Live {
+            ticket: String::new(),
+            child: Some(child),
+            guard: Guard::default(),
+            start: now,
+            deadline: None,
+            next_health: now,
+            next_pulse: now,
+            failures: 0,
+            failure_limit: 1,
+            active_period: Duration::from_secs(1),
+            expected_proxy: Json::Null,
+            previous_power: None,
+        });
+        // A successful IPC stop leaves the event loop to discard Live.
+        live.take();
+        while unsafe { libc::kill(pid, 0) } == 0 && now.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Reap a leaked child on the regression path. A correct drop has
+        // already collected it, so this process no longer owns that PID.
+        let rc = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(rc, -1, "unreaped child after manual stop");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
     struct Mock {
+        discovery: &'static str,
         proxy: &'static str,
         dns: &'static str,
         prefs: &'static str,
@@ -411,6 +424,10 @@ mod tests {
         ) -> Result<(i32, String), super::super::trust::TakeoverError> {
             let args: Vec<_> = argv.iter().map(String::as_str).collect();
             let text = match args.as_slice() {
+                ["/usr/sbin/networksetup", "-listallnetworkservices"] => "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Disabled\nVPN\n",
+                ["/usr/sbin/networksetup", "-getproxyautodiscovery", "VPN"] => self.discovery,
+                ["/usr/sbin/networksetup", "-getproxyautodiscovery", "Wi-Fi"] => "Auto Proxy Discovery: Off\n",
+                ["/usr/sbin/networksetup", "-getwebproxy" | "-getsecurewebproxy" | "-getsocksfirewallproxy" | "-getautoproxyurl", "Wi-Fi" | "VPN"] => "Enabled: No\nServer: \n",
                 ["/usr/sbin/scutil", "--proxy"] => self.proxy,
                 ["/usr/sbin/scutil", "--dns"] => self.dns,
                 [TS, "debug", "prefs"] => self.prefs,
@@ -432,11 +449,12 @@ mod tests {
     #[test]
     fn native_health_distinguishes_valid_live_state_from_proxy_drift_and_unknown_dns() {
         let mut host = Mock {
+            discovery: "",
             proxy: "<dictionary> {\n HTTPEnable : 0\n ProxyAutoConfigEnable : 1\n }",
             dns: "DNS configuration\nresolver #1\n nameserver[0] : 198.18.0.2\n",
             prefs: r#"{"ExitNodeID":"","ExitNodeIP":""}"#,
         };
-        let proxy = preflight_snapshot::proxy_snapshot(&mut host).unwrap();
+        let proxy = crate::macos::preflight_snapshot::proxy_snapshot(&mut host).unwrap();
         assert!(proxy_unchanged(&mut host, &proxy));
         assert!(native_dns(&mut host));
         assert!(healthy(&mut host, TS));
@@ -453,5 +471,35 @@ mod tests {
         assert!(!native_dns(&mut host));
         host.prefs = r#"{"ExitNodeID":"different"}"#;
         assert!(!healthy(&mut host, TS));
+    }
+
+    #[test]
+    fn passive_only_proxy_requires_disabled_services_and_a_complete_dictionary() {
+        let mut host = Mock {
+            proxy: "<dictionary> {\n  FTPPassive : 1\n}\n",
+            discovery: "Auto Proxy Discovery: Off\n",
+            dns: "",
+            prefs: "",
+        };
+        let snapshot = crate::macos::preflight_snapshot::proxy_snapshot(&mut host).unwrap();
+        for discovery in [
+            "Auto Proxy Discovery: On",
+            "",
+            "Auto Proxy Discovery: Off\nAuto Proxy Discovery: On",
+        ] {
+            host.discovery = discovery;
+            assert!(!proxy_unchanged(&mut host, &snapshot));
+        }
+        host.discovery = "Auto Proxy Discovery: Off";
+        for proxy in [
+            "<dictionary> {\n}",
+            "<dictionary> {\n FTPPassive : 1",
+            "<dictionary> {\n FTPPassive : 1\n HTTPEnable : ?\n}",
+        ] {
+            host.proxy = proxy;
+            assert!(!proxy_unchanged(&mut host, &snapshot));
+        }
+        host.proxy = "<dictionary> {\n HTTPEnable : 0\n}";
+        assert!(proxy_unchanged(&mut host, &snapshot));
     }
 }

@@ -704,26 +704,57 @@ fn verify_routes(snapshot: &Json, host: &mut dyn Host) -> Option<bool> {
     if object_get(ipv4, "status").and_then(Json::as_str) != Some("observed") {
         return None;
     }
-    let defaults = object_get(ipv4, "default").and_then(Json::as_array)?;
-    let check_default = !defaults.is_empty();
-    let check_tailnet = object_get(ipv4, "tailnet")
-        .and_then(|tailnet| object_get(tailnet, "status"))
-        .and_then(Json::as_str)
-        == Some("observed");
-    if !check_default && !check_tailnet {
-        return None;
-    }
-    let live = host.run(&[
+    let Some(defaults) = object_get(ipv4, "default").and_then(Json::as_array) else {
+        return Some(false);
+    };
+    let tailnet = object_get(ipv4, "tailnet")
+        .filter(|row| object_get(row, "status").and_then(Json::as_str) == Some("observed"));
+    let Ok((0, text)) = host.run(&[
         "/usr/sbin/netstat".into(),
         "-rn".into(),
         "-f".into(),
         "inet".into(),
-    ]);
-    Some(
-        matches!(live, Ok((0, ref text)) if super::routes::parse_ipv4_routes(text)
-        .is_some_and(|table| (!check_default || !table.defaults.is_empty())
-            && (!check_tailnet || table.tailnet_interface.is_some()))),
-    )
+    ]) else {
+        return Some(false);
+    };
+    let Some(live) = super::routes::parse_ipv4_routes(&text) else {
+        return Some(false);
+    };
+    // Tailscale can recreate its tunnel with a different utun number. Only
+    // map the observed Tailnet owner, never an unrelated default interface.
+    let mut renamed = None;
+    if let Some(row) = tailnet {
+        let (Some(old), Some(current)) = (
+            object_get(row, "interface").and_then(Json::as_str),
+            live.tailnet_interface,
+        ) else {
+            return Some(false);
+        };
+        if old != current {
+            if !is_utun(old) || !is_utun(current) {
+                return Some(false);
+            }
+            renamed = Some((old, current));
+        }
+    }
+    let expected = defaults
+        .iter()
+        .map(|row| {
+            let gateway = object_get(row, "gateway")?.as_str()?;
+            let iface = object_get(row, "interface")?.as_str()?;
+            let iface = match renamed {
+                Some((old, current)) if iface == old => current,
+                _ => iface,
+            };
+            Some((gateway, iface))
+        })
+        .collect::<Option<BTreeSet<_>>>();
+    Some(expected.as_ref() == Some(&live.defaults))
+}
+
+fn is_utun(name: &str) -> bool {
+    name.strip_prefix("utun")
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn incomplete(steps: &[String]) -> bool {
@@ -868,12 +899,25 @@ pub(super) fn rollback_snapshot(
             steps.push("ipv4_routes_readback:failed".into());
             failures.push(RollbackFailure {
                 step: "ipv4_routes_readback".into(),
-                error: "expected_ipv4_routes_missing_or_unreadable".into(),
+                error: "ipv4_routes_unreadable_or_mismatched".into(),
                 expected: None,
                 observed: None,
             });
         }
         None => steps.push("ipv4_routes_unobserved".into()),
+    }
+    if let Some(proxy) = object_get(&snapshot, "proxy") {
+        if super::preflight_snapshot::proxy_unchanged(host, proxy) {
+            steps.push("proxy_unchanged".into());
+        } else {
+            steps.push("proxy_readback:failed".into());
+            failures.push(RollbackFailure {
+                step: "proxy_readback".into(),
+                error: "proxy_unreadable_or_mismatched".into(),
+                expected: None,
+                observed: None,
+            });
+        }
     }
     let result = if incomplete(&steps) {
         "rollback_incomplete"
@@ -1119,15 +1163,19 @@ resolver #1\n\
     }
 
     #[test]
-    fn missing_tailnet_route_prevents_success_even_when_dns_and_prefs_match() {
-        struct RouteHost {
+    fn rollback_checks_network_readback_even_when_dns_and_prefs_match() {
+        struct NetworkHost {
             table: Table,
-            routes: &'static str,
+            routes: String,
+            proxy: &'static str,
         }
-        impl Host for RouteHost {
+        impl Host for NetworkHost {
             fn run(&mut self, argv: &[String]) -> Result<(i32, String), TakeoverError> {
                 if argv == ["/usr/sbin/netstat", "-rn", "-f", "inet"] {
-                    return Ok((0, self.routes.into()));
+                    return Ok((0, self.routes.clone()));
+                }
+                if argv == ["/usr/sbin/scutil", "--proxy"] {
+                    return Ok((0, self.proxy.into()));
                 }
                 self.table.run(argv)
             }
@@ -1153,9 +1201,16 @@ resolver #1\n\
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         write_snapshot(
             &dir,
-            r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}},"dns":{"services":[]},"routes":{"inet":{"status":"observed","default":[{"gateway":"192.0.2.1","interface":"en0"}],"tailnet":{"status":"observed","interface":"utun4"}}}}"#,
+            r#"{
+                "schema_version":1,
+                "tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}},
+                "dns":{"services":[]},
+                "proxy":{"status":"observed","protocols":{"HTTP":{"enabled":false},"SOCKS":{"enabled":true}}},
+                "routes":{"inet":{"status":"observed","default":[{"gateway":"192.0.2.1","interface":"en0"}],
+                    "tailnet":{"status":"observed","interface":"utun4"}}}
+            }"#,
         );
-        let mut host = RouteHost {
+        let mut host = NetworkHost {
             table: Table {
                 clock: 0.0,
                 dns: "resolver #1\n  nameserver[0] : 192.0.2.53\n".into(),
@@ -1164,16 +1219,62 @@ resolver #1\n\
                 mutations: Vec::new(),
                 signals: Vec::new(),
             },
-            routes: "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0\n",
+            proxy: "<dictionary> {\n SOCKSEnable : 1\n }",
+            routes: String::new(),
         };
-        let initial = rollback(&dir, &mut host, TS).unwrap();
-        assert_eq!(initial.result, "rollback_incomplete");
-        assert!(initial
-            .steps
-            .iter()
-            .any(|s| s == "ipv4_routes_readback:failed"));
+        for routes in [
+            "default 192.0.2.1 UGScg en0",
+            "default 192.0.2.2 UGScg en0\n100.64/10 link#4 UCS utun4",
+            "default 192.0.2.1 UGScg en1\n100.64/10 link#4 UCS utun4",
+            "default 192.0.2.1 UGScg en0\ndefault 192.0.2.2 UGScg en1\n100.64/10 link#4 UCS utun4",
+            "default 192.0.2.1 UGScg en0\n100.64/10 link#1 UCS en1",
+        ] {
+            host.routes = format!("Destination Gateway Flags Netif\n{routes}\n");
+            let report = rollback(&dir, &mut host, TS).unwrap();
+            assert_eq!(report.result, "rollback_incomplete", "{routes}");
+            assert!(report
+                .steps
+                .iter()
+                .any(|s| s == "ipv4_routes_readback:failed"));
+        }
         // The utun index is dynamic; recovery verifies a unique current owner, not the old number.
-        host.routes = "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#9 UCS utun9\n";
+        host.routes = "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#9 UCS utun9\n".into();
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap().result,
+            "rollback_restored"
+        );
+        for proxy in [
+            "<dictionary> {\n HTTPEnable : 1\n SOCKSEnable : 1\n }",
+            "<dictionary> {\n SOCKSEnable : 0\n }",
+            "<dictionary> {\n SOCKSEnable : 2\n }",
+            "unreadable",
+        ] {
+            host.proxy = proxy;
+            let report = rollback(&dir, &mut host, TS).unwrap();
+            assert_eq!(report.result, "rollback_incomplete", "{proxy}");
+            assert!(report.steps.iter().any(|s| s == "proxy_readback:failed"));
+        }
+        // The original Python snapshot can record an empty proxy dictionary
+        // and multiple defaults. Row order and the Tailnet utun index may change.
+        write_snapshot(
+            &dir,
+            r#"{
+                "schema_version":1,
+                "tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}},
+                "dns":{"services":[]},
+                "proxy":{"status":"observed","protocols":{},"bypass":[]},
+                "routes":{"inet":{"status":"observed","default":[
+                    {"gateway":"192.0.2.1","interface":"en0"},
+                    {"gateway":"100.64.0.1","interface":"utun4"}
+                ],"tailnet":{"status":"observed","interface":"utun4"}}}
+            }"#,
+        );
+        host.proxy = "<dictionary> {\n HTTPEnable : 0\n }";
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap().result,
+            "rollback_incomplete"
+        );
+        host.routes = "Destination Gateway Flags Netif\ndefault 100.64.0.1 UCSIg utun9\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#9 UCS utun9\n".into();
         assert_eq!(
             rollback(&dir, &mut host, TS).unwrap().result,
             "rollback_restored"

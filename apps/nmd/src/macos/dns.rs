@@ -109,13 +109,13 @@ pub fn parse_scutil_dns(code: i32, text: &str) -> DnsParse {
     } else {
         let mut any = false;
         for item in &seen {
-            match item.parse::<IpAddr>() {
-                Ok(addr) => {
+            match resolver_ip(item) {
+                Some(addr) => {
                     if in_fake_ip(addr) {
                         any = true;
                     }
                 }
-                Err(_) => {
+                None => {
                     return DnsParse {
                         status: if resolvers.is_empty() {
                             "unavailable"
@@ -138,6 +138,16 @@ pub fn parse_scutil_dns(code: i32, text: &str) -> DnsParse {
         },
         resolvers,
         has_198_18,
+    }
+}
+
+// Darwin prints a link-local resolver as e.g. fe80::1%en0. Preserve the
+// original token in the snapshot and only split the zone for IP inspection.
+fn resolver_ip(value: &str) -> Option<IpAddr> {
+    match value.split_once('%') {
+        Some((addr, zone)) if super::allow::zone_ok(zone) => addr.parse().ok().map(IpAddr::V6),
+        Some(_) => None,
+        None => value.parse().ok(),
     }
 }
 
@@ -241,6 +251,27 @@ resolver #1\n\
         let global = global_nameserver_set(&parsed.resolvers);
         assert!(global.contains("100.100.100.100"));
         assert!(!global.iter().any(|item| item.starts_with("198.18")));
+    }
+
+    #[test]
+    fn scoped_ipv6_nameserver_preserves_the_native_dns_verdict() {
+        let parse = |server: &str, extra: &str| {
+            parse_scutil_dns(
+                0,
+                &format!("DNS configuration\nresolver #1\n nameserver[0] : {server}\n{extra}"),
+            )
+        };
+        let clean = parse("fe80::1%en0", "");
+        assert_eq!(clean.has_198_18, Some(false));
+        assert_eq!(clean.resolvers[0].nameservers, ["fe80::1%en0"]);
+        assert!(global_nameserver_set(&clean.resolvers).contains("fe80::1"));
+        assert_eq!(
+            parse("fe80::1%en0", " nameserver[1] : 198.18.0.2\n").has_198_18,
+            Some(true)
+        );
+        for invalid in ["fe80::1%", "fe80::1%en0%en1", "192.0.2.1%en0", "bad%en0"] {
+            assert_eq!(parse(invalid, "").has_198_18, None, "{invalid}");
+        }
     }
 
     #[test]

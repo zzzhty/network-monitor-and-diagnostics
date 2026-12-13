@@ -100,7 +100,7 @@ fn ipv6_body(value: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() || byte == b':')
 }
 
-fn zone_ok(zone: &str) -> bool {
+pub(super) fn zone_ok(zone: &str) -> bool {
     let bytes = zone.as_bytes();
     if bytes.is_empty() || bytes.len() > 16 {
         return false;
