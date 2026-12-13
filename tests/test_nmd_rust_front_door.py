@@ -142,7 +142,8 @@ class ShimPolicyTests(unittest.TestCase):
             capture = base / "which"
             pwd_path = base / "pwd"
             binary = real / "apps/nmd/target/debug/nmd"
-            _write(binary, "#!/bin/sh\necho real > \"$NMD_TEST_CAPTURE\"\npwd > \"$NMD_TEST_PWD\"\nexit 3\n")
+            marker = _init_revision(real)
+            _write(binary, f"#!/bin/sh\n# {marker}\necho real > \"$NMD_TEST_CAPTURE\"\npwd > \"$NMD_TEST_PWD\"\nexit 3\n")
             decoy = linkdir / "apps/nmd/target/debug/nmd"
             _write(decoy, "#!/bin/sh\necho decoy > \"$NMD_TEST_CAPTURE\"\nexit 4\n")
             invoked = linkdir / "nmd"
@@ -188,9 +189,10 @@ class ShimPolicyTests(unittest.TestCase):
             script.write_text(NMD.read_text(encoding="utf-8"), encoding="utf-8")
             script.chmod(0o755)
             capture = base / "which"
+            marker = _init_revision(base)
             _write(
                 base / "apps/nmd/target/debug/nmd",
-                "#!/bin/sh\necho front-door > \"$NMD_TEST_CAPTURE\"\nexit 3\n")
+                f"#!/bin/sh\n# {marker}\necho front-door > \"$NMD_TEST_CAPTURE\"\nexit 3\n")
             fake_id = base / "bin/id"
             _write(fake_id, "#!/bin/sh\necho 0\n")
             env = os.environ.copy()
@@ -199,6 +201,25 @@ class ShimPolicyTests(unittest.TestCase):
             result = _run([str(script), "status"], env=env)
             self.assertEqual(result.returncode, 3, result.stderr)
             self.assertEqual(capture.read_text(encoding="utf-8").strip(), "front-door")
+
+    def test_stale_release_cannot_mask_current_debug(self):
+        self.assert_non_root()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry = _write(root / "nmd", NMD.read_text(encoding="utf-8"))
+            marker = _init_revision(root)
+            release = root / "apps/nmd/target/release/nmd"
+            debug = root / "apps/nmd/target/debug/nmd"
+            _write(release, "#!/bin/sh\nprintf stale\nexit 42\n")
+            _write(debug, f"#!/bin/sh\n# {marker}\nprintf current\n")
+            result = _run([str(entry), "machine", "capabilities"])
+            self.assertEqual((result.returncode, result.stdout), (0, "current"))
+            debug.unlink()
+            shim = _write(root / "bin/python3", "#!/bin/sh\nexit 47\n")
+            env = dict(os.environ, PATH=str(shim.parent) + os.pathsep + os.environ["PATH"])
+            result = _run([str(entry), "machine", "capabilities"], env=env)
+            self.assertEqual(result.returncode, 47, result.stderr)
+            self.assertIn("重新构建 Rust", result.stderr)
 
     def test_built_front_door_answers_capabilities_without_python(self):
         if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -309,6 +330,17 @@ class ShimPolicyTests(unittest.TestCase):
                 self.assertEqual(native.returncode, real.returncode, (args, native.stderr, real.stderr))
                 self.assertEqual(native.stdout, real.stdout, args)
                 self.assertEqual(native.stderr, real.stderr, args)
+
+
+def _init_revision(root):
+    for argv in (["init", "-q"], ["-c", "user.email=fixture@example.invalid",
+                                  "-c", "user.name=fixture", "-c", "commit.gpgsign=false",
+                                  "commit", "--allow-empty", "-qm", "fixture"]):
+        result = _run(["git", "-C", str(root), *argv])
+        if result.returncode:
+            raise AssertionError(result.stderr)
+    head = _run(["git", "-C", str(root), "rev-parse", "HEAD"]).stdout.strip()
+    return f"NMD_BUILD_REVISION={head};"
 
 
 def _which(name):

@@ -86,9 +86,20 @@ nmd_acceptable_front_door() {
 # uid 0 and an unknown uid stay on Python. Ownership is not checked here:
 # a developer's cargo product is user-owned, and a system install rejects
 # that file before the service user can reach this script.
+nmd_checkout_revision() {
+  git -C "$1" rev-parse --verify HEAD 2>/dev/null
+}
+
+nmd_binary_matches_revision() {
+  local path=$1
+  local revision=$2
+  [ -n "$revision" ] && LC_ALL=C grep -aFq "NMD_BUILD_REVISION=${revision};" "$path"
+}
+
 nmd_choose_front_door() {
   local root=$1
   local uid=$2
+  local revision=${3-}
   local candidate
   if [ -z "$uid" ] || [ "$uid" = "0" ]; then
     return 0
@@ -100,6 +111,9 @@ nmd_choose_front_door() {
     "$root/apps/nmd/target/debug/nmd.exe"
   do
     if nmd_acceptable_front_door "$candidate"; then
+      if [ "$#" -ge 3 ] && ! nmd_binary_matches_revision "$candidate" "$revision"; then
+        continue
+      fi
       printf '%s\n' "$candidate"
       return 0
     fi
@@ -127,19 +141,24 @@ nmd_may_exec_checkout_binary() {
 }
 
 nmd_main() {
-  local entry root uid choice
+  local entry root uid choice revision
   entry=${_NMD_BASH_SOURCE}
   root=$(nmd_resolve_dir "$entry" || true)
   # Absolute id, so a PATH entry named id cannot pretend this process is root
   # or pretend that it is not. Read it again immediately before exec.
   uid=$(/usr/bin/id -u 2>/dev/null || true)
   choice=
-  if [ -n "$root" ]; then
-    choice=$(nmd_choose_front_door "$root" "$uid")
+  if [ -n "$root" ] && [ -n "$uid" ] && [ "$uid" != "0" ]; then
+    revision=$(nmd_checkout_revision "$root" || true)
+    # A source export without Git keeps the historical fallback.
+    choice=$(nmd_choose_front_door "$root" "$uid" "$revision")
   fi
   uid=$(/usr/bin/id -u 2>/dev/null || true)
   if nmd_may_exec_checkout_binary "$root" "$uid" "$choice"; then
     exec "$choice" "$@"
+  fi
+  if [ -n "$root" ] && [ -n "$uid" ] && [ "$uid" != "0" ]     && [ -n "$(nmd_choose_front_door "$root" "$uid")" ]; then
+    printf '%s\n' 'NMD: Rust 构建产物与当前检出版本不匹配；回退到 Python。请重新构建 Rust。' >&2
   fi
   exec python3 -c 'import os, sys
 script = os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])), "scripts", "manager.py")

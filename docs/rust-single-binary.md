@@ -6,11 +6,11 @@
 
 ## 当前运行形态
 
-源码树里的 Unix `nmd` 仍是 Bash 入口，不是业务逻辑。默认路径是一行 `exec`：调用者不是 root，且解析后的检出里有一份普通文件、可执行、不是符号链接、组和其他人不可写，路径又正好是 `apps/nmd/target/release/nmd`、同目录的 `nmd.exe`，或 `debug` 下同样两个名字时，执行那份产物。`release` 比 `debug` 优先，无后缀的 `nmd` 比 `nmd.exe` 优先。euid 0、`/usr/bin/id -u` 失败、符号链接、组可写、他人可写，或任何其它路径，都不执行检出产物，改为原来的 `python3 -c` 小程序：`realpath` 入口后再 `os.execv(sys.executable, …)` 换成 `scripts/manager.py`。第二次 exec 用解释器自己的 `sys.executable`，这样 uv 的两跳符号链接后面仍是真正的解释器。标准输入、输出、环境和调用参数原样交给 Python。进程被替换，所以委托之后调用方看到的 pid 就是最后那个 Python。`exec` 前会再用 `/usr/bin/id -u` 判断一次，不用 `PATH` 里的 `id`。
+源码树里的 Unix `nmd` 仍是 Bash 入口，不是业务逻辑。默认路径是一行 `exec`：调用者不是 root，且解析后的检出里有一份普通文件、可执行、不是符号链接、组和其他人不可写，路径又正好是 `apps/nmd/target/release/nmd`、同目录的 `nmd.exe`，或 `debug` 下同样两个名字，且其构建提交匹配当前检出时，执行那份产物。`release` 比 `debug` 优先，无后缀的 `nmd` 比 `nmd.exe` 优先。euid 0、`/usr/bin/id -u` 失败、符号链接、组可写、他人可写，或任何其它路径，都不执行检出产物，改为原来的 `python3 -c` 小程序：`realpath` 入口后再 `os.execv(sys.executable, …)` 换成 `scripts/manager.py`。第二次 exec 用解释器自己的 `sys.executable`，这样 uv 的两跳符号链接后面仍是真正的解释器。标准输入、输出、环境和调用参数原样交给 Python。进程被替换，所以委托之后调用方看到的 pid 就是最后那个 Python。`exec` 前会再用 `/usr/bin/id -u` 判断一次，不用 `PATH` 里的 `id`。
 
 `sudo nmd …` 的 euid 是 0。shell 不执行 `apps/nmd/target/{debug,release}/nmd`，因此也不会以 root 执行用户拥有、组可写、他人可写或符号链接的检出二进制。非 root 仍执行自己构建的、模式合格的那四个文件。系统安装对这四个路径的 root 属主、父目录可写性和符号链接检查仍在 `scripts/install_scope.py` 与 `apps/nmd/src/scope_install.rs`，本阶段不放宽。
 
-Windows 源码入口是 `nmd.cmd` → `nmd.ps1`。合格的 `apps\nmd\target\release\nmd.exe`（否则 debug）存在时启动那份文件，并设置 `NMD_REQUIRE_SAFE_PYTHON=1`。合格指普通文件、不是重解析点，且不落在 `Find-NmdPython` 已经拒绝的 `.local\bin`、`WindowsApps` 或 uv venv 跳板路径。能找到安全解释器时把它的 `sys.executable` 写入 `NMD_PYTHON`。二进制在 Windows 上委托、DNS/TCP 探测和面板桥接都只用这个选择：合格的绝对路径就用它。`NMD_REQUIRE_SAFE_PYTHON=1` 且没有合格解释器时，这三处都不搜索 `PATH`。没有打开安全模式时，探测和桥接的 `PATH` 查找仍会跳过 `.local\bin`、`WindowsApps` 和 uv venv 的 `Scripts\python.exe`。没有安全解释器时，委托直接失败，不启动被拦的跳板；不需要 Python 的原生命令仍然运行。没有合格 `nmd.exe` 时，入口仍是 `Find-NmdPython` 加 `scripts\manager.py`。
+Windows 源码入口是 `nmd.cmd` → `nmd.ps1`。合格的 `apps\nmd\target\release\nmd.exe`（否则 debug）存在时启动那份文件，并设置 `NMD_REQUIRE_SAFE_PYTHON=1`。合格指普通文件、不是重解析点、构建提交与检出一致，且不落在 `Find-NmdPython` 已经拒绝的 `.local\bin`、`WindowsApps` 或 uv venv 跳板路径。能找到安全解释器时把它的 `sys.executable` 写入 `NMD_PYTHON`。二进制在 Windows 上委托、DNS/TCP 探测和面板桥接都只用这个选择：合格的绝对路径就用它。`NMD_REQUIRE_SAFE_PYTHON=1` 且没有合格解释器时，这三处都不搜索 `PATH`。没有打开安全模式时，探测和桥接的 `PATH` 查找仍会跳过 `.local\bin`、`WindowsApps` 和 uv venv 的 `Scripts\python.exe`。没有安全解释器时，委托直接失败，不启动被拦的跳板；不需要 Python 的原生命令仍然运行。没有合格 `nmd.exe` 时，入口仍是 `Find-NmdPython` 加 `scripts\manager.py`。
 
 `scripts/manager.py` 仍是委托后的分发。Linux 上二进制对 `apply` 仍执行 `local-setup.sh`，由它做 mihomo、DNS 和 systemd 的变更。采集循环和回环面板由二进制提供；对应的 Python 模块留在树上。
 
@@ -68,7 +68,7 @@ macOS 单次接管是 `sudo nmd macos takeover|rollback|accept`。shell 在 euid
 
 euid 0 不走构建产物。`sudo nmd …` 仍是原来的 Python 小程序。检出里的二进制自己若发现 euid 是 0，也不走原生分支，直接委托。阶段 1 不改 plist。当时 root supervisor 的 plist 仍指向 Python 和 `nmd_daemon.py`。阶段 5 才把新安装的 `ProgramArguments` 改到已安装二进制。
 
-没有构建产物时，入口和今天一样。`install.sh` 和 `nmd update` 不编译 Rust，所以还没在这棵检出里 cargo build 的机器行为不变。
+没有构建产物时，入口回退到 Python。`install.sh` 和 `nmd update` 不编译 Rust，所以还没在这棵检出里 cargo build 的机器行为不变。
 
 Windows 的 `nmd.ps1` 不改。VPS 的 shell `nmd` 不改。桌面壳不改。
 
@@ -138,6 +138,8 @@ Windows 的 `nmd.ps1` 不改。VPS 的 shell `nmd` 不改。桌面壳不改。
 
 文档里的 `python3 scripts/macos_*.py` 示例仍指向这些文件，所以不能在同一变更里删掉。systemd 示例单元和桌面壳已经不把 `scripts/*.py` 当命令。新安装的 plist 指向已安装二进制。Windows 计划任务和 `nmd-entry.ps1` 仍调用 Python，因为安装不会 `cargo build`，安装树里不一定有 `nmd.exe`。把这两处改成二进制要和「安装产物里放一份审查过的 `nmd.exe`」同一次做，否则已安装的 `nmd` 和采集任务会断。
 
+源码版本与运行产物分开：`nmd version` 仍按原契约打印检出的 Git 提交。用 `nmd version --build` 查看所选执行路径：Rust 打印 `NMD_BUILD_REVISION=<提交>;`，Python 回退打印 `NMD_BUILD_REVISION=python;`。同一提交的未提交源码改动不包含在该身份中；开发时仍需在改完后重建。它不是产物签名或特权信任凭证。macOS 已安装守护的升级与旧 plist 迁移见 [macOS 安装步骤](macos.md#4-安装并加载)。
+
 macOS 特权接管与回退按阶段 5 再留至少一个发布周期。本阶段不删除 `macos_takeover.py`，不把 `sudo nmd` 指到检出产物，也不把 `prepare_unavailable`、exit 列表或非 root 提权改成没有 Python 退路的实现。
 
 ### 不在上述阶段里的壳
@@ -151,7 +153,7 @@ VPS 的 `/usr/local/bin/nmd` 和 `local-setup.sh` 的网络变更单独排期。
 1. 非 root 且检出里有合格构建产物时，`nmd` exec 该产物，而不是直接 exec `python3`。产物再按上面的规则委托 Python。调用方的 pid 在委托之后仍是解释器。
 2. 恰好 `machine capabilities` 两个参数时，由 Rust 写出 JSON，不调用 Python。正文等于 `nmd_platform.capabilities()` 经 `json.dumps(..., ensure_ascii=False, indent=2, allow_nan=False)` 再 `print`。Unix 上 `print` 保持 LF，二进制也写 LF，按字节比较。Windows 上现有产品是 `nmd.ps1` 调用的 Python，文本模式 `print` 把每个 LF 写成 CRLF；这个二进制在 Windows 上同样写 CRLF。仓库里的 `nmd` 脚本仍是 LF。Windows 检出若因 `core.autocrlf` 变成 CRLF，只在 Windows 的测试比较里把 CRLF 折回 LF，不因此接受 Unix 输出里的 CR。
 3. euid 0 不执行构建产物。`sudo nmd macos takeover|rollback|accept` 和今天一样进入 Python。不要 `sudo apps/nmd/target/*/nmd`。
-4. 符号链接、组可写、他人可写的产物被忽略，接着找下一份，否则回退到 Python。`release` 比 `debug` 优先。`nmd update` 不重新编译；检出里留下的旧 `release` 产物会盖住新的 `debug` 产物，更新代码之后要重新 `cargo build --release` 或删掉 `apps/nmd/target`。
+4. 符号链接、组可写、他人可写的产物被忽略，接着找下一份，否则回退到 Python。现在只在构建提交匹配当前检出时比较 `release` 和 `debug` 的优先级。更新源码后重新构建；若只有旧或未知产物，入口会提示并回退。
 5. 没有产物时，入口就是原来的 Python 小程序。
 6. 委托时找不到 `python3`，退出码 127，stderr 以 `ERROR: ` 开头。这和 Bash `exec python3` 找不到程序时的 127 同一约定。
 7. Windows 产品入口不变。二进制在 Windows 上用等待子进程代替 `exec`，因为系统没有 `exec`。阶段 1 不把 `nmd.ps1` 指到 `nmd.exe`。

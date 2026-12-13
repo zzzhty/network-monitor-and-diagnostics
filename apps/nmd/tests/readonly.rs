@@ -440,7 +440,7 @@ fn unmanaged_git_repo_does_not_print_a_revision_on_linux_or_windows() {
     git(temp.path(), &["init", "-q"]);
     let binary = install_binary(temp.path());
     let before = fs::read(temp.path().join(".git/config")).unwrap();
-    let output = Command::new(&binary).arg("version").output().unwrap();
+    let output = run_installed_version(&binary);
     assert_eq!(output.status.code(), Some(1), "{}", lossy(&output.stderr));
     assert!(output.stdout.is_empty());
     let stderr = lossy(&output.stderr);
@@ -477,7 +477,7 @@ fn managed_user_checkout_prints_head_without_writing_config() {
     git(temp.path(), &["config", "nmd.stateDir", state_dir]);
     let binary = install_binary(temp.path());
     let before = fs::read(temp.path().join(".git/config")).unwrap();
-    let output = Command::new(&binary).arg("version").output().unwrap();
+    let output = run_installed_version(&binary);
     assert_eq!(output.status.code(), Some(0), "{}", lossy(&output.stderr));
     assert!(output.stderr.is_empty(), "{}", lossy(&output.stderr));
     let head = Command::new("git")
@@ -489,6 +489,90 @@ fn managed_user_checkout_prints_head_without_writing_config() {
     assert_eq!(lf(&output.stdout), lf(&head.stdout));
     assert_eq!(fs::read(temp.path().join(".git/config")).unwrap(), before);
     assert!(!lossy(&before).contains("pendingApply"));
+}
+
+fn run_installed_version(binary: &Path) -> Output {
+    let mut command = Command::new(binary);
+    command.arg("version");
+    // A parallel fork can briefly inherit the write fd for the copied ELF.
+    // Retry only a Linux spawn error, never a completed command's result.
+    for _ in 0..5 {
+        match command.output() {
+            Err(error) if cfg!(target_os = "linux") && error.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    command.output().unwrap()
+}
+
+#[test]
+fn packed_branch_commit_rebuilds_embedded_revision_in_place() {
+    let temp = Temp::new("packed-ref");
+    let root = temp.path();
+    git(root, &["init", "-q"]);
+    git(root, &["symbolic-ref", "HEAD", "refs/heads/fixture/packed"]);
+    git(
+        root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    );
+    git(root, &["pack-refs", "--all", "--prune"]);
+    assert!(!root.join(".git/refs/heads/fixture/packed").exists());
+
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"revision_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("build.rs"), include_str!("../build.rs")).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main() { print!(\"{}\", env!(\"NMD_BUILD_REVISION\")); }",
+    )
+    .unwrap();
+    let build = || {
+        let run = Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args(["build", "--offline", "--quiet", "--target-dir", "target"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", lossy(&run.stderr));
+        let binary = root
+            .join("target/debug")
+            .join(format!("revision_probe{}", std::env::consts::EXE_SUFFIX));
+        let run = Command::new(binary).output().unwrap();
+        assert!(run.status.success(), "{}", lossy(&run.stderr));
+        lossy(&run.stdout)
+    };
+    let before = build();
+    git(
+        root,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "advance",
+        ],
+    );
+    let head = Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    assert_ne!(before, lossy(&head.stdout).trim());
+    assert_eq!(build(), lossy(&head.stdout).trim());
 }
 
 fn install_binary(root: &Path) -> PathBuf {
