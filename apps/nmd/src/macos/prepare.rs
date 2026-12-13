@@ -476,6 +476,72 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires explicit Mihomo binary and offline geodata"]
+    fn builtin_json_is_accepted_by_mihomo_in_a_network_denied_sandbox() {
+        use std::fs;
+        use std::os::unix::fs::DirBuilderExt;
+        let executable = std::env::var_os("NMD_TEST_MIHOMO_BIN").expect("set NMD_TEST_MIHOMO_BIN");
+        let assets = std::path::PathBuf::from(
+            std::env::var_os("NMD_TEST_MIHOMO_GEO").expect("set NMD_TEST_MIHOMO_GEO"),
+        );
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "nmd-mihomo-validation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let _cleanup = Cleanup(root.clone());
+        for name in ["Country.mmdb", "geosite.dat"] {
+            assert!(assets.join(name).symlink_metadata().unwrap().is_file());
+            fs::copy(assets.join(name), root.join(name)).unwrap();
+        }
+        let doc = document();
+        let takeover = takeover_config(&doc).unwrap();
+        let input = inputs(object_get(takeover, "inputs").unwrap()).unwrap();
+        let rendered = render(&Json::Null, input, "utun12", false).unwrap();
+        let config = root.join("config.yaml");
+        fs::write(&config, crate::jsonutil::dumps(&rendered, Some(2)).unwrap()).unwrap();
+        let validate = || {
+            Command::new("/usr/bin/sandbox-exec")
+                .arg("-p")
+                .arg("(version 1) (allow default) (deny network*)")
+                .arg(&executable)
+                .arg("-d")
+                .arg(&root)
+                .arg("-t")
+                .arg("-f")
+                .arg(&config)
+                .env_clear()
+                .env("HOME", &root)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap()
+        };
+        let valid = validate();
+        assert!(
+            valid.status.success(),
+            "Mihomo validation failed: {}{}",
+            String::from_utf8_lossy(&valid.stdout),
+            String::from_utf8_lossy(&valid.stderr)
+        );
+        fs::write(&config, b"{\"tun\": [").unwrap();
+        assert!(
+            !validate().status.success(),
+            "Mihomo accepted a malformed config"
+        );
+    }
+
     #[test]
     fn preflight_refuses_ambiguous_route_dirty_dns_live_mihomo_and_unknown_prefs() {
         let doc = document();
