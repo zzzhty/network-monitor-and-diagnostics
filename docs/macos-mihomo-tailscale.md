@@ -429,3 +429,14 @@ sudo ./nmd macos accept --inputs /PATH/TO/inputs.json \
    2026-11-18 的睡眠触发 `proxy_drift` 回退，判定时的代理表未留存，`sleep_wake_verified` 仍为 false。离线检查使用注入时钟。
 4. 真实 IPv6。无 AAAA 不是故障，`curl -6` 的 IPv4 映射不算通过。
 5. 过夜 23 秒 1080 窗口的根因。短测没有复现，也不等于修复。不启动 SSH。
+
+## Rust 隔离验收
+
+默认构建不启用 Rust 切网；不要在日用 Mac、仅有 SSH 的机器或原 Python 守护仍运行的机器上做这组试验。使用能在本地控制台撤回网络变更的独立 macOS，保留一个干净系统快照。记录 Git 提交、`nmd version --build`、系统、Mihomo 和 Tailscale 版本。下面只定义验收，不代表已经通过。
+
+- 手动验收构建使用 `cargo build --release --locked --features isolated-cutover --manifest-path apps/nmd/Cargo.toml`。经正常安装路径安装这份二进制，确认进程用的是已安装产物，不用 sudo 执行检出目录里的 `target/`。只有 root 所有的已安装目录旁存在内容为 `nmd-macos-manual-cutover` 的 `native-cutover.experimental` 文件才打开实验入口。先保持 `on_boot=false`。
+- 事先准备可信、root 所有、不可由普通用户置换的 Mihomo 与官方 Tailscale CLI。默认捆绑路径在 `/Library/Application Support/nmd/`；已存在的其他合格 Tailscale 路径也可用。状态目录下私有 `geodata/` 需有 `Country.mmdb` 和 `geosite.dat`，不用临时下载作为就绪条件。先用原网络完成已知域名、出口、Tailnet 地址与源网卡 DNS 基线。至少分别验证普通域名、MagicDNS 和实际使用的 split DNS 后缀。
+- 手动试运行用 `nmd macos daemon takeover-start --rollback-after 5m`，随后查状态；`takeover_starting` 只表示已安全放行启动，不等于切网成功。要看到 `active`，核对 Mihomo 身份、Tailnet 路由、native DNS 和通过代理的请求。分别验证手动停止、绝对截止到时、Mihomo 提前退出和健康故障。失败须留 `needs_rollback` 且拒绝再次接管，不得把 DNS 回读失败当作恢复。
+- 单独测控制器被中断：先阻止 launchd 自动重启掩盖结果，再在隔离环境中停止控制器进程。确认独立守卫按该会话固定快照恢复；恢复结果不能归功于后来启动的新守护。同一用例再用正常 launchd 做重启恢复验证。分别验证健康唤醒和跨截止唤醒；两者都不得启动新接管。
+- 手动用例全部通过后才单独使用 `isolated-on-boot` 构建做开机试验。配置只在该隔离机器上显式开启，安装期的保护保持不变。验证同次开机重启不会重入、真重启后只接管一次、上一会话失败时不自动重试切网。
+- 每次回退后，不能只看退出码：确认原出口、accept-dns、LAN 偏好、服务 DNS、默认/Tailnet 路由和原有代理开关；用基线域名重跑查询与连接。失败从本地控制台恢复，不能继续部署或开新一轮接管。通过前保留 Python 和现有安装保护。

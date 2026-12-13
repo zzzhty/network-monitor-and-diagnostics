@@ -18,8 +18,8 @@ use super::{plist, power, preflight_snapshot, prepare, session, watch};
 
 // Keep real starts closed until the exec/owner handoff survives a
 // controller crash and the isolated Mac acceptance run is recorded.
-const EXPERIMENTAL_START_ACCEPTED: bool = false;
-const EXPERIMENTAL_BOOT_ACCEPTED: bool = false;
+const EXPERIMENTAL_START_ACCEPTED: bool = cfg!(feature = "isolated-cutover");
+const EXPERIMENTAL_BOOT_ACCEPTED: bool = cfg!(feature = "isolated-on-boot");
 
 const VALIDATION_WINDOW: Duration = Duration::from_secs(15);
 const STARTING_POLL: Duration = Duration::from_secs(2);
