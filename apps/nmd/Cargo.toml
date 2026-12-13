@@ -6,6 +6,10 @@ license = "MIT"
 publish = false
 description = "NMD product binary. Phase 5 serves the installed macOS daemon; a checkout build still execs the Python manager."
 
+[features]
+isolated-cutover = []
+isolated-on-boot = ["isolated-cutover"]
+
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
 ryu = "1.0"

@@ -1,0 +1,763 @@
+//! Restart recovery for the native supervisor. It consumes the session written
+//! by the Python daemon, but never starts a new takeover.
+
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::jsonutil::{dumps, object_get, parse_json, sort_keys, upsert, Json};
+
+use super::phase::{
+    recoverable, Supervisor, PHASE_ACTIVE, PHASE_DIRECT, PHASE_NEEDS_ROLLBACK, PHASE_ROLLED_BACK,
+    PHASE_STARTING,
+};
+use super::trust::{assert_private_ancestors, default_aliases, RealFs};
+
+const SESSION_FILE: &str = "daemon-session.json";
+const LIMIT: u64 = 65_536;
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+// Keep the same boot-suppression outcomes as the Python supervisor.
+const SUPPRESS_BOOT: &[&str] = &[
+    "stopped",
+    "critical_failures",
+    "mihomo_exited",
+    "takeover_error",
+    "preflight_failed",
+    "rollback_after",
+    "watchdog_controller_lost",
+    "watchdog_heartbeat_lost",
+    "watchdog_channel_lost",
+    "wake_restore",
+    "manual_stop",
+    "ready_timeout",
+];
+
+fn read_session(state: &Path, owner: u32) -> Result<Option<(Json, Supervisor)>, &'static str> {
+    let path = state.join(SESSION_FILE);
+    match fs::symlink_metadata(state) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Ok(meta) if meta.is_dir() && meta.uid() == owner && meta.mode() & 0o022 == 0 => {}
+        _ => return Err("daemon_session_untrusted"),
+    }
+    assert_private_ancestors(&path, &RealFs, default_aliases())
+        .map_err(|_| "daemon_session_untrusted")?;
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("daemon_session_unreadable"),
+    };
+    let meta = file.metadata().map_err(|_| "daemon_session_unreadable")?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != owner || meta.mode() & 0o022 != 0 {
+        return Err("daemon_session_untrusted");
+    }
+    let mut text = String::new();
+    (&mut file)
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| "daemon_session_unreadable")?;
+    if text.len() as u64 > LIMIT {
+        return Err("daemon_session_unreadable");
+    }
+    let doc = parse_json(&text, true).map_err(|_| "daemon_session_invalid")?;
+    if object_get(&doc, "schema_version") != Some(&Json::Int(1))
+        || object_get(&doc, "label").and_then(Json::as_str) != Some(super::plist::LABEL)
+    {
+        return Err("daemon_session_invalid");
+    }
+
+    let phase = object_get(&doc, "phase")
+        .and_then(Json::as_str)
+        .filter(|phase| {
+            matches!(
+                *phase,
+                PHASE_DIRECT
+                    | PHASE_STARTING
+                    | PHASE_ACTIVE
+                    | PHASE_NEEDS_ROLLBACK
+                    | PHASE_ROLLED_BACK
+            )
+        })
+        .ok_or("daemon_session_invalid")?;
+    let mut supervisor = Supervisor::new(phase);
+    supervisor.result = object_get(&doc, "result")
+        .and_then(Json::as_str)
+        .map(str::to_owned);
+    supervisor.last_rollback = object_get(&doc, "last_rollback_result")
+        .and_then(Json::as_str)
+        .map(str::to_owned);
+    Ok(Some((doc, supervisor)))
+}
+
+// Separate from rollback.lock (which protects the network operation). Keep
+// this lock across checking the generation, rollback, and saving the result.
+fn lock_session(state: &Path, owner: u32) -> Result<Option<fs::File>, &'static str> {
+    match fs::symlink_metadata(state) {
+        Ok(meta) if meta.is_dir() && meta.uid() == owner && meta.mode() & 0o022 == 0 => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        _ => return Err("daemon_session_untrusted"),
+    };
+    assert_private_ancestors(state, &RealFs, default_aliases())
+        .map_err(|_| "daemon_session_untrusted")?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(state.join("daemon-session.lock"))
+        .map_err(|_| "daemon_session_lock_failed")?;
+    let meta = lock.metadata().map_err(|_| "daemon_session_lock_failed")?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != owner || meta.mode() & 0o022 != 0 {
+        return Err("daemon_session_lock_untrusted");
+    }
+    loop {
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(Some(lock));
+        }
+        if std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            return Err("daemon_session_lock_failed");
+        }
+    }
+}
+
+pub(super) fn ticket_ok(ticket: &str) -> bool {
+    ticket.len() == 32 && ticket.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+// Used by the startup transaction once native execution is enabled. Until
+// then, the offline controller tests exercise this writer without network IO.
+pub(super) fn stage_start(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    name: &str,
+    snapshot: &Json,
+    deadline: Option<i64>,
+) -> Result<(), &'static str> {
+    if !ticket_ok(ticket) || !super::rollback::snapshot_name_ok(name) {
+        return Err("invalid_start_evidence");
+    }
+    if object_get(snapshot, "kind").and_then(Json::as_str) != Some("macos_pre_start_snapshot")
+        || object_get(snapshot, "schema_version") != Some(&Json::Int(1))
+    {
+        return Err("invalid_start_snapshot");
+    }
+    let _lock = lock_session(state, owner)?.ok_or("daemon_session_missing")?;
+    let previous = read_session(state, owner)?;
+    if previous
+        .as_ref()
+        .is_some_and(|(_, sup)| recoverable(&sup.phase))
+    {
+        return Err("rollback_pending");
+    }
+    let bytes = dumps(&sort_keys(snapshot), Some(2)).map_err(|_| "invalid_start_snapshot")?;
+    // Publish a complete file under a name nobody has used. If a second
+    // start falls in the same timestamp second, it must wait, not replace
+    // the material that a stopped or current session still points at.
+    write_private(state, &state.join(name), &bytes, false).map_err(|error| {
+        if error.kind() == ErrorKind::AlreadyExists {
+            "snapshot_name_collision"
+        } else {
+            "snapshot_write_failed"
+        }
+    })?;
+    let boot_id = previous
+        .and_then(|(doc, _)| object_get(&doc, "boot_id").cloned())
+        .unwrap_or(Json::Null);
+    let to_text = |value: &str| Json::String(value.to_owned());
+    let doc = Json::object([
+        ("schema_version", Json::Int(1)),
+        ("label", to_text(super::plist::LABEL)),
+        ("boot_id", boot_id),
+        ("phase", to_text(PHASE_STARTING)),
+        ("result", Json::Null),
+        ("snapshot_name", to_text(name)),
+        ("watch_ticket", to_text(ticket)),
+        ("mutation_eligible", Json::Bool(false)),
+        (
+            "rollback_deadline_unix",
+            deadline.map_or(Json::Null, Json::Int),
+        ),
+    ]);
+    let text = dumps(&sort_keys(&doc), Some(2)).map_err(|_| "daemon_session_invalid")?;
+    write_session(state, &state.join(SESSION_FILE), &text)
+        .map_err(|_| "daemon_session_write_failed")
+}
+
+pub(super) fn commit_start<T>(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    clock: impl Fn() -> Option<i64>,
+    confirm_watch: impl FnOnce() -> Result<(), &'static str>,
+    initial_mutation: impl FnOnce() -> T,
+) -> Result<T, &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (mut doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if !uncommitted_start(&doc, &sup)
+        || object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+    {
+        return Err("watch_session_changed");
+    }
+    let snapshot = pinned_snapshot(&doc)?;
+    super::rollback::check_named_snapshot(state, snapshot)
+        .map_err(|_| "watch_snapshot_unreadable")?;
+    let deadline = match object_get(&doc, "rollback_deadline_unix") {
+        Some(Json::Null) => None,
+        Some(Json::Int(deadline)) if *deadline > 0 => Some(*deadline),
+        _ => return Err("watch_deadline_invalid"),
+    };
+    let time_left = || clock().is_some_and(|now| deadline.is_none_or(|deadline| now < deadline));
+    if !time_left() {
+        return Err("watch_deadline_expired");
+    }
+    confirm_watch()?;
+    if !time_left() {
+        return Err("watch_deadline_expired");
+    }
+    // Keep manual Python rollback pointed to the same verified material.
+    // A controller that never became ready never replaces the existing pin.
+    let pin = Json::object([
+        ("schema_version", Json::Int(1)),
+        ("snapshot", Json::String(snapshot.to_owned())),
+    ]);
+    let pin = dumps(&pin, Some(2)).map_err(|_| "invalid_start_snapshot")?;
+    write_session(state, &state.join("rollback-pin.json"), &pin)
+        .map_err(|_| "rollback_pin_write_failed")?;
+
+    let Json::Object(pairs) = &mut doc else {
+        return Err("daemon_session_invalid");
+    };
+    upsert(pairs, "mutation_eligible", Json::Bool(true));
+    let text = dumps(&sort_keys(&doc), Some(2)).map_err(|_| "daemon_session_invalid")?;
+    write_session(state, &state.join(SESSION_FILE), &text)
+        .map_err(|_| "daemon_session_write_failed")?;
+    if !time_left() {
+        // The durable write itself might have crossed the deadline. We still
+        // hold the session lock and have not invoked the first mutation.
+        let mut expired = Supervisor::new(PHASE_DIRECT);
+        expired.result = Some("rollback_after".into());
+        save_outcome(state, doc, &expired)?;
+        return Err("watch_deadline_expired");
+    }
+    // The lock stays held through this first bounded mutation. A watchdog
+    // awakened by EOF cannot restore and then get overwritten by this call.
+    Ok(initial_mutation())
+}
+
+pub(super) fn abandon_uncommitted(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+) -> Result<(), &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if uncommitted_start(&doc, &sup)
+        && object_get(&doc, "watch_ticket").and_then(Json::as_str) == Some(ticket)
+    {
+        let mut aborted = Supervisor::new(PHASE_DIRECT);
+        aborted.result = Some("start_abandoned".into());
+        save_outcome(state, doc, &aborted)?;
+    }
+    Ok(())
+}
+
+pub(super) fn while_exec_permitted<T>(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    exec: impl FnOnce() -> T,
+) -> Result<T, &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if !ticket_ok(ticket)
+        || sup.phase != PHASE_STARTING
+        || object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+        || object_get(&doc, "mutation_eligible") != Some(&Json::Bool(true))
+    {
+        return Err("watch_session_changed");
+    }
+    let now = super::watch::wall().ok_or("watch_clock_unavailable")?;
+    match object_get(&doc, "rollback_deadline_unix") {
+        Some(Json::Null) => {}
+        Some(Json::Int(deadline)) if *deadline > now => {}
+        _ => return Err("watch_deadline_expired"),
+    }
+    let pin = pinned_snapshot(&doc)?;
+    super::rollback::check_named_snapshot(state, pin).map_err(|_| "watch_snapshot_unreadable")?;
+    // The lock fd is close-on-exec (OpenOptions). If rollback won first,
+    // exec is never called; if exec wins, the owner can prove either image.
+    Ok(exec())
+}
+
+pub(super) fn mark_active(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+) -> Result<Supervisor, &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (mut doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if sup.phase != PHASE_STARTING
+        || object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+        || object_get(&doc, "mutation_eligible") != Some(&Json::Bool(true))
+    {
+        return Err("watch_session_changed");
+    }
+    let Json::Object(pairs) = &mut doc else {
+        return Err("daemon_session_invalid");
+    };
+    upsert(pairs, "phase", Json::String(PHASE_ACTIVE.into()));
+    let text = dumps(&sort_keys(&doc), Some(2)).map_err(|_| "daemon_session_invalid")?;
+    write_session(state, &state.join(SESSION_FILE), &text)
+        .map_err(|_| "daemon_session_write_failed")?;
+    Ok(Supervisor::new(PHASE_ACTIVE))
+}
+
+pub(super) fn claim_boot(
+    state: &Path,
+    owner: u32,
+    boot: Option<i64>,
+    enabled: bool,
+) -> Result<bool, &'static str> {
+    let Some(boot) = boot.filter(|epoch| *epoch > 0) else {
+        return Ok(false);
+    };
+    let _lock = lock_session(state, owner)?.ok_or("daemon_session_missing")?;
+    let (mut doc, supervisor) = read_session(state, owner)?.unwrap_or_else(|| {
+        (
+            Json::object([
+                ("schema_version", Json::Int(1)),
+                ("label", Json::String(super::plist::LABEL.into())),
+                ("phase", Json::String(PHASE_DIRECT.into())),
+                ("result", Json::Null),
+            ]),
+            Supervisor::new(PHASE_DIRECT),
+        )
+    });
+    let previous = match object_get(&doc, "boot_id") {
+        Some(Json::Int(previous)) => Some(*previous),
+        None | Some(Json::Null) => None,
+        _ => return Err("daemon_boot_id_untrusted"),
+    };
+    if previous == Some(boot) {
+        return Ok(false);
+    }
+    let can_start = enabled
+        && !recoverable(&supervisor.phase)
+        && !supervisor
+            .result
+            .as_deref()
+            .is_some_and(|result| SUPPRESS_BOOT.contains(&result));
+    // Consume the boot even when takeover is disabled, pending, or refused.
+    // A KeepAlive restart, config edit, or later wake cannot replay it.
+    let Json::Object(pairs) = &mut doc else {
+        return Err("daemon_session_invalid");
+    };
+    upsert(pairs, "boot_id", Json::Int(boot));
+    let text = dumps(&sort_keys(&doc), Some(2)).map_err(|_| "daemon_session_invalid")?;
+    write_session(state, &state.join(SESSION_FILE), &text)
+        .map_err(|_| "daemon_session_write_failed")?;
+    Ok(can_start)
+}
+
+pub(super) fn current(state: &Path, owner: u32) -> Result<Supervisor, &'static str> {
+    let _lock = lock_session(state, owner)?;
+    Ok(read_session(state, owner)?.map_or_else(|| Supervisor::new(PHASE_DIRECT), |(_, sup)| sup))
+}
+
+pub(super) fn watch_deadline(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+) -> Result<Option<i64>, &'static str> {
+    if !ticket_ok(ticket) {
+        return Err("watch_ticket_invalid");
+    }
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+        || sup.phase != PHASE_STARTING
+    {
+        return Err("watch_session_changed");
+    }
+    let name = pinned_snapshot(&doc)?;
+    super::rollback::check_named_snapshot(state, name).map_err(|_| "watch_snapshot_unreadable")?;
+    match object_get(&doc, "rollback_deadline_unix") {
+        Some(Json::Null) => Ok(None),
+        Some(Json::Int(deadline)) if *deadline > 0 => Ok(Some(*deadline)),
+        _ => Err("watch_deadline_invalid"),
+    }
+}
+
+fn uncommitted_start(doc: &Json, supervisor: &Supervisor) -> bool {
+    supervisor.phase == PHASE_STARTING
+        && object_get(doc, "watch_ticket")
+            .and_then(Json::as_str)
+            .is_some_and(ticket_ok)
+        && object_get(doc, "mutation_eligible") == Some(&Json::Bool(false))
+}
+
+pub(super) fn watch_restore(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    outcome: &str,
+    restore: impl FnOnce(&str) -> String,
+) -> Result<Option<Supervisor>, &'static str> {
+    if !ticket_ok(ticket) {
+        return Err("watch_ticket_invalid");
+    }
+    let Some(_lock) = lock_session(state, owner)? else {
+        return Ok(None);
+    };
+    let Some((doc, mut sup)) = read_session(state, owner)? else {
+        return Ok(None);
+    };
+    if object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+        || !recoverable(&sup.phase)
+    {
+        return Ok(None);
+    }
+    let name = pinned_snapshot(&doc)?;
+    if uncommitted_start(&doc, &sup) {
+        // The controller never passed the guarded mutation boundary. Restoring
+        // an old snapshot would itself be an unnecessary network mutation.
+        sup = Supervisor::new(PHASE_DIRECT);
+        sup.result = Some("start_abandoned".into());
+        save_outcome(state, doc, &sup)?;
+        return Ok(Some(sup));
+    }
+    let reason = if sup.phase == PHASE_NEEDS_ROLLBACK {
+        sup.result.clone().unwrap_or_else(|| outcome.to_owned())
+    } else {
+        outcome.to_owned()
+    };
+    sup.finish(&reason, &restore(name));
+    save_outcome(state, doc, &sup)?;
+    Ok(Some(sup))
+}
+
+fn pinned_snapshot(doc: &Json) -> Result<&str, &'static str> {
+    object_get(doc, "snapshot_name")
+        .and_then(Json::as_str)
+        .filter(|name| super::rollback::snapshot_name_ok(name))
+        .ok_or("daemon_session_snapshot_untrusted")
+}
+
+pub(super) fn recover(
+    state: &Path,
+    now: i64,
+    owner: u32,
+    restore: impl FnOnce(&str) -> String,
+) -> Result<Supervisor, &'static str> {
+    let _lock = lock_session(state, owner)?;
+    let Some((doc, mut supervisor)) = read_session(state, owner)? else {
+        return Ok(Supervisor::new(PHASE_DIRECT));
+    };
+    let phase = supervisor.phase.as_str();
+    if !recoverable(phase) {
+        return Ok(supervisor);
+    }
+    if uncommitted_start(&doc, &supervisor) {
+        supervisor = Supervisor::new(PHASE_DIRECT);
+        supervisor.result = Some("start_abandoned".into());
+        save_outcome(state, doc, &supervisor)?;
+        return Ok(supervisor);
+    }
+    let snapshot = pinned_snapshot(&doc)?;
+    let prior = supervisor
+        .result
+        .as_deref()
+        .filter(|prior| phase == PHASE_NEEDS_ROLLBACK && SUPPRESS_BOOT.contains(prior));
+    let result = if let Some(prior) = prior {
+        prior
+    } else if matches!(phase, PHASE_ACTIVE | PHASE_STARTING)
+        && matches!(object_get(&doc, "rollback_deadline_unix"), Some(Json::Int(deadline)) if now >= *deadline)
+    {
+        "rollback_after"
+    } else {
+        "recovered_leftovers"
+    }
+    .to_string();
+
+    supervisor.finish(&result, &restore(snapshot));
+    save_outcome(state, doc, &supervisor)?;
+    Ok(supervisor)
+}
+
+pub(super) fn stop(
+    state: &Path,
+    owner: u32,
+    supervisor: &mut Supervisor,
+    restore: impl FnOnce(&str) -> String,
+) -> Result<String, &'static str> {
+    if !recoverable(&supervisor.phase) {
+        return Ok("not_active".into());
+    }
+    let _lock = lock_session(state, owner)?;
+    let (doc, saved) = read_session(state, owner)?.ok_or("daemon_session_missing")?;
+    if saved.phase == PHASE_ROLLED_BACK
+        && saved.last_rollback.as_deref() == Some("rollback_restored")
+    {
+        *supervisor = saved;
+        return Ok("rollback_restored".into());
+    }
+    if !recoverable(&saved.phase) {
+        return Err("daemon_session_conflict");
+    }
+    if uncommitted_start(&doc, &saved) {
+        let mut stopped = Supervisor::new(PHASE_DIRECT);
+        stopped.result = Some("stopped".into());
+        save_outcome(state, doc, &stopped)?;
+        *supervisor = stopped;
+        return Ok("not_active".into());
+    }
+    let snapshot = pinned_snapshot(&doc)?;
+    let mut next = supervisor.clone();
+    let (_, result) = next.stop(&restore(snapshot));
+    save_outcome(state, doc, &next)?;
+    *supervisor = next;
+    Ok(result)
+}
+
+fn save_outcome(state: &Path, mut doc: Json, supervisor: &Supervisor) -> Result<(), &'static str> {
+    let Json::Object(pairs) = &mut doc else {
+        return Err("daemon_session_invalid");
+    };
+    let as_json = |value: &Option<String>| value.clone().map_or(Json::Null, Json::String);
+    upsert(pairs, "phase", Json::String(supervisor.phase.clone()));
+    upsert(pairs, "result", as_json(&supervisor.result));
+    upsert(
+        pairs,
+        "last_rollback_result",
+        as_json(&supervisor.last_rollback),
+    );
+    upsert(pairs, "rollback_deadline_unix", Json::Null);
+    upsert(pairs, "tailnet_interface", Json::Null);
+    let text = dumps(&sort_keys(&doc), Some(2)).map_err(|_| "daemon_session_invalid")?;
+    write_session(state, &state.join(SESSION_FILE), &text)
+        .map_err(|_| "daemon_session_write_failed")
+}
+
+fn write_session(state: &Path, path: &Path, text: &str) -> std::io::Result<()> {
+    write_private(state, path, text, true)
+}
+
+fn write_private(state: &Path, path: &Path, text: &str, replace: bool) -> std::io::Result<()> {
+    let tick = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = state.join(format!(
+        ".{SESSION_FILE}.{}.{tick}.{seq}",
+        std::process::id()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&name)?;
+    let result = (|| {
+        writeln!(file, "{text}")?;
+        file.sync_all()?;
+        if replace {
+            fs::rename(&name, path)?;
+        } else {
+            fs::hard_link(&name, path)?;
+            fs::remove_file(&name)?;
+        }
+        fs::File::open(state)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&name);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::os::unix::fs::{symlink, DirBuilderExt};
+    use std::path::PathBuf;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let tick = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("nmd-session-{}-{tick}-{seq}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join(SESSION_FILE)
+        }
+
+        fn seed(&self, phase: &str, result: &str, deadline: i64) {
+            fs::write(
+                self.file(),
+                format!(r#"{{"schema_version":1,"label":"io.github.zzzhty.nmd-daemon","boot_id":"old-boot","phase":"{phase}","result":"{result}","rollback_deadline_unix":{deadline},"tailnet_interface":"utun9","snapshot_name":"pre-start-20261213T000001Z.json"}}"#),
+            )
+            .unwrap();
+        }
+
+        fn recover(
+            &self,
+            now: i64,
+            restore: impl FnOnce(&str) -> String,
+        ) -> Result<Supervisor, &'static str> {
+            recover(&self.0, now, unsafe { libc::geteuid() }, restore)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn expired_test_deadline_survives_recovery_without_becoming_a_future_timer() {
+        let state = Fixture::new();
+        state.seed(PHASE_STARTING, "old", 10);
+        let report = state
+            .recover(10, |name| {
+                assert_eq!(name, "pre-start-20261213T000001Z.json");
+                "rollback_restored".into()
+            })
+            .unwrap();
+        assert_eq!(report.result.as_deref(), Some("rollback_after"));
+        assert_eq!(report.phase, PHASE_ROLLED_BACK);
+        let doc = parse_json(&fs::read_to_string(state.file()).unwrap(), true).unwrap();
+        for (key, expected) in [
+            ("boot_id", Json::String("old-boot".into())),
+            (
+                "snapshot_name",
+                Json::String("pre-start-20261213T000001Z.json".into()),
+            ),
+            ("rollback_deadline_unix", Json::Null),
+            ("tailnet_interface", Json::Null),
+        ] {
+            assert_eq!(object_get(&doc, key), Some(&expected));
+        }
+        let restarted = state
+            .recover(11, |_| panic!("must not redo completed restore"))
+            .unwrap();
+        assert_eq!(restarted.phase, PHASE_ROLLED_BACK);
+        assert_eq!(restarted.result, report.result);
+    }
+
+    #[test]
+    fn dirty_dns_remains_pending_and_next_restore_preserves_the_failure_reason() {
+        let state = Fixture::new();
+        state.seed(PHASE_NEEDS_ROLLBACK, "critical_failures", 10);
+        let attempts = Cell::new(0);
+        for (result, expected_phase) in [
+            ("rollback_blocked_dirty_dns", PHASE_NEEDS_ROLLBACK),
+            ("rollback_restored", PHASE_ROLLED_BACK),
+        ] {
+            let supervisor = state
+                .recover(20, |_| {
+                    attempts.set(attempts.get() + 1);
+                    result.into()
+                })
+                .unwrap();
+            assert_eq!(supervisor.phase, expected_phase);
+            assert_eq!(supervisor.result.as_deref(), Some("critical_failures"));
+            assert_eq!(supervisor.last_rollback.as_deref(), Some(result));
+        }
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn stop_retries_the_same_snapshot_and_persists_its_result() {
+        let state = Fixture::new();
+        state.seed(PHASE_ACTIVE, "old", 42);
+        let mut supervisor = Supervisor::new(PHASE_ACTIVE);
+        let uid = unsafe { libc::geteuid() };
+        for result in ["rollback_blocked_dirty_dns", "rollback_restored"] {
+            assert_eq!(
+                stop(&state.0, uid, &mut supervisor, |name| {
+                    assert_eq!(name, "pre-start-20261213T000001Z.json");
+                    result.into()
+                }),
+                Ok(result.into())
+            );
+        }
+        let reloaded = state
+            .recover(0, |_| panic!("stop was already persisted"))
+            .unwrap();
+        assert_eq!(reloaded.phase, PHASE_ROLLED_BACK);
+        assert_eq!(reloaded.result.as_deref(), Some("manual_stop"));
+        assert_eq!(reloaded.last_rollback.as_deref(), Some("rollback_restored"));
+    }
+
+    #[test]
+    fn unfinished_session_without_its_own_snapshot_never_rolls_back_latest() {
+        let state = Fixture::new();
+        state.seed(PHASE_STARTING, "old", 30);
+        let doc = fs::read_to_string(state.file())
+            .unwrap()
+            .replace("pre-start-20261213T000001Z.json", "../not-a-snapshot");
+        fs::write(state.file(), doc).unwrap();
+        assert_eq!(
+            state.recover(0, |_| panic!("must not restore a different snapshot")),
+            Err("daemon_session_snapshot_untrusted")
+        );
+    }
+
+    #[test]
+    fn boot_claim_survives_restart_and_never_replays_after_recovery_or_enablement() {
+        let state = Fixture::new();
+        let uid = unsafe { libc::geteuid() };
+        assert_eq!(claim_boot(&state.0, uid, None, true), Ok(false));
+        assert!(!state.file().exists());
+        assert_eq!(claim_boot(&state.0, uid, Some(10), false), Ok(false));
+        assert_eq!(claim_boot(&state.0, uid, Some(10), true), Ok(false));
+        assert_eq!(claim_boot(&state.0, uid, Some(11), true), Ok(true));
+        assert_eq!(claim_boot(&state.0, uid, Some(11), true), Ok(false));
+
+        use crate::jsonutil::parse_json;
+        let pending = r#"{"schema_version":1,"label":"io.github.zzzhty.nmd-daemon","phase":"needs_rollback","result":"wake_restore","boot_id":11,"snapshot_name":"pre-start-20261213T000001Z.json"}"#;
+        fs::write(state.file(), pending).unwrap();
+        assert_eq!(claim_boot(&state.0, uid, Some(12), true), Ok(false));
+        let restored = state.recover(0, |_| "rollback_restored".into()).unwrap();
+        assert_eq!(restored.phase, PHASE_ROLLED_BACK);
+        assert_eq!(restored.result.as_deref(), Some("wake_restore"));
+        assert_eq!(claim_boot(&state.0, uid, Some(12), true), Ok(false));
+        assert_eq!(claim_boot(&state.0, uid, Some(13), true), Ok(false));
+        let saved = parse_json(&fs::read_to_string(state.file()).unwrap(), true).unwrap();
+        assert_eq!(object_get(&saved, "boot_id"), Some(&Json::Int(13)));
+    }
+
+    #[test]
+    fn only_an_absent_session_is_treated_as_direct_without_evidence() {
+        let state = Fixture::new();
+        let no_restore = |_: &str| panic!("no valid rollback evidence");
+        assert_eq!(state.recover(0, no_restore).unwrap().phase, PHASE_DIRECT);
+        fs::write(state.file(), br#"{"phase":"unexpected"}"#).unwrap();
+        assert_eq!(state.recover(0, no_restore), Err("daemon_session_invalid"));
+        fs::remove_file(state.file()).unwrap();
+        symlink("missing", state.file()).unwrap();
+        assert!(state.recover(0, no_restore).is_err());
+    }
+}

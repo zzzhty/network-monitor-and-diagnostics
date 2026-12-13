@@ -19,12 +19,34 @@ pub(crate) fn mac_absolute(path: &std::path::Path) -> bool {
 mod dns;
 #[cfg(unix)]
 mod installed;
+#[cfg(unix)]
+mod live;
+#[cfg(unix)]
+mod mihomo;
+#[cfg(unix)]
+mod owner;
 mod phase;
 mod plist;
 #[cfg(unix)]
+mod power;
+#[cfg(unix)]
+mod preflight_snapshot;
+#[cfg(unix)]
+mod prepare;
+#[cfg(unix)]
+mod profile;
+#[cfg(unix)]
 mod rollback;
 #[cfg(unix)]
+mod routes;
+#[cfg(unix)]
+mod session;
+#[cfg(unix)]
 mod trust;
+#[cfg(unix)]
+mod watch;
+#[cfg(unix)]
+mod watch_controller;
 
 pub fn try_execute(args: &[std::ffi::OsString]) -> Option<i32> {
     #[cfg(unix)]
