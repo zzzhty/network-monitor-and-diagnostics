@@ -344,3 +344,99 @@ mod tests {
         assert!(!mutating_allowlisted(&outside, Some("/opt/custom/mihomo")));
     }
 }
+
+/// Only the macOS standalone client's enabled VPN service is eligible.
+/// No caller-supplied service name, credentials or settings are accepted.
+#[cfg(unix)]
+pub(super) struct BootVpn(BootAction);
+
+#[cfg(unix)]
+enum BootAction {
+    Tunnel(String),
+    Backend(&'static str),
+}
+
+#[cfg(unix)]
+impl BootVpn {
+    fn service<'a>(list: &'a str, state: &str) -> Option<&'a str> {
+        let mut services = list
+            .lines()
+            .filter(|line| line.starts_with('*') && line.contains("(io.tailscale.ipn.macsys)"));
+        let line = services.next()?;
+        if services.next().is_some() || !line.trim_end().ends_with("[VPN:io.tailscale.ipn.macsys]")
+        {
+            return None;
+        }
+        let mut fields = line.split_whitespace();
+        if fields.next()? != "*" || fields.next()? != state {
+            return None;
+        }
+        let uuid = fields.next()?;
+        if fields.next()? != "VPN"
+            || fields.next()? != "(io.tailscale.ipn.macsys)"
+            || uuid.len() != 36
+            || !uuid.bytes().enumerate().all(|(i, c)| match i {
+                8 | 13 | 18 | 23 => c == b'-',
+                _ => c.is_ascii_hexdigit(),
+            })
+        {
+            return None;
+        }
+        Some(uuid)
+    }
+
+    pub(super) fn disconnected(list: &str) -> Option<Self> {
+        let uuid = Self::service(list, "(Disconnected)")?;
+        Some(Self(BootAction::Tunnel(uuid.into())))
+    }
+
+    pub(super) fn stopped_backend(list: &str, cli: &str) -> Option<Self> {
+        Self::service(list, "(Connected)")?;
+        let trusted = TAILSCALE_CANDIDATES
+            .iter()
+            .copied()
+            .find(|path| *path == cli)?;
+        Some(Self(BootAction::Backend(trusted)))
+    }
+
+    pub(super) fn method(&self) -> &'static str {
+        match self.0 {
+            BootAction::Tunnel(_) => "vpn_start",
+            BootAction::Backend(_) => "tailscale_up",
+        }
+    }
+
+    pub(super) fn start_command(&self) -> Vec<&str> {
+        match &self.0 {
+            BootAction::Tunnel(uuid) => vec!["/usr/sbin/scutil", "--nc", "start", uuid],
+            BootAction::Backend(path) => vec![path, "up"],
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn boot_vpn_rejects_ambiguous_or_unverified_services() {
+    let line = r#"* (Disconnected) 12345678-1234-1234-1234-123456789ABC VPN (io.tailscale.ipn.macsys) "Tailscale" [VPN:io.tailscale.ipn.macsys]"#;
+    for bad in [
+        format!("{line}\n{line}"),
+        line.replace('*', " "),
+        line.replace("Disconnected", "Connecting"),
+        line.replace("Disconnected", "Connected"),
+        line.replace("Disconnected", "Disconnecting"),
+        line.replacen("io.tailscale.ipn.macsys", "other", 1),
+        line.replace("[VPN:io.tailscale.ipn.macsys]", "[VPN:other]"),
+        line.replace("12345678-", "--secret-"),
+    ] {
+        assert!(BootVpn::disconnected(&bad).is_none());
+    }
+    let connected = line.replace("Disconnected", "Connected");
+    assert!(BootVpn::stopped_backend(&connected, "/tmp/tailscale").is_none());
+    assert!(BootVpn::stopped_backend(line, TAILSCALE_CANDIDATES[0]).is_none());
+    assert!(
+        BootVpn::stopped_backend(&format!("{connected}\n{line}"), TAILSCALE_CANDIDATES[0])
+            .is_none()
+    );
+    let cmd = BootVpn::disconnected(line).unwrap();
+    assert!(!mutating_allowlisted(&cmd.start_command(), None));
+}

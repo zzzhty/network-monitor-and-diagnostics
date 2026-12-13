@@ -16,6 +16,8 @@ pub(crate) fn mac_absolute(path: &std::path::Path) -> bool {
         .to_str()
         .is_some_and(|text| text.starts_with('/'))
 }
+#[cfg(unix)]
+mod boot;
 mod dns;
 #[cfg(unix)]
 mod installed;

@@ -61,7 +61,10 @@ pub(super) fn boot_enabled() -> bool {
 
 pub(super) enum Intent<'a> {
     Manual(&'a Json),
-    Boot,
+    Boot {
+        peer: std::net::SocketAddr,
+        window: super::boot::Window,
+    },
 }
 
 fn ticket() -> Result<String, &'static str> {
@@ -122,8 +125,14 @@ pub(super) fn start(
             }
             Some(prepare::rollback_window(request)?.ok_or("experimental_timer_required")?)
         }
-        Intent::Boot if on_boot && boot_enabled() => None,
-        Intent::Boot => return Err("experimental_on_boot_unsupported"),
+        Intent::Boot { peer, window } if on_boot && boot_enabled() => {
+            window.check()?;
+            if prepare::boot_endpoint(doc)? != peer {
+                return Err("boot_endpoint_changed");
+            }
+            None
+        }
+        Intent::Boot { .. } => return Err("experimental_on_boot_unsupported"),
     };
     if let Some(path) = object_get(takeover, "state_dir").and_then(Json::as_str) {
         if Path::new(path) != state {
@@ -142,6 +151,17 @@ pub(super) fn start(
     let fresh = prepare::preflight(doc, host, tailscale)?;
     if fresh.config != candidate.config {
         return Err("preflight_interface_changed");
+    }
+    if let Intent::Boot { peer, window } = intent {
+        // The background observation predates validation and the fresh
+        // snapshot. A disconnected client must not cross the mutation gate.
+        super::boot::probe(host, tailscale)?;
+        super::boot::Readiness::Ready.with_peer(
+            peer,
+            window.remaining(Instant::now()),
+            super::boot::tcp_reachable,
+        )?;
+        window.check()?;
     }
     let expected_proxy = object_get(&fresh.snapshot, "proxy")
         .cloned()

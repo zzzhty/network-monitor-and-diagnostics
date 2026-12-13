@@ -13,7 +13,7 @@ use crate::jsonutil::{object_get, parse_json, Json};
 use super::dns::parse_scutil_dns;
 use super::preflight_snapshot::read;
 use super::rollback::Host;
-use super::routes::parse_ipv4_routes;
+use super::routes::{parse_ipv4_routes, Ipv4Routes};
 use super::trust::{assert_private_ancestors, default_aliases, RealFs};
 
 const PLACEHOLDER: &str = "203.0.113.20";
@@ -296,26 +296,54 @@ pub(super) struct Prepared {
     pub snapshot: Json,
 }
 
-pub(super) fn preflight(
-    doc: &Json,
-    host: &mut dyn Host,
-    tailscale: &str,
-) -> Result<Prepared, &'static str> {
+pub(super) fn route_table(host: &mut dyn Host) -> Result<String, &'static str> {
+    read(
+        host,
+        &["/usr/sbin/netstat", "-rn", "-f", "inet"],
+        "preflight_routes_unavailable",
+    )
+}
+
+pub(super) fn usable_routes(text: &str) -> Result<Ipv4Routes<'_>, &'static str> {
+    let routes = parse_ipv4_routes(text).ok_or("preflight_routes_unavailable")?;
+    if routes.defaults.is_empty() {
+        return Err("preflight_default_route_missing");
+    }
+    Ok(routes)
+}
+
+fn validated_inputs(doc: &Json) -> Result<(&Json, Inputs<'_>), &'static str> {
     let takeover = takeover_config(doc)?;
     let input = inputs(object_get(takeover, "inputs").ok_or("invalid_inputs")?)?;
     if input.server == PLACEHOLDER {
         return Err("placeholder_inputs");
     }
     let profile = object_get(takeover, "profile").ok_or("invalid_takeover")?;
-    let route_text = read(
-        host,
-        &["/usr/sbin/netstat", "-rn", "-f", "inet"],
-        "preflight_routes_unavailable",
-    )?;
-    let routes = parse_ipv4_routes(&route_text).ok_or("preflight_routes_unavailable")?;
-    if routes.defaults.is_empty() {
-        return Err("preflight_default_route_missing");
+    Ok((profile, input))
+}
+
+pub(super) fn boot_endpoint(doc: &Json) -> Result<std::net::SocketAddr, &'static str> {
+    let (profile, input) = validated_inputs(doc)?;
+    if object_get(doc, "takeover").and_then(|obj| object_get(obj, "on_boot"))
+        != Some(&Json::Bool(true))
+    {
+        return Err("experimental_on_boot_unsupported");
     }
+    super::profile::load(profile, input.name)?;
+    Ok(std::net::SocketAddr::new(
+        input.server.parse().map_err(|_| "invalid_server")?,
+        input.port as u16,
+    ))
+}
+
+pub(super) fn preflight(
+    doc: &Json,
+    host: &mut dyn Host,
+    tailscale: &str,
+) -> Result<Prepared, &'static str> {
+    let (profile, input) = validated_inputs(doc)?;
+    let route_text = route_table(host)?;
+    let routes = usable_routes(&route_text)?;
     let iface = routes
         .tailnet_interface
         .filter(|iface| !iface.starts_with("lo"))
@@ -377,7 +405,10 @@ mod tests {
     const PREFS: &str = r#"{"ExitNodeID":"","ExitNodeIP":"100.64.0.2","CorpDNS":true,"ExitNodeAllowLANAccess":false}"#;
     const CONFIG: &str = include_str!("../../../../examples/macos-daemon.json");
 
+    const VPN: &str = r#"* (Disconnected) 12345678-1234-1234-1234-123456789ABC VPN (io.tailscale.ipn.macsys) "Tailscale"  [VPN:io.tailscale.ipn.macsys]"#;
     struct Fixture {
+        vpn: &'static str,
+        status: &'static str,
         routes: &'static str,
         dns: &'static str,
         ps: &'static str,
@@ -387,6 +418,8 @@ mod tests {
     impl Default for Fixture {
         fn default() -> Self {
             Self {
+                vpn: VPN,
+                status: r#"{"Peer":{"nodekey:abc":{"ID":"stable","ExitNodeOption":true,"TailscaleIPs":["fd7a:115c:a1e0::54","100.64.0.54"]}}}"#,
                 routes: ROUTES,
                 dns: DNS,
                 ps: "42 /sbin/launchd\n",
@@ -404,9 +437,11 @@ mod tests {
             let result = match args.as_slice() {
                 ["/usr/sbin/netstat", "-rn", "-f", "inet"] => self.routes,
                 ["/usr/sbin/scutil", "--dns"] => self.dns,
+                ["/usr/sbin/scutil", "--nc", "list"] => self.vpn,
+                ["/bin/ps", "-axo", "uid=,comm="] => self.ps,
                 ["/bin/ps", "-axo", "pid=,comm="] => self.ps,
                 [TAILSCALE, "debug", "prefs"] => self.prefs,
-                [TAILSCALE, "status", "--json"] => r#"{"Peer":{"nodekey:abc":{"ID":"stable","ExitNodeOption":true,"TailscaleIPs":["fd7a:115c:a1e0::54","100.64.0.54"]}}}"#,
+                [TAILSCALE, "status", "--json"] => self.status,
                 ["/usr/sbin/scutil", "--proxy"] => "<dictionary> {\n HTTPEnable : 0\n }",
                 ["/usr/sbin/networksetup", "-listallnetworkservices"] => "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Disabled\n",
                 ["/usr/sbin/networksetup", "-getdnsservers", "Wi-Fi"] => "192.0.2.53\n",
@@ -564,6 +599,145 @@ print(json.dumps(doc))
             !validate().status.success(),
             "Mihomo accepted a malformed config"
         );
+    }
+
+    #[test]
+    fn boot_connect_requires_valid_opt_in_and_real_inputs() {
+        assert!(boot_endpoint(&document()).is_err());
+        let enabled = CONFIG.replace("false", "true");
+        assert!(boot_endpoint(&parse_json(&enabled, true).unwrap()).is_err());
+        let valid = enabled.replace(PLACEHOLDER, "100.64.0.2");
+        assert_eq!(
+            boot_endpoint(&parse_json(&valid, true).unwrap()).unwrap(),
+            "100.64.0.2:1080".parse().unwrap()
+        );
+        let ipv6 = valid
+            .replace("100.64.0.2", "fd7a:115c:a1e0::9")
+            .replace("1080", "3819");
+        assert_eq!(
+            boot_endpoint(&parse_json(&ipv6, true).unwrap()).unwrap(),
+            "[fd7a:115c:a1e0::9]:3819".parse().unwrap()
+        );
+        let invalid = valid.replace("1080", "22");
+        assert!(boot_endpoint(&parse_json(&invalid, true).unwrap()).is_err());
+    }
+
+    #[test]
+    fn boot_can_connect_before_the_tailnet_interface_exists_only_after_login() {
+        use super::super::boot::{observe, Readiness};
+        let mut host = Fixture {
+            routes: "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0",
+            ps: "  501 /Applications/Tailscale.app/Contents/MacOS/Tailscale\n",
+            ..Fixture::default()
+        };
+        for uid in [None, Some(0), Some(502)] {
+            assert!(observe(&mut host, TAILSCALE, uid).is_err());
+        }
+        let Ok(Readiness::Disconnected(vpn)) = observe(&mut host, TAILSCALE, Some(501)) else {
+            panic!("missing connection request");
+        };
+        assert_eq!(
+            vpn.start_command(),
+            [
+                "/usr/sbin/scutil",
+                "--nc",
+                "start",
+                "12345678-1234-1234-1234-123456789ABC"
+            ]
+        );
+        host.routes = "Destination Gateway Flags Netif\n";
+        assert!(observe(&mut host, TAILSCALE, Some(501)).is_err());
+        host.routes = ROUTES;
+        host.status = r#"{"BackendState":"Stopped"}"#;
+        assert!(matches!(
+            observe(&mut host, TAILSCALE, Some(501)),
+            Ok(Readiness::Disconnected(_))
+        ));
+        host.status = r#"{"BackendState":"NeedsLogin"}"#;
+        assert!(observe(&mut host, TAILSCALE, Some(501)).is_err());
+        host.status = r#"{"BackendState":"Running","Self":{"Online":true}}"#;
+        assert!(matches!(
+            observe(&mut host, TAILSCALE, Some(501)),
+            Ok(Readiness::Ready)
+        ));
+    }
+
+    #[test]
+    fn stopped_backend_with_a_connected_extension_needs_a_plain_up() {
+        use super::super::boot::{observe, Readiness};
+        let mut host = Fixture {
+            routes: "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0",
+            ps: "501 /Applications/Tailscale.app/Contents/MacOS/Tailscale\n",
+            vpn: r#"* (Connected) 12345678-1234-1234-1234-123456789ABC VPN (io.tailscale.ipn.macsys) "Tailscale" [VPN:io.tailscale.ipn.macsys]"#,
+            status: r#"{"BackendState":"Stopped","AuthURL":""}"#,
+            prefs: r#"{"WantRunning":false,"LoggedOut":false}"#,
+            ..Fixture::default()
+        };
+        for routes in [host.routes, ROUTES] {
+            host.routes = routes;
+            assert!(observe(&mut host, TAILSCALE, None).is_err());
+            let Ok(Readiness::Disconnected(vpn)) = observe(&mut host, TAILSCALE, Some(501)) else {
+                panic!("missed the stopped backend");
+            };
+            assert_eq!(vpn.start_command().as_slice(), &[TAILSCALE, "up"]);
+            assert!(!super::super::allow::mutating_allowlisted(
+                &[TAILSCALE, "up"],
+                None
+            ));
+        }
+        let stopped = host.status;
+        for status in [
+            r#"{"BackendState":"NeedsLogin"}"#,
+            r#"{"BackendState":"Starting"}"#,
+            r#"{"BackendState":"Stopped","AuthURL":"login-required"}"#,
+            r#"{"BackendState":"Running","Self":{"Online":false}}"#,
+            "bad json",
+        ] {
+            host.status = status;
+            assert!(observe(&mut host, TAILSCALE, Some(501)).is_err());
+        }
+        host.status = stopped;
+        for prefs in [
+            r#"{"WantRunning":true,"LoggedOut":false}"#,
+            r#"{"WantRunning":false,"LoggedOut":true}"#,
+            r#"{"WantRunning":false}"#,
+            r#"{"WantRunning":false,"LoggedOut":false,"LoggedOut":true}"#,
+        ] {
+            host.prefs = prefs;
+            assert!(observe(&mut host, TAILSCALE, Some(501)).is_err());
+        }
+    }
+
+    #[test]
+    fn boot_needs_a_usable_route_and_online_tailscale_even_without_an_exit_id() {
+        use super::super::boot::probe;
+        let mut host = Fixture {
+            status: r#"{"BackendState":"Running","Self":{"Online":true}}"#,
+            ..Fixture::default()
+        };
+        for routes in [
+            "Destination Gateway Flags Netif\n100.64/10 link#8 UCS utun8",
+            "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0",
+            "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#8 UCS en0",
+        ] {
+            host.routes = routes;
+            assert!(probe(&mut host, TAILSCALE).is_err(), "unready routes {routes}");
+        }
+        host.routes = ROUTES;
+        let online = host.status;
+        for status in [
+            "not json",
+            r#"{"BackendState":"Starting","Self":{"Online":true}}"#,
+            r#"{"BackendState":"Running","Self":{"Online":false}}"#,
+            r#"{"BackendState":"Running","Self":{"Online":"true"}}"#,
+            r#"{"BackendState":"Running"}"#,
+            r#"{"BackendState":"Running","Self":{"Online":false,"Online":true}}"#,
+        ] {
+            host.status = status;
+            assert!(probe(&mut host, TAILSCALE).is_err());
+        }
+        host.status = online;
+        assert_eq!(probe(&mut host, TAILSCALE), Ok(()));
     }
 
     #[test]

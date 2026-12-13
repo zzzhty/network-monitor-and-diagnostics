@@ -22,6 +22,7 @@ use std::os::unix::process::CommandExt;
 use crate::jsonutil::{dumps, object_get, parse_json, Json};
 use crate::output::{current_euid, error_line};
 
+use super::boot::Boot;
 use super::live::{Live, LiveStatus};
 use super::phase::Supervisor;
 use super::plist::{
@@ -302,31 +303,31 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
     }
     let on_boot = read_on_boot(config);
     let mut live: Option<Live> = None;
-    if super::live::enabled() {
-        let allow_boot = on_boot && super::live::boot_enabled();
-        match super::session::claim_boot(state, 0, super::power::boot_id(), allow_boot) {
-            Ok(true) => {
-                if let Ok(mut guard) = supervisor.lock() {
-                    let started = super::prepare::load_config(config).and_then(|doc| {
-                        begin_live(
-                            state,
-                            &doc,
-                            super::live::Intent::Boot,
-                            &mut guard,
-                            &mut live,
-                        )
-                    });
-                    if let Err(code) = started {
-                        let _ = error_line(code);
-                    }
-                }
-            }
-            Ok(false) => {}
+    let claimed = super::live::enabled()
+        && super::session::claim_boot(
+            state,
+            0,
+            super::power::boot_id(),
+            on_boot && super::live::boot_enabled(),
+        )
+        .unwrap_or_else(|code| {
+            let _ = error_line(code);
+            false
+        });
+    let mut boot = Boot::new(on_boot, claimed, Instant::now());
+    let boot_peer = if boot.waiting() {
+        match super::prepare::load_config(config)
+            .and_then(|doc| super::prepare::boot_endpoint(&doc))
+        {
+            Ok(peer) => Some(peer),
             Err(code) => {
-                let _ = error_line(code);
+                boot.finish_handoff(Some(code));
+                None
             }
         }
-    }
+    } else {
+        None
+    };
     let mut retry_at = Instant::now() + Duration::from_secs(20);
     while !STOP.load(Ordering::SeqCst) {
         if let Some(active) = live.as_mut() {
@@ -362,11 +363,53 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
             retry_at = Instant::now() + Duration::from_secs(20);
         }
         match listener.accept() {
-            Ok((stream, _)) => answer(stream, supervisor, config, state, on_boot, &mut live),
+            Ok((stream, _)) => answer(stream, supervisor, config, state, &mut boot, &mut live),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(200));
             }
             Err(_) => break,
+        }
+        // Process an already queued operator stop before acting on readiness.
+        let Some(peer) = boot_peer.filter(|_| boot.waiting()) else {
+            continue;
+        };
+        let window = boot.window;
+        let trial_state = state.to_owned();
+        if boot.poll(
+            Instant::now(),
+            move || {
+                let uid = fs::metadata("/dev/console").ok().map(|meta| meta.uid());
+                super::boot::observe(&mut ShellHost::new(), &first_tailscale(), uid)
+                    .and_then(|ready| {
+                        ready.with_peer(
+                            peer,
+                            window.remaining(Instant::now()),
+                            super::boot::tcp_reachable,
+                        )
+                    })
+                    .and_then(|ready| ready.after_baseline(&trial_state))
+            },
+            |vpn| connect_tailscale(config, vpn, peer),
+        ) {
+            let Ok(mut guard) = supervisor.lock() else {
+                break;
+            };
+            if STOP.load(Ordering::SeqCst) {
+                break;
+            }
+            let started = super::prepare::load_config(config).and_then(|doc| {
+                begin_live(
+                    state,
+                    &doc,
+                    super::live::Intent::Boot { peer, window },
+                    &mut guard,
+                    &mut live,
+                )
+            });
+            boot.finish_handoff(started.err());
+            if let Err(code) = started {
+                let _ = error_line(code);
+            }
         }
     }
     if let Some(active) = live.take() {
@@ -401,7 +444,7 @@ fn answer(
     supervisor: &Mutex<Supervisor>,
     config: &Path,
     state: &Path,
-    on_boot: bool,
+    boot: &mut Boot,
     live: &mut Option<Live>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
@@ -432,7 +475,7 @@ fn answer(
                 peer_uid(&stream),
                 supervisor,
                 state,
-                on_boot,
+                boot,
                 live.as_ref().map_or_else(LiveStatus::default, Live::status),
                 |supervisor| start_request(config, state, &message, supervisor, live),
             ),
@@ -450,7 +493,7 @@ fn dispatch_ipc(
     uid: i32,
     supervisor: &Mutex<Supervisor>,
     state: &Path,
-    on_boot: bool,
+    boot: &mut Boot,
     live_status: LiveStatus,
     prepare: impl FnOnce(&mut Supervisor) -> Result<&'static str, &'static str>,
 ) -> Json {
@@ -475,12 +518,17 @@ fn dispatch_ipc(
         return Json::object([("error", Json::String("internal_error".into()))]);
     };
     match cmd {
-        "status" => status_json(&guard, on_boot, &live_status),
-        "takeover.stop" => stop_json(&mut guard, state),
+        "status" => status_json(&guard, boot, &live_status),
+        "takeover.stop" => {
+            boot.cancel();
+            stop_json(&mut guard, state)
+        }
         "takeover.start" if uid != 0 => {
             Json::object([("error", Json::String("not_authorized".into()))])
         }
         "takeover.start" => {
+            // A deliberate operator start supersedes pending automatic work.
+            boot.cancel();
             let mut mutated = false;
             match guard.start(&mut || mutated = true) {
                 Err("prepare_unavailable") => match prepare(&mut guard) {
@@ -562,7 +610,7 @@ fn begin_live(
     }
 }
 
-fn status_json(supervisor: &Supervisor, on_boot: bool, live: &LiveStatus) -> Json {
+fn status_json(supervisor: &Supervisor, boot: &Boot, live: &LiveStatus) -> Json {
     Json::object([
         ("schema_version", Json::Int(1)),
         ("label", Json::String(super::plist::LABEL.into())),
@@ -579,7 +627,24 @@ fn status_json(supervisor: &Supervisor, on_boot: bool, live: &LiveStatus) -> Jso
                 .map(Json::String)
                 .unwrap_or(Json::Null),
         ),
-        ("on_boot", Json::Bool(on_boot)),
+        ("on_boot", Json::Bool(boot.on_boot)),
+        ("boot_waiting", Json::Bool(boot.waiting())),
+        ("boot_connect", Json::String(boot.connect_status().into())),
+        (
+            "boot_connect_method",
+            boot.connect_method
+                .map_or(Json::Null, |m| Json::String(m.into())),
+        ),
+        (
+            "boot_connect_attempts",
+            Json::Int(boot.connect_attempts.into()),
+        ),
+        ("boot_ready_streak", Json::Int(boot.ready_streak.into())),
+        (
+            "boot_reason",
+            boot.reason
+                .map_or(Json::Null, |reason| Json::String(reason.into())),
+        ),
         ("failures", Json::Int(live.failures)),
         ("mihomo_pid", live.pid.map_or(Json::Null, Json::Int)),
         (
@@ -625,6 +690,40 @@ fn stop_json(supervisor: &mut Supervisor, state: &Path) -> Json {
             ("reason", Json::String("manual_stop".into())),
         ]),
         Err(code) => Json::object([("error", Json::String(code.into()))]),
+    }
+}
+
+// Separate from Host::mutate: neither manual takeover nor rollback can
+// start a VPN. The probe alone cannot authorize a command as root.
+fn connect_tailscale(
+    config: &Path,
+    vpn: &super::allow::BootVpn,
+    peer: std::net::SocketAddr,
+) -> Result<Option<std::process::Child>, &'static str> {
+    if super::prepare::boot_endpoint(&super::prepare::load_config(config)?)? != peer {
+        return Err("boot_endpoint_changed");
+    }
+    if !super::live::boot_enabled() || STOP.load(Ordering::SeqCst) {
+        return Err("boot_cancelled");
+    }
+    if !super::mihomo::trusted_root_executable(Path::new(&first_tailscale())) {
+        return Err("native_tailscale_untrusted");
+    }
+    let argv: Vec<_> = vpn.start_command().into_iter().map(str::to_owned).collect();
+    if !trusted_tailscale_invocation(&argv) {
+        return Err("native_tailscale_untrusted");
+    }
+    if vpn.method() == "tailscale_up" {
+        // Spawn only on the IPC thread, then poll without blocking stop/status.
+        return tool_command(&argv)
+            .map_err(|_| "tailscale_connect_failed")?
+            .spawn()
+            .map(Some)
+            .map_err(|_| "tailscale_connect_failed");
+    }
+    match bounded_until(&argv, Duration::from_secs(2)) {
+        Ok((0, _)) => Ok(None),
+        _ => Err("tailscale_connect_failed"),
     }
 }
 
@@ -792,7 +891,10 @@ fn read_allowed(argv: &[String]) -> bool {
         [a, b, c] if super::allow::TAILSCALE_CANDIDATES.contains(&a.as_str()) && ((b == "debug" && c == "prefs") || (b == "status" && c == "--json"))
     ) || matches!(
         argv,
-        [a, b, c] if a == "/bin/ps" && b == "-axo" && c == "pid=,comm="
+        [a, b, c] if a == "/usr/sbin/scutil" && b == "--nc" && c == "list"
+    ) || matches!(
+        argv,
+        [a, b, c] if a == "/bin/ps" && b == "-axo" && (c == "pid=,comm=" || c == "uid=,comm=")
     ) || matches!(
         argv,
         [a, b, pid, c, fields] if a == "/bin/ps" && b == "-p" && c == "-o" && fields == "uid=,lstart=,args=" && pid.parse::<i32>().is_ok_and(|pid| pid > 1)
@@ -805,6 +907,24 @@ fn bounded(argv: &[String]) -> Result<(i32, String), super::trust::TakeoverError
     bounded_until(argv, Duration::from_secs(10))
 }
 
+fn tool_command(argv: &[String]) -> Result<Command, super::trust::TakeoverError> {
+    use super::trust::TakeoverError;
+    if argv.is_empty() || is_checkout_build(Path::new(&argv[0])) {
+        return Err(TakeoverError::new("checkout_binary_refused"));
+    }
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    Ok(cmd)
+}
+
 fn bounded_until(
     argv: &[String],
     timeout: Duration,
@@ -812,19 +932,8 @@ fn bounded_until(
     use super::trust::TakeoverError;
     use std::io::ErrorKind;
     use std::os::unix::io::AsRawFd;
-    if argv.is_empty() || is_checkout_build(Path::new(&argv[0])) {
-        return Err(TakeoverError::new("checkout_binary_refused"));
-    }
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .process_group(0)
-        .stdin(std::process::Stdio::null())
+    let mut child = tool_command(argv)?
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|_| TakeoverError::new("tool_missing"))?;
     let mut finished = None;
@@ -877,18 +986,22 @@ fn bounded_until(
     // Do not wait for a reader thread or a pipe held by descendants. Only
     // signal a still-unreaped direct child's group, never a recycled id.
     if result.is_err() && finished.is_none() {
-        let pid = child.id() as libc::pid_t;
-        if pid > 1 && unsafe { libc::getpgid(pid) } == pid {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
-        let _ = child.kill();
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
+        terminate_command(child);
     }
     result
+}
+
+pub(super) fn terminate_command(mut child: std::process::Child) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 1 && unsafe { libc::getpgid(pid) } == pid {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 fn rollback_command(state: &Path, home: &Path) -> i32 {
@@ -1295,7 +1408,7 @@ mod tests {
                 uid,
                 supervisor,
                 state,
-                false,
+                &mut Boot::new(false, false, Instant::now()),
                 LiveStatus::default(),
                 |_| panic!("start gate bypassed"),
             );
@@ -1313,7 +1426,7 @@ mod tests {
                 0,
                 &direct,
                 state,
-                false,
+                &mut Boot::new(false, false, Instant::now()),
                 LiveStatus::default(),
                 |_| result,
             );
@@ -1326,11 +1439,65 @@ mod tests {
     }
 
     #[test]
+    fn boot_wait_allows_status_and_stop_without_giving_an_unprivileged_start_control() {
+        let direct = Mutex::new(Supervisor::new(super::super::phase::PHASE_DIRECT));
+        let mut boot = Boot::new(true, true, Instant::now());
+        let mut request = |cmd: &str| {
+            dispatch_ipc(
+                &Json::object([("cmd", Json::String(cmd.into()))]),
+                501,
+                &direct,
+                Path::new("/not-a-real-state-dir"),
+                &mut boot,
+                LiveStatus::default(),
+                |_| panic!("no takeover during IPC test"),
+            )
+        };
+        let denied = request("takeover.start");
+        assert_eq!(
+            object_get(&denied, "error").and_then(Json::as_str),
+            Some("not_authorized")
+        );
+        let status = request("status");
+        assert_eq!(object_get(&status, "boot_waiting"), Some(&Json::Bool(true)));
+        assert_eq!(
+            object_get(&status, "boot_connect_attempts"),
+            Some(&Json::Int(0))
+        );
+        assert_eq!(
+            object_get(&status, "boot_ready_streak"),
+            Some(&Json::Int(0))
+        );
+        assert_eq!(
+            object_get(&status, "boot_connect").and_then(Json::as_str),
+            Some("not_requested")
+        );
+        assert_eq!(
+            object_get(&status, "takeover_active"),
+            Some(&Json::Bool(false))
+        );
+        let stopped = request("takeover.stop");
+        assert_eq!(
+            object_get(&stopped, "result").and_then(Json::as_str),
+            Some("not_active")
+        );
+        let status = request("status");
+        assert_eq!(
+            object_get(&status, "boot_waiting"),
+            Some(&Json::Bool(false))
+        );
+        assert_eq!(
+            object_get(&status, "boot_reason").and_then(Json::as_str),
+            Some("boot_cancelled")
+        );
+    }
+
+    #[test]
     fn native_status_exposes_timer_health_and_last_rollback_without_claiming_network_recovery() {
         let mut supervisor = Supervisor::new(super::super::phase::PHASE_ACTIVE);
         let reply = status_json(
             &supervisor,
-            true,
+            &Boot::new(true, false, Instant::now()),
             &LiveStatus {
                 pid: Some(420),
                 failures: 2,
@@ -1344,7 +1511,11 @@ mod tests {
             Some(&Json::Int(18))
         );
         supervisor.finish("wake_restore", "rollback_incomplete");
-        let status = status_json(&supervisor, true, &LiveStatus::default());
+        let status = status_json(
+            &supervisor,
+            &Boot::new(true, false, Instant::now()),
+            &LiveStatus::default(),
+        );
         assert_eq!(
             object_get(&status, "takeover_active"),
             Some(&Json::Bool(false))

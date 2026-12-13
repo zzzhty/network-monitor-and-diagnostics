@@ -406,6 +406,11 @@ source {ROOT / 'local-setup.sh'}
 MIHOMO={binary}
 CONFIG_DIR={config}
 record() {{ echo "$*" >> {self.events}; }}
+# The mocked assets below are for Linux. Darwin spells aarch64 arm64.
+uname() {{
+  if [[ $1 == -m && $(command uname -m) == arm64 ]]; then echo aarch64
+  else command uname "$@"; fi
+}}
 wait_running() {{ return 0; }}
 active=1
 systemctl() {{

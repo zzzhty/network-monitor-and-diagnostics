@@ -111,6 +111,7 @@ mod tests {
     use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     const TICKET: &str = "0123456789abcdef0123456789abcdef";
     const REPLACEMENT: &str = "abcdef0123456789abcdef0123456789";
@@ -120,8 +121,10 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
             let scratch = std::env::temp_dir().canonicalize().unwrap().join(format!(
-                "nmd-native-watch-{}-{}",
+                "nmd-native-watch-{}-{}-{}",
+                SEQ.fetch_add(1, Ordering::Relaxed),
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
