@@ -161,8 +161,9 @@ class IPCTests(unittest.TestCase):
         stop = threading.Event()
         thread = threading.Thread(target=server.serve_forever, args=(stop,), daemon=True)
         thread.start()
-        self.addCleanup(stop.set)
         self.addCleanup(server.close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(stop.set)
         time.sleep(0.05)
         return server
 
@@ -214,8 +215,9 @@ class IPCTests(unittest.TestCase):
         stop = threading.Event()
         thread = threading.Thread(target=server.serve_forever, args=(stop,), daemon=True)
         thread.start()
-        self.addCleanup(stop.set)
         self.addCleanup(server.close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(stop.set)
         time.sleep(0.05)
         reply = d.DaemonIPCClient(self.socket_path).status()
         self.assertEqual(reply["uid"], os.getuid())
@@ -472,6 +474,19 @@ class SupervisorTests(unittest.TestCase):
         stored = json.loads(records[0].read_text(encoding="utf-8"))
         self.assertEqual(stored["result"], "manual_stop")
         self.assertEqual(stored["mutations"], [[TS, "set", "--exit-node="]])
+
+    def test_failed_cache_clear_blocks_reentry_until_recovery(self):
+        table = Table(dns_dirty_window=(1, 10 ** 9))
+        sup = make_supervisor(self.state, table)
+        self.assertEqual(sup.start_takeover()["result"], "takeover_active")
+        table.dns_dirty_window = (1, 1)
+        table.fail_mutations = (((0, "/usr/bin/killall"),),)
+        self.assertEqual(sup.stop_takeover()["result"], "rollback_incomplete")
+        self.assertEqual(sup.status()["phase"], d.PHASE_NEEDS_ROLLBACK)
+        self.assertEqual(sup.start_takeover(), {"error": "rollback_pending"})
+        table.fail_mutations = ()
+        self.assertTrue(sup._retry_rollback())
+        self.assertEqual(sup.status()["phase"], d.PHASE_ROLLED_BACK)
 
     def test_start_requires_uid_zero_over_ipc(self):
         table = Table()

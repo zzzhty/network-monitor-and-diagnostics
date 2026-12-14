@@ -103,6 +103,14 @@ systemctl() { record "systemctl $*"; return 42; }
         self.assertEqual(result.returncode, 42)
         self.assertEqual(events, ["systemctl stop mihomo"])
 
+    def test_stop_reports_failure_when_resolved_cannot_flush(self):
+        result, events = self.run_manager("stop", '''
+resolvectl() { record "resolvectl $*"; return 42; }
+''', active=False)
+        self.assertEqual(result.returncode, 42)
+        self.assertEqual(events, ["systemctl stop mihomo", "resolvectl flush-caches"])
+        self.assertNotIn("mihomo 已停止", result.stdout)
+
     def test_dns_activation_failure_stops_apply_before_restart(self):
         result, events = self.run_manager("apply", '''
 resolvectl() { record failed-dns; return 42; }

@@ -27,6 +27,8 @@ const LAN_FLAGS: &[&str] = &[
 ];
 
 const DNS_FLAGS: &[&str] = &["--accept-dns=true", "--accept-dns=false"];
+pub(super) const FLUSH_CACHE: &[&str] = &["/usr/bin/dscacheutil", "-flushcache"];
+pub(super) const RELOAD_MDNS: &[&str] = &["/usr/bin/killall", "-HUP", "mDNSResponder"];
 
 pub fn cli_exit_token_allowed(value: &str) -> bool {
     if value.is_empty() {
@@ -148,6 +150,9 @@ pub fn mutating_allowlisted(argv: &[&str], mihomo_path: Option<&str>) -> bool {
     if argv.is_empty() {
         return false;
     }
+    if argv[0] == FLUSH_CACHE[0] || argv[0] == RELOAD_MDNS[0] {
+        return argv == FLUSH_CACHE || argv == RELOAD_MDNS;
+    }
     if TAILSCALE_CANDIDATES.contains(&argv[0]) && argv.get(1) == Some(&"set") {
         let rest = &argv[2..];
         if rest.is_empty() {
@@ -194,6 +199,8 @@ mod tests {
     #[test]
     fn the_closed_mutation_set_is_allowed() {
         let allowed: &[&[&str]] = &[
+            &["/usr/bin/dscacheutil", "-flushcache"],
+            &["/usr/bin/killall", "-HUP", "mDNSResponder"],
             &[TS, "set", "--exit-node="],
             &[TS, "set", "--exit-node=100.64.0.2"],
             &[TS, "set", "--exit-node=pinned-exit"],
@@ -241,6 +248,10 @@ mod tests {
     #[test]
     fn everything_else_is_rejected() {
         let rejected: &[&[&str]] = &[
+            &["/usr/bin/killall", "-TERM", "mDNSResponder"],
+            &["/usr/bin/killall", "-HUP", "other"],
+            &["/usr/bin/killall", "-HUP", "mDNSResponder", "other"],
+            &["/usr/bin/dscacheutil", "-flushcache", "extra"],
             &[
                 "/usr/sbin/networksetup",
                 "-setwebproxy",

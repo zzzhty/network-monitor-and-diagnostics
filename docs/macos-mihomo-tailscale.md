@@ -282,6 +282,12 @@ PYTHONPATH=scripts python3 scripts/macos_prepare.py config \
 PYTHONPATH=scripts python3 scripts/macos_prepare.py snapshot [--state-dir DIR]
 ```
 
+### 回退时清理 DNS 缓存
+
+Rust 守护、独立守卫和保留的 Python 回退入口在恢复检查通过后，依次执行 `/usr/bin/dscacheutil -flushcache` 和 `/usr/bin/killall -HUP mDNSResponder`。两条命令的路径和参数固定。第一步失败就停，任一步失败都返回 `rollback_incomplete`，分别记录 `dns_cache_flush:failed` 或 `mdns_reload:failed`。若系统 DNS 仍有 198.18，仍按 `rollback_blocked_dirty_dns` 停止，不能用清缓存代替恢复原网。
+
+两种实现共用回退锁和私有状态目录里的 `rollback-dns-cache`。固定快照首次恢复时，即使网卡 DNS 和出口偏好已经匹配，也要清理缓存。只有两步都成功才记下完成的快照名。重复回退若没有新变更就跳过已完成的清理。再次恢复出口、接收 DNS 的偏好或网卡 DNS 后需重新清理。清理不会修改系统代理，也不能修正上游 DNS 返回的错误结果。
+
 ## 常驻守护（Phase C）
 
 `scripts/nmd_daemon.py` 把接管做成 Paseo 式常驻守护：daemon 拥有状态与本地
@@ -298,7 +304,7 @@ LaunchAgent）监督采集线程（配置变更即重载）并常驻面板（复
 之后新拍到的快照。root 启动时先按会话回收残留：
 `active`、`starting` 和 `needs_rollback` 都先回退。回退结果不是
 `rollback_restored`（native DNS 仍有 198.18、快照里没有可读 prefs、现场 prefs 读不到、exit node 无法
-安全写回、某一块网卡 DNS 失败，或全局 nameserver 与快照不一致或读不到）时阶段留在 `needs_rollback`，结果是 `rollback_incomplete` 而不是 `rollback_restored`。管理器稍后重试
+安全写回、某一块网卡 DNS 失败、全局 nameserver 与快照不一致或读不到、清缓存失败等）时阶段留在 `needs_rollback`。管理器稍后重试
 这一次恢复，**不会**因此再开一轮接管，`takeover.start` 在此期间返回
 `rollback_pending`。恢复完成后也不自动再接管。原先的 `critical_failures` 等开机抑制结果在这次恢复里保留，不会被改写成 `recovered_leftovers`，因此 `on_boot` 不会在恢复刚完成时再开一轮接管。策略清单见
 `macos_coexist.DAEMON_POLICY`；单次路径的 `ROLLBACK_POLICY` 不变，两者互斥靠
@@ -341,7 +347,7 @@ node 或系统代理漂移不对，就按本次 pin 回退。直接或已经回�
 
 ## 接管控制器（Phase B）
 
-`scripts/macos_takeover.py` 把上面的实验落成仓库内的 sudo 前台控制器，经 `sudo nmd macos takeover|rollback` 或直接 `sudo python3 scripts/macos_takeover.py …` 调用（非 root 自动把自身交还 sudo 重跑）。变更面是封闭集合，逐一在 `mutating_allowlisted` 里把关后才执行：`tailscale set` 仅限 `--exit-node=`（空值表示清除）或 `--exit-node=<IP 或 MagicDNS 基名>`，以及 `--exit-node-allow-lan-access=true|false` / `--accept-dns=true|false`。StableNodeID、node key 和 `auto:any` 不在这个集合里，`networksetup -setdnsservers`，以及 mihomo 的 `-d <工作目录> -t -f <该目录下的配置>` 校验和 `-d <工作目录> -f <该目录下的配置>` 启动。配置必须是工作目录的直接子文件，不能是符号链接。系统代理与 bypass 永不触碰。
+`scripts/macos_takeover.py` 把上面的实验落成仓库内的 sudo 前台控制器，经 `sudo nmd macos takeover|rollback` 或直接 `sudo python3 scripts/macos_takeover.py …` 调用（非 root 自动把自身交还 sudo 重跑）。变更面是封闭集合，逐一在 `mutating_allowlisted` 里把关后才执行：`tailscale set` 仅限 `--exit-node=`（空值表示清除）或 `--exit-node=<IP 或 MagicDNS 基名>`，以及 `--exit-node-allow-lan-access=true|false` / `--accept-dns=true|false`。StableNodeID、node key 和 `auto:any` 不在这个集合里。其余允许的命令包括 `networksetup -setdnsservers`、[回退时清理 DNS 缓存](#回退时清理-dns-缓存)的两条固定命令，以及 mihomo 的 `-d <工作目录> -t -f <该目录下的配置>` 校验和 `-d <工作目录> -f <该目录下的配置>` 启动。配置必须是工作目录的直接子文件，不能是符号链接。系统代理与 bypass 永不触碰。
 
 state 目录、mihomo 工作目录和 daemon 配置在写入或读取前按路径分量 `lstat`，不 `resolve` 整条路径。除了 root 拥有、且目标正好是 `/private/tmp`、`/private/var`、`/private/etc` 的 `/tmp`、`/var`、`/etc` 之外，任何祖先符号链接都拒绝。组或其他人可写只允许出现在 `/tmp`、`/private/tmp`、`/var/tmp`、`/private/var/tmp` 这四个 sticky 目录上；叶子目录本身有组/其他写位也拒绝。这挡的是替换父目录，挡不住检查返回之后的替换。
 
@@ -451,4 +457,5 @@ sudo ./nmd macos accept --inputs /PATH/TO/inputs.json \
   - 同一次开机的回退严格比较原始路由。只有两次采样的系统启动会话 UUID 证实跨重启，且目标、接口、作用域、实际网关、路径和连通性一致，才将单纯的 `link#` 编号变化单列。记录原始差异和比较结果，禁止忽略接口变化。缺少本次开机基线时不能判断回退恢复了双栈。
   - 仅在跨重启比较时，允许完整样本中的 IPv6 HTTPS 从不可用或仅 IPv4 映射变为真实 IPv6 可用。须保留 IPv4、同时查到 A 和 AAAA 且系统返回双栈，记录原始变化。其他差异照常检查。此例外不适用于同次开机的回退或分时复查。
   - 切网前后保留普通域名的系统解析地址族，分别查询 A 和 AAAA，并用直连 HTTPS 核对实际 IPv6 对端。原网没有 AAAA 不单独判故障，IPv4 映射地址不能证明 IPv6。按回退确认时刻起算，在第 5、15、30、60 秒只读复查，记录实际时间。短暂波动、持续缺失、反复变化和采样不全分别记录。任何差异都保留并停止后续试验，不能用末次成功覆盖前面的异常。
+  - IPv6 HTTPS 的 3 秒请求失败时，查看 `https6_failure` 中的 curl 退出码、可用的 HTTP 状态和各阶段累计秒数。根据最后完成的阶段区分解析、连接、TLS、等待首字节和传输。已收到 HTTP 200 但传输超时仍算失败。诊断不记录对端地址或原始错误输出，耗时不参与基线比较。清缓存成功仍需验证真实 IPv6 对端。
 - 每次回退后，不能只看退出码：确认原出口、accept-dns、LAN 偏好、服务 DNS、默认/Tailnet 路由和原有代理开关；用基线域名重跑查询与连接。失败从本地控制台恢复，不能继续部署或开新一轮接管。通过前保留 Python 和现有安装保护。

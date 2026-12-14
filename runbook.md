@@ -277,8 +277,10 @@ Ubuntu 的 NetworkManager 使用 `connectivity-check.ubuntu.com` 检测互联网
 `nmcli -t -f STATE,CONNECTIVITY general` 和 `ip -4 route show default` 查看状态。
 
 VPS 不可用时，海外代理流量会失败；国内直连及 Tailscale 的基础连接应独立工作。
-mihomo 正常停止或崩溃时，内核会移除其非持久 TUN 设备及设备路由；resolved
-随设备移除丢弃该链路 DNS，服务退出钩子清理缓存。策略规则可能残留，不能仅凭
+mihomo 正常停止或崩溃时，内核会移除其非持久 TUN 设备及设备路由，resolved
+随设备移除丢弃该链路 DNS。[systemd 退出钩子](systemd/mihomo-override.conf)执行
+`/usr/bin/resolvectl flush-caches`。`nmd stop` 在停止服务后也会显式清理缓存，失败时返回非零。
+这能清除本机旧记录，不能防止上游再次返回错误答案。策略规则可能残留，不能仅凭
 规则列表判断黑洞，应检查实际 `ip route get` 和联网探测。不要清空整个路由表或防火墙。
 
 ```bash

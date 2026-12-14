@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 
 use crate::jsonutil::{object_get, parse_json, Json};
 
-use super::allow::{cli_exit_token_allowed, mutating_allowlisted, service_name_ok};
+use super::allow::{
+    cli_exit_token_allowed, mutating_allowlisted, service_name_ok, FLUSH_CACHE, RELOAD_MDNS,
+};
 use super::dns::{
     global_nameserver_set, parse_dnsservers, parse_scutil_dns, DnsParse, SCOPE_CLASSIFICATION,
 };
@@ -768,6 +770,55 @@ fn incomplete(steps: &[String]) -> bool {
     steps.iter().any(|step| step.ends_with(":failed"))
 }
 
+// Called under rollback.lock. A failed flush must be retried even when the
+// next attempt finds that every saved preference already matches.
+fn restore_dns_cache(
+    state: &Path,
+    snapshot: &str,
+    pinned: bool,
+    host: &mut dyn Host,
+    steps: &mut Vec<String>,
+    failures: &mut Vec<RollbackFailure>,
+) -> Result<(), TakeoverError> {
+    let path = state.join("rollback-dns-cache");
+    let previous = match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Ok(meta) if owned_regular(&meta) => read_limited(&path, 128)
+            .map_err(|_| TakeoverError::new("dns_cache_state_unreadable"))?,
+        _ => return Err(TakeoverError::new("dns_cache_state_untrusted")),
+    };
+    let changed = steps.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "owner_stopped" | "exit_node_restored" | "accept_dns_restored"
+        ) || s.ends_with(":restored")
+    });
+    let pending = format!("pending {snapshot}");
+    let save = |value| {
+        super::session::write_private(state, &path, value, true)
+            .map_err(|_| TakeoverError::new("dns_cache_state_write_failed"))
+    };
+    if changed {
+        save(&pending)?;
+    } else if previous.trim() == snapshot || (!pinned && previous.trim() != pending) {
+        return Ok(());
+    }
+    if incomplete(steps) {
+        return Ok(());
+    }
+    for (command, ok, failed) in [
+        (FLUSH_CACHE, "dns_cache_flushed", "dns_cache_flush:failed"),
+        (RELOAD_MDNS, "mdns_reloaded", "mdns_reload:failed"),
+    ] {
+        let argv = command.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        apply_mutation(host, &argv, steps, failures, ok, failed);
+        if incomplete(steps) {
+            return Ok(());
+        }
+    }
+    save(snapshot)
+}
+
 pub fn rollback(
     state_dir: &Path,
     host: &mut dyn Host,
@@ -919,6 +970,14 @@ pub(super) fn rollback_snapshot(
             });
         }
     }
+    restore_dns_cache(
+        &state,
+        &snapshot_name,
+        selected.is_some(),
+        host,
+        &mut steps,
+        &mut failures,
+    )?;
     let result = if incomplete(&steps) {
         "rollback_incomplete"
     } else {
@@ -938,6 +997,7 @@ mod tests {
     use crate::macos::phase::{Supervisor, PHASE_ACTIVE, PHASE_NEEDS_ROLLBACK};
     use crate::macos::write_fixture;
 
+    #[derive(Default)]
     struct Table {
         clock: f64,
         dns: String,
@@ -945,6 +1005,7 @@ mod tests {
         servers: String,
         mutations: Vec<Vec<String>>,
         signals: Vec<i32>,
+        fail_program: Option<&'static str>,
     }
 
     impl Host for Table {
@@ -967,6 +1028,9 @@ mod tests {
 
         fn mutate(&mut self, argv: &[String]) -> Result<(), TakeoverError> {
             self.mutations.push(argv.to_vec());
+            if self.fail_program == Some(argv[0].as_str()) {
+                return Err(TakeoverError::new("mutation_failed"));
+            }
             Ok(())
         }
 
@@ -985,6 +1049,54 @@ mod tests {
 
     const DIRTY: &str = "resolver #1\n  nameserver[0] : 198.18.0.2\n";
     const TS: &str = "/usr/local/bin/tailscale";
+
+    #[test]
+    fn pinned_rollback_retries_failed_cache_flush_without_rewriting_settings() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("nmd-cache-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        write_snapshot(
+            &dir,
+            r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}},"dns":{"services":[]}}"#,
+        );
+        write_fixture(
+            dir.join(PIN_FILE),
+            r#"{"snapshot":"pre-start-20261117T000000Z.json"}"#,
+        )
+        .unwrap();
+        let mut table = Table {
+            dns: "resolver #1\n  nameserver[0] : 192.0.2.53\n".into(),
+            prefs: r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}"#.into(),
+            fail_program: Some("/usr/bin/killall"),
+            ..Table::default()
+        };
+        let failed = rollback(&dir, &mut table, TS).unwrap();
+        assert_eq!(failed.result, "rollback_incomplete");
+        assert_eq!(failed.failures[0].step, "mdns_reload:failed");
+        table.fail_program = None;
+        table.mutations.clear();
+        assert_eq!(
+            rollback(&dir, &mut table, TS).unwrap().result,
+            "rollback_restored"
+        );
+        assert_eq!(
+            table.mutations,
+            [
+                vec!["/usr/bin/dscacheutil", "-flushcache"],
+                vec!["/usr/bin/killall", "-HUP", "mDNSResponder"]
+            ]
+        );
+        table.mutations.clear();
+        assert_eq!(
+            rollback(&dir, &mut table, TS).unwrap().result,
+            "rollback_restored"
+        );
+        assert!(table.mutations.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn dirty_dns_blocks_exit_node_changes_and_the_next_start() {
@@ -1012,7 +1124,7 @@ mod tests {
                     .into(),
             servers: "There aren't any DNS Servers set on Wi-Fi.\n".into(),
             mutations: Vec::new(),
-            signals: Vec::new(),
+            ..Table::default()
         };
         let report = rollback(&dir, &mut table, TS).unwrap();
         assert_eq!(report.result, "rollback_blocked_dirty_dns");
@@ -1064,7 +1176,7 @@ resolver #1\n\
             prefs: r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true,"ExitNodeAllowLANAccess":false,"RouteAll":false,"WantRunning":true}"#.into(),
             servers: "192.0.2.53\n".into(),
             mutations: Vec::new(),
-            signals: Vec::new(),
+            ..Table::default()
         };
         let report = rollback(&dir, &mut table, TS).unwrap();
         assert_eq!(report.result, "rollback_incomplete");
@@ -1130,7 +1242,7 @@ resolver #1\n\
                     .into(),
             servers: "192.0.2.54\n".into(),
             mutations: Vec::new(),
-            signals: Vec::new(),
+            ..Table::default()
         };
         let attempt = rollback_snapshot(
             &dir,
@@ -1159,7 +1271,14 @@ resolver #1\n\
         )
         .unwrap();
         assert_eq!(retry.result, "rollback_restored");
-        assert!(table.mutations.is_empty());
+        // Only finish the pending cache work, never repeat the four settings writes.
+        assert_eq!(
+            table.mutations,
+            [
+                vec!["/usr/bin/dscacheutil", "-flushcache"],
+                vec!["/usr/bin/killall", "-HUP", "mDNSResponder"]
+            ]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1218,7 +1337,7 @@ resolver #1\n\
                 prefs: r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}"#.into(),
                 servers: String::new(),
                 mutations: Vec::new(),
-                signals: Vec::new(),
+                ..Table::default()
             },
             proxy: "<dictionary> {\n SOCKSEnable : 1\n }",
             routes: String::new(),
@@ -1309,7 +1428,7 @@ resolver #1\n\
             prefs: r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}"#.into(),
             servers: String::new(),
             mutations: Vec::new(),
-            signals: Vec::new(),
+            ..Table::default()
         };
         let failed = rollback(&dir, &mut host, TS).unwrap();
         assert_eq!(failed.result, "rollback_incomplete");
@@ -1350,7 +1469,7 @@ resolver #1\n\
             prefs: r#"{"ExitNodeID":"nodekey:abc","ExitNodeIP":"100.64.0.2"}"#.into(),
             servers: "There aren't any DNS Servers set on Wi-Fi.\n".into(),
             mutations: Vec::new(),
-            signals: Vec::new(),
+            ..Table::default()
         };
         let report = rollback(&dir, &mut table, TS).unwrap();
         assert_eq!(report.result, "rollback_incomplete");
@@ -1391,7 +1510,7 @@ resolver #1\n\
                     .into(),
             servers: "".into(),
             mutations: Vec::new(),
-            signals: Vec::new(),
+            ..Table::default()
         };
         let report = rollback(&dir, &mut table, TS).unwrap();
         assert!(report

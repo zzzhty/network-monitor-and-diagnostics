@@ -1154,6 +1154,8 @@ deploy_files
         for relative in ("config.yaml", "config.yaml.previous", *(provider["path"] for provider in value["proxy-providers"].values())):
             self.assertEqual(stat.S_IMODE((config / relative).stat().st_mode), 0o600)
         self.assertEqual(events.read_text(), "daemon-reload\n")
+        override = (self.base / "systemd/10-tailscale.conf").read_text()
+        self.assertIn("ExecStopPost=/usr/bin/resolvectl flush-caches", override.splitlines())
 
     def test_rejected_runtime_never_replaces_old_config_or_emits_core_error(self):
         result, config, events = self.deploy(reject=True)
