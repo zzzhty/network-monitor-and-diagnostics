@@ -44,6 +44,8 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_nmd")
 }
 
+#[cfg(unix)]
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -51,42 +53,30 @@ fn repo_root() -> PathBuf {
         .unwrap()
 }
 
-fn python() -> Command {
-    for name in ["python3", "python"] {
-        if let Ok(output) = Command::new(name).arg("--version").output() {
-            if output.status.success() {
-                return Command::new(name);
-            }
-        }
-    }
-    panic!("python is required");
-}
-
 #[test]
-fn capabilities_stdout_matches_python() {
-    let rust = Command::new(bin())
-        .args(["machine", "capabilities"])
-        .output()
-        .unwrap();
-    assert_eq!(rust.status.code(), Some(0), "{:?}", rust.stderr);
-    assert!(rust.stderr.is_empty(), "{:?}", rust.stderr);
+fn capabilities_stdout_preserves_legacy_bytes_without_python() {
+    if !non_root() {
+        return;
+    }
+    let temp = Temp::new("empty-path");
+    let expected = match std::env::consts::OS {
+        "linux" => include_str!("../testdata/contracts/capabilities-linux.json"),
+        "macos" => include_str!("../testdata/contracts/capabilities-macos.json"),
+        "windows" => include_str!("../testdata/contracts/capabilities-windows.json"),
+        _ => include_str!("../testdata/contracts/capabilities-unsupported.json"),
+    }
+    .replace("\r\n", "\n");
+    #[cfg(windows)]
+    let expected = expected.replace('\n', "\r\n");
 
-    let program = r#"
-import json, sys
-sys.path.insert(0, sys.argv[1])
-import nmd_platform
-print(json.dumps(nmd_platform.capabilities(), ensure_ascii=False, indent=2, allow_nan=False))
-"#;
-    let py = python()
-        .arg("-c")
-        .arg(program)
-        .arg(repo_root().join("scripts"))
+    let output = Command::new(bin())
+        .args(["machine", "capabilities"])
+        .env("PATH", temp.path())
         .output()
         .unwrap();
-    assert!(py.status.success(), "{:?}", py.stderr);
-    // Unix: both sides are LF. Windows: both sides are CRLF, because this
-    // binary matches Python's text-mode print there.
-    assert_eq!(rust.stdout, py.stdout);
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    assert_eq!(output.stdout, expected.as_bytes());
 }
 
 fn non_root() -> bool {
@@ -95,23 +85,6 @@ fn non_root() -> bool {
         Ok(output) if output.status.success() => output.stdout != b"0\n",
         _ => true,
     }
-}
-
-#[test]
-fn capabilities_does_not_need_python_on_path() {
-    if !non_root() {
-        return;
-    }
-    let temp = Temp::new("empty-path");
-    let output = Command::new(bin())
-        .args(["machine", "capabilities"])
-        .env("PATH", temp.path())
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("\"component\": \"nmd-observability\""));
-    assert!(stdout.contains("\"native_desktop\": false"));
 }
 
 #[test]

@@ -1,0 +1,25 @@
+# Managed by NMD install_scope: {"root": "/opt/nmd spaces $literal%name", "scope": "system"}
+[Unit]
+Description=Network Monitor & Diagnostics (NMD)
+After=network.target
+
+[Service]
+Type=simple
+User=nmd-monitor
+Group=nmd-monitor
+ExecStart="/opt/nmd spaces $$literal%%name/nmd" monitor run --config "/etc/nmd/monitor.json" --state-dir "/var/lib/nmd-monitor"
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths="/var/lib/nmd-monitor"
+
+[Install]
+WantedBy=multi-user.target

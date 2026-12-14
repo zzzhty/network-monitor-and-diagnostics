@@ -12,5 +12,9 @@ using CPython 3.13.15, not from the Rust functions under test.
   seeded LCG iterations (discarding non-finite values). Keeping inputs as
   bits preserves negative zero and subnormals without a decimal parser.
 
+- `monitor-*.service`: exact user and system service text from
+  `install_scope._unit_text`, including space, dollar and percent escaping,
+  the system sandbox flags and the final LF.
+
 Treat the expected values as compatibility evidence; only change them
 with an intentional change to the corresponding wire contract.
