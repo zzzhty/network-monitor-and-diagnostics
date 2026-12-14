@@ -4,18 +4,32 @@
 
 **目标**　先让 Linux、macOS、Windows 的已有产品功能在没有 Python 的机器上完整运行，再等价替换仓库的测试、CI 和开发工具。产品采用 [Rust、Tauri 2、Svelte 5、TypeScript 与 SQLite](#桌面与面板目标架构)。保留平台启动脚本和已有系统工具。VPS 独立命令只核对依赖，保持原有职责。
 
-**当前检查点**　`2f4b06d` 已有 Rust 主入口、采集循环和面板。阶段 7 待实施。跟踪的 58 个 Python 文件中，21 个在 `scripts/`，35 个是 `tests/test_*.py`，另有套接字夹具和实网故障演练。还要清理 Rust 和 Shell 内嵌脚本、安装时生成的命令及服务配置。后续在这里更新已验证的范围、未覆盖项和下一步。
+**当前检查点**　阶段 7 可以开始，尚未实现。已在 `36351e5` 的 Linux 干净检出中验证 Rust 入口、4 项采集与面板集成测试、20 项套接字对照测试，并复现下表。此版本跟踪 58 个 Python 文件，其中 21 个在 `scripts/`，35 个是 `tests/test_*.py`，另有套接字夹具和实网故障演练。后续在此更新已验证范围、未覆盖项和下一步。
 
-**下一步**　先在 [采集集成测试](../apps/nmd/tests/phase3.rs) 固定下表的样本结果，再替换 [采集器](../apps/nmd/src/collect.rs) 的 `SOCKET_CODE` 和空来源目录下的 `auto_cycle` 调用。使用临时 HOME、私有 SQLite 目录和空的 `--sources-dir`，对每种配置分别执行 `monitor run --once` 和 `monitor status`。Linux 用 `strace -f -e trace=execve,execveat` 跟踪合成场景的进程树，再在没有解释器的环境复测。只记录调用次数与脱敏结果。
+### 阶段 7 执行入口
 
-| Linux 场景 | `2f4b06d` 实测 | 阶段 7 验收，均不得启动 Python |
+在 Linux 的独立源码检出根目录以普通用户执行以下命令。迁移期间 Python 仍用于旧行为对照。先确认 `version --build` 输出的提交与 `git rev-parse HEAD` 一致，避免误测旧产物或 Python 回退。
+
+```bash
+./scripts/build-nmd.sh --debug
+./nmd version --build
+git rev-parse HEAD
+(umask go-w && cd apps/nmd && cargo test --locked --test phase3)
+python3 -m unittest discover -s tests -p 'test_socket_probe.py'
+```
+
+1. 在[采集集成测试](../apps/nmd/tests/phase3.rs)覆盖下表。每个场景用独立的临时 `HOME`、`XDG_CONFIG_HOME`、`XDG_STATE_HOME` 和权限为 `0700` 的空来源目录。执行 `monitor run --once --config FILE --sources-dir DIR`，在同一环境执行 `monitor status`。读取时不传 `--state-dir`，当前该参数会转交 Python。不要使用已安装的服务或真实来源。
+2. 先处理[采集器](../apps/nmd/src/collect.rs)的 `auto_cycle`。在安全的空来源目录下消除每轮 Python 调用。用合成旧状态验证采集一轮后 SQLite 的 `auto_runtime` 为 `{}`、`auto_fault` 为 `null`，直接提前返回会留下过期状态。另测注册表存在、权限异常、符号链接和损坏数据。阶段 8 负责迁移完整策略。
+3. 再替换 `SOCKET_CODE`，依次覆盖 DNS、TCP、TLS 和下文的失败场景。用 `strace -f -e trace=execve,execveat` 跟踪合成场景，再在无解释器环境复测。逐项检查样本和进程，保留脱敏结果。通过[仓库检查](../AGENTS.md#当前验证要求)后更新检查点。
+
+| Linux 场景 | `36351e5` 实测 | 阶段 7 验收，均不得启动 Python |
 | --- | --- | --- |
 | 仅被动采集 | 1 次，来自 `auto_evaluate` | 写入本地样本，保持自动策略关闭时的状态语义 |
 | 仅增加 DNS 探针，目标 `127.0.0.1` | 2 次，另一次来自套接字探针 | 成功，计时只含 `dns` |
 | 仅增加 TCP 探针，回环端口正在监听 | 2 次 | 成功，保留解析、连接和总耗时 |
 | 仅增加 TLS 探针，回环端口返回明文 | 2 次 | 失败，错误为 `tls_error`，不泄漏对端信息 |
 
-在没有 Python 的 Linux 隔离环境中，当前 `monitor run --once` 退出 0，采集器显示 `fresh`，DNS 样本却为 `unknown / tool_missing`。验收要逐项断言结果。另一个独立缺口是 `monitor --help` 退出 127，阶段 9 需覆盖帮助、额外参数和未知命令。macOS 与 Windows 尚未执行这组无解释器验证。
+在没有 Python 的 Linux 隔离环境中，当前 `monitor run --once` 退出 0，采集器显示 `fresh`，DNS、TCP 和 TLS 样本却都为 `unknown / tool_missing`。验收要逐项断言结果。另一个独立缺口是 `monitor --help` 退出 127，阶段 9 需覆盖帮助、额外参数和未知命令。macOS 与 Windows 尚未执行这组无解释器验证。
 
 ### 产品迁移
 
