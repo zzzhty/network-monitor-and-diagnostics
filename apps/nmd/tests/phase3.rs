@@ -332,10 +332,12 @@ fn native_probes_record_loopback_results_without_a_python_interpreter() {
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
         }
     });
+    // Use the collector's default deadline. On Windows a loopback refusal
+    // can take longer than two seconds to reach the socket.
     std::fs::write(
         &cfg,
         format!(
-            r#"{{"timeout_seconds":2,"probes":[
+            r#"{{"probes":[
         {{"id":"resolve","type":"dns","target":"127.0.0.1"}},
         {{"id":"open","type":"tcp","target":"127.0.0.1:{port}"}},
         {{"id":"closed","type":"tcp","target":"127.0.0.1:{closed}"}},
