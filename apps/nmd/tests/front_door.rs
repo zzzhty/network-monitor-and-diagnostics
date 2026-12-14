@@ -45,7 +45,6 @@ fn bin() -> &'static str {
 }
 
 #[cfg(unix)]
-
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
