@@ -83,8 +83,9 @@ pub(crate) fn run(action: &str) -> i32 {
     match action {
         "no-exit" if no_exit_node(&doc) => 0,
         "no-exit" => {
-            let _ =
-                write_stderr("已选择 Tailscale exit node；请用 cutover 显式迁移后再启动分流。\n");
+            let _ = write_stderr(
+                "已选择 Tailscale exit node。请先在 Tailscale 中取消选择，再启动分流。\n",
+            );
             1
         }
         "status" => {

@@ -200,9 +200,12 @@ Linux 本机和 VPS 都可用 `nmd mihomo-update` 升级核心并随后更新地
 版本、校验和恢复边界见 [mihomo 核心更新](runbook.md#mihomo-核心更新)。
 
 使用旧单 VPS 模式时，先在 VPS 上运行完整安装，再在 Linux 本机的私有配置中填写
-`NMD_VPS_TS_IP` / `NMD_VPS_PUB`。仓库内地址均为文档占位符。旧模式可用 `nmd cutover`
-从 Tailscale exit node 迁移，用 `nmd rollback` 恢复 VPS exit node。多来源模式按当前选择验收，
-通过 selector 切换节点。端点和部署步骤见 [运维手册](runbook.md#旧-vps-端点的本机配置)。
+`NMD_VPS_TS_IP` / `NMD_VPS_PUB`。仓库内地址均为文档占位符。Linux 上的 NMD 不会设置或清除
+Tailscale exit node。启用分流前先在 Tailscale 中取消选择。端点和部署步骤见[运维手册](runbook.md#旧-vps-端点的本机配置)。
+
+多来源模式下，`nmd apply` 成功后用 `nmd source status` 核对实际节点和期望节点。
+两者一致且符合预期时，无需再切换。需要更换已部署节点时，先用 `nmd source nodes` 查看 ID，
+再按[出口通道](docs/egress-sources.md#最小操作闭环)显式选择。手动选择会暂停已启用的自动切换。
 
 
 ## 旧安装与 scope 迁移

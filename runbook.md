@@ -137,8 +137,8 @@ Ubuntu/systemd-resolved、Tailscale、VPS 与系统权限。个人安装显式�
 ### 旧 VPS 端点的本机配置
 
 本节仅适用于没有来源注册表的旧单 VPS 模式。多来源仍按当前 selector 和来源的可选
-expected_egress_ip 验收；来源模式不会读取本机旧 VPS 覆盖值，cutover/rollback 也不会
-推断多来源的 exit-node 回退。
+`expected_egress_ip` 验收。来源模式不会读取本机旧 VPS 覆盖值。Linux 上的 NMD 保留
+Tailscale 的 exit node 设置，启用分流前请在 Tailscale 中取消选择。
 
 仓库里的 SOCKS5 服务地址 `203.0.113.20` 和公网出口 `203.0.113.10` 均为文档占位符，
 不能作为部署目标。把 `examples/nmd-local.env.example` 复制到 checkout 外的私有位置，
@@ -150,7 +150,7 @@ expected_egress_ip 验收；来源模式不会读取本机旧 VPS 覆盖值，cu
 sudo 时以该私有文件为准，不能假定 sudo 保留环境变量。部署不会改写这份本机数据。`nmd onboard` 也不会写 `/etc/mihomo/nmd-local.env`。它把 Tailnet 的 IPv4 记到当前用户自己的 `nmd-local.env`（已记录的 configDir，否则 `~/.config/nmd`），端口固定 1080。在交互终端里可以不带参数运行：地址必填，端口直接回车是 1080，确认之前不下载、不写文件；直接回车、EOF 或 Ctrl-C 退出。不是交互终端时不带参数会立刻失败。脚本使用 `nmd onboard --server ADDR --port 1080` 或 `--inputs FILE`。官方 Tailscale 不在 `/usr/bin/tailscale` 或 `/usr/local/bin/tailscale` 时，命令在下载之前停止；这个仓库没有 Tailscale 安装器。mihomo 不在 `/usr/bin/mihomo` 时，它只运行现有的 `fetch-assets.sh` 把 deb 下载到 checkout，不执行 `dpkg`、`setup` 或 `apply`，也不改 DNS、路由或代理。deb 落地之后二进制仍不可执行，则不写端点文件。已有文件里的 `NMD_VPS_PUB` 若仍是文档前缀（`192.0.2.`、`198.51.100.`、`203.0.113.`），同样在下载之前停止，不改写该文件。
 
 文件只接受这两个变量的字面 IPv4 赋值（可带单/双引号）、空行和独立注释，不执行
-shell、export、变量替换或命令替换。旧 VPS 的部署、verify/cutover/rollback/test-stop
+shell、export、变量替换或命令替换。旧 VPS 的部署、`verify` 和 `test-stop`
 在地址未填写时会在 sudo、探测或系统变更之前失败。`status` 仍只读，未配置时跳过
 旧 VPS 的目标路由查询；帮助、停止和已部署服务的启停边界不因此改变。
 
@@ -177,8 +177,6 @@ Actions 日志或产物中的旧值；公开前需要单独处理这些表面。
 | `enable` / `disable` | 仅更改 mihomo 开机自启 |
 | `logs` | 旧单 VPS 模式显示最近 50 条 mihomo 日志。来源模式用 `nmd source status` 查看脱敏状态 |
 | `setup` | 无运行配置时用 checkout 里的资产安装核心和部署配置。采集单元由 `nmd monitor install` 管理 |
-| `cutover` | 检查 VPS → 清除 exit node → 应用、启动并自启 mihomo → 验证 |
-| `rollback` | 停止 mihomo 并取消自启，显式选择 VPS exit node，仍依赖 VPS |
 | `test-stop` | 临时停止 mihomo 检查 Tailscale，退出时尝试恢复原状态 |
 | `uninstall` | 卸载 monitor 及所属命令链接，保留代码/配置/历史和 mihomo/tailscaled |
 
@@ -357,8 +355,11 @@ DNS 集成或 TUN 崩溃清理。
 2. 当没有 `/etc/mihomo/config.yaml` 时，先在管理 checkout 运行 `bash ./fetch-assets.sh`，再运行
    该安装的 `nmd setup`。`setup` 在缺少 `/usr/bin/mihomo` 时安装已下载的 deb，并部署配置和 DNS。
    若系统已有配置，先确认它的归属与核心是否可执行，再使用 `nmd apply` 部署。核心缺失时须先安装核心。
-3. 确认未启用 Tailscale exit node 后，显式 `nmd start`，按需要 `nmd enable`，然后 `nmd verify`。
-   旧单 VPS 模式若需从 exit node 一次迁移到 mihomo，用 `nmd cutover`。
+3. 首次启动前，先在 Tailscale 中确认未选择 exit node。若 mihomo 尚未启动，运行 `nmd start`，
+   再用 `nmd verify` 验证。按需执行 `nmd enable` 设置开机自启。
+4. 已运行的 mihomo 在 `nmd apply` 成功后已完成部署与验证。多来源模式用 `nmd source status`
+   检查实际选择与期望是否一致。只有需要更换节点时，才对已部署的节点执行
+   `nmd source select <节点ID> --confirm`，随后用 `nmd verify` 复验。
 
 底层 `local-setup.sh deploy` 的首次安装分支会在安装系统包前创建 `.initial-deploy-pending`。
 已有该标记时，修复报错后再运行 `nmd apply`，会继续完成 DNS、服务就绪、开机自启及必要验证，

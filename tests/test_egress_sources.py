@@ -983,7 +983,7 @@ class CLITests(SourceFixture):
             result = subprocess.run(["bash", str(ROOT / "local-setup.sh"), command, "--sources-dir", str(self.directory)],
                                     env=dict(os.environ, NMD_LOCAL_ENV=str(self.base / "missing.env")), capture_output=True, text=True, encoding="utf-8", timeout=5)
             self.assertEqual(result.returncode, 2)
-            self.assertIn("多来源模式", result.stderr)
+            self.assertIn("未知命令", result.stderr)
 
 
 class InstalledCLITests(SourceFixture):

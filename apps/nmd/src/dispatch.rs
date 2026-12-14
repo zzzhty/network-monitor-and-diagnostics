@@ -94,29 +94,7 @@ pub fn route(args: &[OsString], euid: Option<u32>) -> Route {
         return Route::SourceBackend;
     }
     #[cfg(target_os = "linux")]
-    if args.len() == 1
-        && matches_any(
-            &args[0],
-            &[
-                "status",
-                "check",
-                "verify",
-                "logs",
-                "diagnostics",
-                "start",
-                "stop",
-                "restart",
-                "enable",
-                "disable",
-                "setup",
-                "cutover",
-                "rollback",
-                "test-stop",
-                "mihomo-update",
-                "geo-update",
-            ],
-        )
-    {
+    if args.len() == 1 && matches_any(&args[0], crate::linux::NETWORK_COMMANDS) {
         return Route::Network;
     }
     #[cfg(target_os = "linux")]

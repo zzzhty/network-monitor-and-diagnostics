@@ -54,7 +54,7 @@
 | `nmd onboard` | C，用户自己的端点文件或 `daemon.json`；失败不写 | 无参数或 `--interactive` 只在交互终端逐项询问，确认前不下载、不写。Linux：Tailscale 缺失则停。mihomo 缺失时只下载 `fetch-assets.sh` 的 deb，不 dpkg、不 setup、不 apply、不改 DNS。macOS：不下载 Tailscale；mihomo 只在用户可写目录放入单独固定版本的官方 Darwin 二进制；已有版本不兼容则停止。不加载守护，不把 `on_boot` 改成 true，不接管 | 不要 sudo。非终端请用 `--server`/`--inputs`。Windows 直接拒绝。占位地址不写 |
 | `nmd apply` / 顶层 `nmd refresh` | C/N，先记录待应用，成功后记录已应用版本 | Linux 用现有核心部署配置并验证。macOS 已安装常驻守护时，准备和预检通过后重载 root 管理器，可能回退正在进行的接管。开机策略与失败处理见 [macOS 说明](macos.md#6-记录版本) | Linux 系统权限；首次部署见 [运维手册](../runbook.md#首次部署与续接)。macOS 未安装守护时仅记录版本 |
 | 顶层 `start/stop/restart/enable/disable` | N，mihomo 生命周期 | 不等于 monitor 服务；启停可影响流量 | root；stop 保留 Tailscale |
-| `nmd cutover/rollback/test-stop` | N/B，旧模式切换或停机演练 | 真实 exit node/服务影响；test-stop 尽力恢复但恢复可能失败 | root；有来源注册表时 cutover/rollback 拒绝 |
+| `nmd test-stop` | N/B，临时停机演练 | 停止 mihomo 后检查 Tailscale，退出时尝试恢复原运行状态，恢复可能失败 | root，已选择 exit node 时拒绝 |
 
 源码边界：[manager.py](../scripts/manager.py)、[local-setup.sh](../local-setup.sh)、
 [egress_sources.py](../scripts/egress_sources.py)、[observability.py](../scripts/observability.py)。
@@ -199,7 +199,7 @@ macOS 的诊断命令包括 `nmd monitor config-check`、`run`、`status`、`nmd
 | 代码更新后异常 | 无自动代码回滚；人工 Git 处理前保存改动和明确版本。回退代码不回退已部署网络配置；P02 索引可残留，旧读取器兼容 |
 | 卸载 monitor/desktop | 保留已有代码、配置、历史；只删除所属单元/链接或桌面产物，不撤销网络部署 |
 
-旧单 VPS 模式的 cutover/rollback、test-stop、vps-setup.sh 和 live_proxy_failure.py
+`nmd test-stop`、`vps-setup.sh` 和 `live_proxy_failure.py`
 需要真实主机条件与独立授权，不能作为普通文档检查执行。远程操作应先有备用连接。
 恢复验收依据应是实际状态、出口与所需探测结果，不仅是命令退出 0。
 

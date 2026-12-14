@@ -1,8 +1,7 @@
 //! Phase 2 read-only commands against the Python manager.
 //!
 //! Exact argv matches Python's stdout, stderr, and exit code. Commands whose
-//! JSON includes `time.time()` are compared by shape. Extra arguments still
-//! exec Python.
+//! JSON includes `time.time()` are compared by shape. Linux handles errors natively.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -328,6 +327,20 @@ assert obj["generated_at"] + 5 >= last
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retired_exit_node_commands_are_unknown_before_manager_access() {
+    let empty = Temp::new("empty-path");
+    for command in ["cutover", "rollback"] {
+        for args in [vec![command], vec![command, "--help"]] {
+            let output = run_bin(&args, &[("PATH", empty.path())]);
+            assert_eq!(output.code, 2, "{args:?} {}", lossy(&output.stderr));
+            assert!(output.stdout.is_empty());
+            assert!(lossy(&output.stderr).contains("未知命令"));
+        }
+    }
 }
 
 #[test]

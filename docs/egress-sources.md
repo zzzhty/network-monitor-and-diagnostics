@@ -343,8 +343,8 @@ provider health check/delay 即使以后单独启用，也只能表示其测试�
   提供 exit-node 能力并人工操作。
 - 订阅来源：没有对应的 Tailscale exit-node 回退。手动选择已部署的其他来源，或由自动
   切换在候选之间接管，再验证；不将健康检查或其他来源 IP 视为该订阅的业务可用证明。
-- 没有来源注册表：兼容原有单 VPS 配置、NMD_VPS_PUB、cutover/rollback 和 DERP 降级说明。
-  一旦存在注册表，旧的固定 VPS cutover/rollback 拒绝执行，避免恢复错误的 exit node。
+- 没有来源注册表时，仍使用单 VPS 配置、`NMD_VPS_PUB` 和 DERP 降级检查。
+  无论是否有来源注册表，Linux 上的 NMD 都不会设置或清除 Tailscale exit node。
 
 GUI `/api/sources` 复用同一后端（GET，含所属用户可读名称，仅回环）。固定 POST 路由为：
 

@@ -55,7 +55,7 @@ Linux 隔离验证中，四种场景均未启动 Python，样本符合上表预�
 | 7 采集 | `collect.rs`、`runner.rs` 和 `bridge.rs`。原生实现 DNS、TCP、TLS，空来源目录不启动策略桥接。HTTP 保留 curl。 | 用 [套接字用例](../tests/test_socket_probe.py) 核对单次解析、IPv6/IPv4 回退、总超时、阻塞解析回收、SNI、证书验证、累计计时、停止和脱敏。已有注册表仍能启用自动策略，损坏或不可信的文件不会被当作空注册表。 |
 | 8 出口管理 | 将 `egress_sources.py`、`egress_bench.py`、`egress_diagnose.py` 和 PyYAML 的受限导入迁入 Rust。CLI、面板、采集器和部署渲染共用同一实现。 | 合成控制器覆盖导入、刷新、选择、测速、诊断、自动切换与恢复。核对旧策略迁移、写锁、并发选择、期望出口 IP、失败分类、事件保留和凭据脱敏。覆盖启用策略的真实执行分支，不能靠返回空结果通过。 |
 | 9 公共入口与发布 | 覆盖 `dispatch.rs` 的委托命令、帮助和错误路径、桌面管理、`checkout.rs` 对 `manager.py` 的定位依赖、`lifecycle.rs` 的 Python 编译检查与 `scope_install.rs` 的错误解释。让安装与更新取得可验证、与版本匹配的二进制。 | 空白安装、旧版升级、异常中断、卸载和回退都可复现。保留 CLI 参数、退出码、JSON、PID、权限及私有状态。缺失、过期或不可信的产物须明确失败并提供恢复办法。禁止 root 执行用户检出产物。 |
-| 10 Linux | 替换 `install.sh`、`local-setup.sh` 内嵌 Python、`check-tailscale-dns.py`、面板提权和 systemd 管理路径。覆盖个人和系统安装。 | 隔离演练旧 Python 单元升级、重启、回退和历史续写。用替身验证部署、验收失败、旧 VPS 回退与多来源限制。更新代码不应用网络。真实网关验收按[运维手册](../runbook.md)单独执行。 |
+| 10 Linux | 替换 `install.sh`、`local-setup.sh` 内嵌 Python、`check-tailscale-dns.py`、面板提权和 systemd 管理路径。覆盖个人和系统安装。 | 隔离演练旧 Python 单元升级、重启、回退和历史续写。用替身验证部署、验收失败、已选择 exit node 时拒绝启动及多来源切换。更新代码不应用网络。真实网关验收按[运维手册](../runbook.md)单独执行。 |
 | 11 Windows | 迁移 `install.ps1`、`nmd.ps1`、已安装的 `nmd-entry.ps1` 和计划任务，去掉解释器发现与绑定。 | 在 Windows 上验证首次安装、含空格和非 ASCII 的路径、任务启动与登录触发、失败回退、卸载和 ACL。保留 Smart App Control、重解析点和不安全启动路径的防护。 |
 | 12 macOS | 迁移引导、只读采集、预检、地理数据、出口读写、守护安装、特权重入、前台接管与独立回退。清除旧 plist 和 IPC 对 Python 的依赖。 | 默认构建仍不切网。验证受信安装、旧收据、开机就绪、睡醒、异常退出、同秒回退及失败后禁止再次接管。按[实机验收](macos-mihomo-tailscale.md#rust-隔离验收)执行。遵守阶段 5 的至少一个发布周期回退要求，证据不足时保留原恢复工具并标明未完成。 |
 

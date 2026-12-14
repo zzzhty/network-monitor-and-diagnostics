@@ -14,6 +14,24 @@ use std::{
 };
 use usage::usage;
 
+/// Top-level network commands accepted by both dispatch and argument validation.
+pub(super) const NETWORK_COMMANDS: &[&str] = &[
+    "status",
+    "check",
+    "verify",
+    "logs",
+    "diagnostics",
+    "start",
+    "stop",
+    "restart",
+    "enable",
+    "disable",
+    "setup",
+    "test-stop",
+    "mihomo-update",
+    "geo-update",
+];
+
 fn invalid(topic: &str, reason: &str) -> i32 {
     let text = usage(topic).unwrap_or("");
     let synopsis = text.split("\n\n").next().unwrap_or("");
@@ -172,13 +190,10 @@ pub(super) fn other(root: &Path, args: &[OsString]) -> i32 {
                 .into(),
         )),
         ("daemon", _) => Err(Fail::Message(DAEMON.into())),
-        (
-            "version" | "install-cli" | "install" | "uninstall" | "apply" | "refresh" | "status"
-            | "check" | "verify" | "logs" | "diagnostics" | "start" | "stop" | "restart" | "enable"
-            | "disable" | "setup" | "cutover" | "rollback" | "test-stop" | "mihomo-update"
-            | "geo-update",
-            _,
-        ) => Err(Fail::Message(UNSUPPORTED.into())),
+        ("version" | "install-cli" | "install" | "uninstall" | "apply" | "refresh", _) => {
+            Err(Fail::Message(UNSUPPORTED.into()))
+        }
+        _ if NETWORK_COMMANDS.contains(&cmd) => Err(Fail::Message(UNSUPPORTED.into())),
         _ => {
             eprintln!("未知命令: {cmd}");
             return 2;

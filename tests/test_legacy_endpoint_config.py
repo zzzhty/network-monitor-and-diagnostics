@@ -29,11 +29,20 @@ class LegacyEndpointConfigTests(unittest.TestCase):
                               encoding="utf-8", timeout=5)
 
     def test_unconfigured_commands_stop_before_privilege_probe_or_write(self):
-        for command in ("verify", "setup", "apply", "deploy", "cutover", "rollback", "test-stop"):
+        for command in ("verify", "setup", "apply", "deploy", "test-stop"):
             with self.subTest(command=command):
                 result = self.shell("main " + command)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("NMD_VPS_TS_IP", result.stderr)
+                self.assertNotIn("UNEXPECTED_SIDE_EFFECT", result.stderr)
+
+    def test_retired_exit_node_commands_never_request_privilege(self):
+        for command in ("cutover", "rollback"):
+            with self.subTest(command=command):
+                result = self.shell("require_root() { exit 99; }; main " + command,
+                                    NMD_VPS_TS_IP="100.64.0.2", NMD_VPS_PUB="198.18.0.2")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("未知命令", result.stderr)
                 self.assertNotIn("UNEXPECTED_SIDE_EFFECT", result.stderr)
 
     def test_help_and_source_mode_do_not_require_a_legacy_endpoint(self):

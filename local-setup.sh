@@ -52,7 +52,6 @@ source_backend() (
   exec python3 "$SETUP_DIR/scripts/egress_sources.py" "$@" --sources-dir "$NMD_SOURCES_DIR"
 )
 VPS_TS_DEFAULT=203.0.113.20
-VPS_PORT=1080
 # 仓库保持脱敏：203.0.113.10 是 RFC 5737 文档占位端点。真实 VPS 公网出口经
 # NMD_LOCAL_ENV（默认 /etc/mihomo/nmd-local.env）的 NMD_VPS_TS_IP / NMD_VPS_PUB
 # 注入。仓库里的服务地址同样只是文档占位，不能用来探测或部署。
@@ -113,7 +112,7 @@ usage() {
   diagnostics  可选设备探测；通过 NMD_TAILNET_HOST / NMD_LAN_HOST 配置目标
   环境变量: NMD_VPS_TS_IP / NMD_VPS_PUB 配置旧 VPS 地址及期望出口（默认读 /etc/mihomo/nmd-local.env）
   logs         查看最近 50 条 mihomo 日志
-  start        启动已部署配置，不改开机自启或 Tailscale 偏好
+  start        启动已部署配置。请先在 Tailscale 中取消选择 exit node，不改开机自启
   stop         停止 mihomo、清 DNS 缓存；保留 Tailscale 和直连网络
   restart      校验已部署配置并重启
   enable       开机自启（不立即启动）
@@ -122,8 +121,6 @@ usage() {
   apply        部署当前配置和 DNS，并把 checkout 里的地理数据装进 /etc/mihomo。不更换已有的 /usr/bin/mihomo。保持原来的启停状态
   mihomo-update  只升级本机 /usr/bin/mihomo。核对 SHA-256 通过后才停服务、更换、再启动，然后自动执行 geo-update。不改配置
   geo-update   只核对并升级 geoip.metadb 与 GeoSite.dat。不更换 mihomo。也可以单独运行
-  cutover      检查 VPS 后关闭 exit node，应用并启动分流、设为自启
-  rollback     停止分流并取消自启，显式恢复 VPS exit node（仍依赖 VPS）
   test-stop    临时停机验证 Tailscale 连通性，结束时恢复原来的启停状态
 nmd update 只快进代码，不在本脚本里。apply 不升级已有核心。
 mihomo-update 核对并更换核心后自动执行 geo-update。单独更新地理数据用 geo-update。
@@ -262,7 +259,7 @@ ensure_no_exit_node() {
 import json,sys
 p=json.load(sys.stdin)
 if p.get("ExitNodeID") or p.get("ExitNodeIP"):
-    sys.exit("已选择 Tailscale exit node；请用 cutover 显式迁移后再启动分流。")'
+    sys.exit("已选择 Tailscale exit node。请先在 Tailscale 中取消选择，再启动分流。")'
 }
 
 wait_running() {
@@ -732,12 +729,8 @@ main() {
     if [[ $# != 3 || $2 != --sources-dir || $3 != /* ]]; then usage >&2; return 2; fi
     NMD_SOURCES_DIR=$3
   fi
-  if source_mode && [[ $cmd == cutover || $cmd == rollback ]]; then
-    echo '多来源模式不推断 exit node 回退；请查看 nmd source status，显式选择来源。旧 VPS cutover/rollback 仅适用于旧配置。' >&2
-    return 2
-  fi
   case $cmd in
-    verify|setup|apply|deploy|cutover|rollback|test-stop)
+    verify|setup|apply|deploy|test-stop)
       require_legacy_endpoint || return $? ;;
   esac
   case $cmd in
@@ -753,13 +746,13 @@ main() {
         journalctl -u mihomo -n 50 --no-pager
       fi
       return ;;
-    start|stop|restart|enable|disable|setup|apply|deploy|cutover|rollback|test-stop|mihomo-update|geo-update) ;;
+    start|stop|restart|enable|disable|setup|apply|deploy|test-stop|mihomo-update|geo-update) ;;
     *) echo "未知命令: $cmd" >&2; usage >&2; return 2 ;;
   esac
   if (( $# > 1 )); then require_root "$cmd" --sources-dir "$NMD_SOURCES_DIR"; else require_root "$cmd"; fi
   if [[ $OSTYPE == linux* && $EUID == 0 ]]; then
     case $cmd in
-      setup|apply|deploy|cutover|start|restart|test-stop)
+      setup|apply|deploy|start|restart|test-stop)
         native_backend >/dev/null || { echo '需要管理员部署 /usr/local/libexec/nmd，未开始操作。' >&2; return 1; } ;;
     esac
   fi
@@ -783,7 +776,7 @@ main() {
       check_source
       deploy_files
       activate_dns
-      echo '安装完成；使用 cutover 检查 VPS 并启动分流。'
+      echo '配置已部署。确认未选择 Tailscale exit node 后，运行 nmd start 启动分流，再运行 nmd verify 验证。需要开机自启时运行 nmd enable。'
       ;;
     mihomo-update)
       update_mihomo_binary
@@ -798,23 +791,6 @@ main() {
       else
         deploy_initial
       fi
-      ;;
-    cutover)
-      check_source
-      curl --noproxy '' --proxy "socks5h://$VPS_TS_IP:$VPS_PORT" \
-        --connect-timeout 4 --max-time 15 -fsS \
-        https://www.cloudflare.com/cdn-cgi/trace | grep -q "^ip=${VPS_PUB//./\\.}$"
-      tailscale set --exit-node= --accept-dns=true
-      apply_config
-      start_service
-      systemctl enable mihomo
-      verify
-      ;;
-    rollback)
-      stop_service
-      systemctl disable mihomo
-      tailscale set --accept-dns=true --exit-node="$VPS_TS_IP"
-      echo '已选择 VPS exit node；此模式仍依赖 VPS，不属于故障直连。'
       ;;
     test-stop) test_stop ;;
   esac

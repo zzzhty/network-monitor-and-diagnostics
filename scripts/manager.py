@@ -33,8 +33,8 @@ REPOSITORY = "https://github.com/zzzhty/network-monitor-and-diagnostics.git"
 ASSETS = ("mihomo.deb", "geoip.metadb", "GeoSite.dat")
 PKEXEC = Path("/usr/bin/pkexec")
 SERVICE_COMMANDS = {"status", "check", "verify", "logs", "start", "stop",
-                    "diagnostics", "restart", "enable", "disable", "setup", "cutover",
-                    "rollback", "test-stop", "mihomo-update", "geo-update"}
+                    "diagnostics", "restart", "enable", "disable", "setup",
+                    "test-stop", "mihomo-update", "geo-update"}
 MUTATING_COMMANDS = SERVICE_COMMANDS - {"status", "check", "verify", "logs", "diagnostics"}
 
 
