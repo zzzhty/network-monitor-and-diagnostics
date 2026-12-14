@@ -82,12 +82,27 @@ nmd_acceptable_front_door() {
   return 0
 }
 
-# Print the first acceptable binary, or nothing when Python must run.
-# uid 0 and an unknown uid stay on Python. Ownership is not checked here:
-# a developer's cargo product is user-owned, and a system install rejects
-# that file before the service user can reach this script.
+# The system collector runs as nmd-monitor in a root-owned checkout.
+# GNU stat without -L rejects a symlink at any step, including .git.
+nmd_trusted_system_checkout() {
+  local dir info owner mode kind
+  for dir in / /opt /opt/nmd /opt/nmd/.git; do
+    info=$(LC_ALL=C stat -c '%u %a %F' "$dir" 2>/dev/null) || return 1
+    read -r owner mode kind <<< "$info"
+    [ "$owner" = 0 ] && [ "$kind" = directory ] || return 1
+    if nmd_mode_is_shared_writable "$mode"; then
+      return 1
+    fi
+  done
+}
+
 nmd_checkout_revision() {
-  git -C "$1" rev-parse --verify HEAD 2>/dev/null
+  if [[ $OSTYPE == linux* && $1 == /opt/nmd ]]; then
+    nmd_trusted_system_checkout || return 1
+    git -c safe.directory=/opt/nmd -C /opt/nmd rev-parse --verify HEAD 2>/dev/null
+  else
+    git -C "$1" rev-parse --verify HEAD 2>/dev/null
+  fi
 }
 
 nmd_binary_matches_revision() {
@@ -141,7 +156,7 @@ nmd_may_exec_checkout_binary() {
 }
 
 nmd_main() {
-  local entry root uid choice revision
+  local entry root uid choice revision=
   entry=${_NMD_BASH_SOURCE}
   root=$(nmd_resolve_dir "$entry" || true)
   # Absolute id, so a PATH entry named id cannot pretend this process is root
@@ -157,8 +172,16 @@ nmd_main() {
   if nmd_may_exec_checkout_binary "$root" "$uid" "$choice"; then
     exec "$choice" "$@"
   fi
-  if [ -n "$root" ] && [ -n "$uid" ] && [ "$uid" != "0" ]     && [ -n "$(nmd_choose_front_door "$root" "$uid")" ]; then
-    printf '%s\n' 'NMD: Rust 构建产物与当前检出版本不匹配；回退到 Python。请重新构建 Rust。' >&2
+  if [ -n "$root" ] && [ -n "$uid" ] && [ "$uid" != "0" ]; then
+    if [ -n "$(nmd_choose_front_door "$root" "$uid")" ]; then
+      if [ -z "$revision" ]; then
+        printf '%s\n' 'NMD: 无法读取 Git HEAD，回退到 Python。请检查检出目录的属主和读取权限。' >&2
+      else
+        printf '%s\n' 'NMD: Rust 构建产物与当前检出版本不匹配；回退到 Python。请重新构建 Rust。' >&2
+      fi
+    elif [[ $OSTYPE == linux* ]] && [[ -f "$root/apps/nmd/target/release/nmd" || -f "$root/apps/nmd/target/debug/nmd" ]]; then
+      printf '%s\n' 'NMD: Rust 产物的类型或权限不安全，回退到 Python。请在该检出中运行 ./scripts/build-nmd.sh 重新构建。' >&2
+    fi
   fi
   exec python3 -c 'import os, sys
 script = os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])), "scripts", "manager.py")

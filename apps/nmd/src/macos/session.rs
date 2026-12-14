@@ -587,6 +587,7 @@ fn write_private(state: &Path, path: &Path, text: &str, replace: bool) -> std::i
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macos::write_fixture;
     use std::cell::Cell;
     use std::os::unix::fs::{symlink, DirBuilderExt};
     use std::path::PathBuf;
@@ -613,7 +614,7 @@ mod tests {
         }
 
         fn seed(&self, phase: &str, result: &str, deadline: i64) {
-            fs::write(
+            write_fixture(
                 self.file(),
                 format!(r#"{{"schema_version":1,"label":"io.github.zzzhty.nmd-daemon","boot_id":"old-boot","phase":"{phase}","result":"{result}","rollback_deadline_unix":{deadline},"tailnet_interface":"utun9","snapshot_name":"pre-start-20261213T000001Z.json"}}"#),
             )
@@ -718,7 +719,7 @@ mod tests {
         let doc = fs::read_to_string(state.file())
             .unwrap()
             .replace("pre-start-20261213T000001Z.json", "../not-a-snapshot");
-        fs::write(state.file(), doc).unwrap();
+        write_fixture(state.file(), doc).unwrap();
         assert_eq!(
             state.recover(0, |_| panic!("must not restore a different snapshot")),
             Err("daemon_session_snapshot_untrusted")
@@ -738,7 +739,7 @@ mod tests {
 
         use crate::jsonutil::parse_json;
         let pending = r#"{"schema_version":1,"label":"io.github.zzzhty.nmd-daemon","phase":"needs_rollback","result":"wake_restore","boot_id":11,"snapshot_name":"pre-start-20261213T000001Z.json"}"#;
-        fs::write(state.file(), pending).unwrap();
+        write_fixture(state.file(), pending).unwrap();
         assert_eq!(claim_boot(&state.0, uid, Some(12), true), Ok(false));
         let restored = state.recover(0, |_| "rollback_restored".into()).unwrap();
         assert_eq!(restored.phase, PHASE_ROLLED_BACK);
@@ -754,7 +755,7 @@ mod tests {
         let state = Fixture::new();
         let no_restore = |_: &str| panic!("no valid rollback evidence");
         assert_eq!(state.recover(0, no_restore).unwrap().phase, PHASE_DIRECT);
-        fs::write(state.file(), br#"{"phase":"unexpected"}"#).unwrap();
+        write_fixture(state.file(), br#"{"phase":"unexpected"}"#).unwrap();
         assert_eq!(state.recover(0, no_restore), Err("daemon_session_invalid"));
         fs::remove_file(state.file()).unwrap();
         symlink("missing", state.file()).unwrap();

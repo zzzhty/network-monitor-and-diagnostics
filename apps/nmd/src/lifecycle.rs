@@ -1129,7 +1129,8 @@ mod tests {
                 std::process::id(),
                 SEQ.fetch_add(1, Ordering::Relaxed)
             ));
-            fs::create_dir_all(&path).unwrap();
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             let path = path.canonicalize().unwrap_or(path);
             Self(path)
         }

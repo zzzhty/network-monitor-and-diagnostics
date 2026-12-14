@@ -61,3 +61,17 @@ pub fn try_execute(args: &[std::ffi::OsString]) -> Option<i32> {
         None
     }
 }
+
+// Trusted fixtures must be private even when the developer builds with umask 0002.
+#[cfg(all(test, unix))]
+fn write_fixture(path: impl AsRef<std::path::Path>, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(data.as_ref())
+}

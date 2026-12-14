@@ -936,6 +936,7 @@ pub(super) fn rollback_snapshot(
 mod tests {
     use super::*;
     use crate::macos::phase::{Supervisor, PHASE_ACTIVE, PHASE_NEEDS_ROLLBACK};
+    use crate::macos::write_fixture;
 
     struct Table {
         clock: f64,
@@ -979,7 +980,7 @@ mod tests {
     }
 
     fn write_snapshot(state: &Path, body: &str) {
-        fs::write(state.join("pre-start-20261117T000000Z.json"), body).unwrap();
+        write_fixture(state.join("pre-start-20261117T000000Z.json"), body).unwrap();
     }
 
     const DIRTY: &str = "resolver #1\n  nameserver[0] : 198.18.0.2\n";
@@ -1115,8 +1116,8 @@ resolver #1\n\
             r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"100.64.0.2","CorpDNS":false,"ExitNodeAllowLANAccess":true}},"dns":{"status":"observed","scope_classification":"section_and_flag","services":[{"service":"Wi-Fi","dnsservers":["192.0.2.53"]}],"resolvers":[{"scope":"global","nameservers":["192.0.2.53"]}]}}"#,
         );
         // A different, newer snapshot and even a valid global pin cannot override a session pin.
-        fs::write(dir.join("pre-start-20261213T000000Z.json"), "{}").unwrap();
-        fs::write(
+        write_fixture(dir.join("pre-start-20261213T000000Z.json"), "{}").unwrap();
+        write_fixture(
             dir.join(PIN_FILE),
             r#"{"snapshot":"pre-start-20261213T000000Z.json"}"#,
         )

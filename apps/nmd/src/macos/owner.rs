@@ -117,6 +117,7 @@ pub(super) fn stop_owned_mihomo(state: &Path, host: &mut dyn Host) -> &'static s
 mod tests {
     use super::super::trust::TakeoverError;
     use super::*;
+    use crate::macos::write_fixture;
 
     #[test]
     fn owned_mihomo_requires_root_uid_full_command_and_start_time() {
@@ -172,7 +173,7 @@ mod tests {
             ("lstart", Json::String(old_stamp.into())),
             ("args", Json::String(command.clone())),
         ]);
-        fs::write(
+        write_fixture(
             dir.join("owned-mihomo.json"),
             crate::jsonutil::dumps(&owner, None).unwrap(),
         )
@@ -213,7 +214,7 @@ mod tests {
             ("launcher_args".into(), Json::String(launcher.clone())),
             ("watch_ticket".into(), Json::String(ticket.into())),
         ]);
-        fs::write(
+        write_fixture(
             dir.join("owned-mihomo.json"),
             crate::jsonutil::dumps(&Json::Object(pairs), None).unwrap(),
         )

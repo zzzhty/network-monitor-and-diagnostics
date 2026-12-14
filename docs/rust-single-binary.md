@@ -6,6 +6,12 @@
 
 ## 当前运行形态
 
+Linux 在目标检出根目录运行 `./scripts/build-nmd.sh` 构建 release，加 `--debug` 构建 debug。
+脚本只在构建进程中收紧组和其他人的写权限，保留调用者更严格的权限掩码。它在临时目录里重新编译，校验权限和构建提交后原子替换目标文件。构建或校验失败时保留原产物。
+直接运行 Cargo 会继承当前 umask，也可能复用已有产物。若出现组可写的产物，请用脚本重新构建对应版本。不要直接给来源不明的文件改权限。
+
+系统采集器以 `nmd-monitor` 身份读取 root 拥有的 `/opt/nmd`。Linux 入口确认 `/`、`/opt`、`/opt/nmd` 和 `/opt/nmd/.git` 都是 root 拥有、组和其他人不可写的真实目录后，仅在本次读取 HEAD 时向 Git 传入 `-c safe.directory=/opt/nmd`。个人检出沿用 Git 默认的属主检查。无法读取 HEAD 时，入口不会选择 Rust 产物，也不会修改全局 Git 配置。
+
 源码树里的 Unix `nmd` 仍是 Bash 入口，不是业务逻辑。默认路径是一行 `exec`：调用者不是 root，且解析后的检出里有一份普通文件、可执行、不是符号链接、组和其他人不可写，路径又正好是 `apps/nmd/target/release/nmd`、同目录的 `nmd.exe`，或 `debug` 下同样两个名字，且其构建提交匹配当前检出时，执行那份产物。`release` 比 `debug` 优先，无后缀的 `nmd` 比 `nmd.exe` 优先。euid 0、`/usr/bin/id -u` 失败、符号链接、组可写、他人可写，或任何其它路径，都不执行检出产物，改为原来的 `python3 -c` 小程序：`realpath` 入口后再 `os.execv(sys.executable, …)` 换成 `scripts/manager.py`。第二次 exec 用解释器自己的 `sys.executable`，这样 uv 的两跳符号链接后面仍是真正的解释器。标准输入、输出、环境和调用参数原样交给 Python。进程被替换，所以委托之后调用方看到的 pid 就是最后那个 Python。`exec` 前会再用 `/usr/bin/id -u` 判断一次，不用 `PATH` 里的 `id`。
 
 `sudo nmd …` 的 euid 是 0。shell 不执行 `apps/nmd/target/{debug,release}/nmd`，因此也不会以 root 执行用户拥有、组可写、他人可写或符号链接的检出二进制。非 root 仍执行自己构建的、模式合格的那四个文件。系统安装对这四个路径的 root 属主、父目录可写性和符号链接检查仍在 `scripts/install_scope.py` 与 `apps/nmd/src/scope_install.rs`，本阶段不放宽。

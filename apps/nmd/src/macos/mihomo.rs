@@ -372,6 +372,7 @@ pub(super) fn exec_child(state: &Path, ticket: &str, binary: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macos::write_fixture;
 
     struct State(PathBuf);
     impl State {
@@ -387,7 +388,7 @@ mod tests {
                 .create(root.join("geodata"))
                 .unwrap();
             for name in ASSETS {
-                fs::write(root.join("geodata").join(name), b"offline fixture").unwrap();
+                write_fixture(root.join("geodata").join(name), b"offline fixture").unwrap();
             }
             Self(root)
         }

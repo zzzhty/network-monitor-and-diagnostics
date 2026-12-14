@@ -99,6 +99,22 @@ gh api repos/zzzhty/network-monitor-and-diagnostics/contents/install.sh --jq .co
 它们不改变已记录的配置与状态路径。系统安装不接受自定义代码或命令目录。
 运行 `./install.sh --help` 查看选项。已有安装不会被普通初始化调用自动拉取更新。
 
+### Linux 可选 Rust CLI
+
+个人安装可在安装目录内构建。需要 Rust 工具链和 C 编译器。开发仓库与安装目录各自选择产物。
+
+```bash
+cd ~/.nmd                      # 自定义安装请换成实际路径
+./scripts/build-nmd.sh
+./nmd version --build          # 应显示 NMD_BUILD_REVISION=<当前提交>;
+```
+
+`install.sh` 和 `nmd update` 不编译 Rust。更新到新提交后需重新构建。若输出
+`NMD_BUILD_REVISION=python;`，请检查入口提示。构建脚本可避免默认 `umask 0002`
+产生组可写的二进制。旧版 Python 服务单元需用 `nmd monitor install` 更新，
+已运行的采集器需另行执行 `nmd monitor restart`。部分功能仍需要 Python。
+详见 [Rust 入口与权限](docs/rust-single-binary.md#当前运行形态)。
+
 ## 日常使用
 
 以下以个人安装为例。系统安装的管理操作用 `sudo /opt/nmd/nmd ...`，由 root 管理代码

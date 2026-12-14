@@ -173,6 +173,9 @@ class ShimPolicyTests(unittest.TestCase):
             env["NMD_TEST_CAPTURE"] = str(capture)
             result = _run([str(script), "macos", "rollback"], env=env, cwd=base)
             self.assertEqual(result.returncode, 9, result.stderr)
+            if sys.platform.startswith("linux") and os.geteuid() != 0:
+                self.assertIn("scripts/build-nmd.sh", result.stderr)
+                self.assertEqual(stat.S_IMODE(binary.stat().st_mode), 0o777)
             parts = _fields(capture)
             self.assertEqual(parts[0], "-c")
             self.assertIn("os.execv(sys.executable", parts[1])
@@ -220,6 +223,72 @@ class ShimPolicyTests(unittest.TestCase):
             result = _run([str(entry), "machine", "capabilities"], env=env)
             self.assertEqual(result.returncode, 47, result.stderr)
             self.assertIn("重新构建 Rust", result.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux checkout build")
+    def test_rebuild_replaces_shared_binary_and_keeps_stricter_umask(self):
+        self.assert_non_root()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry = _write(root / "nmd", NMD.read_text())
+            build = _write(root / "scripts/build-nmd.sh", (ROOT / "scripts/build-nmd.sh").read_text())
+            marker = _init_revision(root)
+            binary = _write(root / "apps/nmd/target/release/nmd", "old", 0o775)
+            original = root / "old-inode"
+            os.link(binary, original)
+            # Simulate the linker's creation mode, including the inherited umask.
+            cargo = _write(root / "bin/cargo", """#!/bin/bash
+set -eu
+while [[ $1 != --target-dir ]]; do shift; done
+mkdir -p "$2/release"
+cp "$CANDIDATE" "$2/release/nmd"
+""")
+            candidate = _write(root / "candidate", f"#!/bin/sh\n# {marker}\necho rebuilt\n", 0o777)
+            env = dict(os.environ, PATH=str(cargo.parent) + os.pathsep + os.environ["PATH"],
+                       CANDIDATE=str(candidate))
+            for mask, expected in [(0o002, 0o755), (0o077, 0o700)]:
+                result = _run([str(build)], cwd=root, env=env, umask=mask)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(stat.S_IMODE(binary.stat().st_mode), expected)
+                self.assertEqual(_run([str(entry), "version", "--build"]).stdout, "rebuilt\n")
+            self.assertEqual(original.read_text(), "old")
+            self.assertEqual(stat.S_IMODE(original.stat().st_mode), 0o775)
+            candidate.write_text("#!/bin/sh\necho stale\n")
+            result = _run([str(build)], cwd=root, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(_run([str(entry), "version", "--build"]).stdout, "rebuilt\n")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux system install")
+    def test_system_revision_is_scoped_to_the_trusted_install(self):
+        # Substitute only the root-owned directories. Git still checks ownership,
+        # parses the scoped exception and resolves the actual repository HEAD.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            marker = _init_revision(root)
+            script = r'''
+                source "$1"
+                fixture=$2 unsafe=$3
+                export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+                stat() {
+                    case "${!#}" in
+                        "$unsafe") echo '0 775 directory' ;;
+                        *) echo '0 755 directory' ;;
+                    esac
+                }
+                git() {
+                    local args=() arg
+                    for arg in "$@"; do args+=("${arg//\/opt\/nmd/$fixture}"); done
+                    GIT_TEST_ASSUME_DIFFERENT_OWNER=1 command git "${args[@]}"
+                }
+                nmd_checkout_revision "$4"
+            '''
+            result = _bash(script, str(NMD), str(root), "", "/opt/nmd")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(f"NMD_BUILD_REVISION={result.stdout.strip()};", marker)
+            for unsafe, path in [("/opt/nmd/.git", "/opt/nmd"), ("", str(root))]:
+                with self.subTest(unsafe=unsafe, path=path):
+                    result = _bash(script, str(NMD), str(root), unsafe, path)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(result.stdout)
 
     def test_built_front_door_answers_capabilities_without_python(self):
         if hasattr(os, "geteuid") and os.geteuid() == 0:

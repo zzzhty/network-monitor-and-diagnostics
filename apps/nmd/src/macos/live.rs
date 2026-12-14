@@ -433,22 +433,27 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macos::write_fixture;
 
     const TS: &str = "/usr/local/bin/tailscale";
 
     #[test]
     fn resident_requires_its_own_trusted_marker_and_preserves_explicit_timers() {
         let directory = std::env::temp_dir().join(format!("nmd-mode-{}", std::process::id()));
-        std::fs::create_dir(&directory).unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
         let binary = directory.join("nmd");
         let trial = directory.join("native-cutover.experimental");
         let marker = directory.join("native-cutover.enabled");
-        std::fs::write(&trial, "nmd-macos-manual-cutover").unwrap();
+        write_fixture(&trial, "nmd-macos-manual-cutover").unwrap();
         assert!(Mode::BootTrial.authorized(&binary));
         assert!(!Mode::Resident.authorized(&binary));
-        std::fs::write(&marker, "nmd-macos-manual-cutover").unwrap();
+        write_fixture(&marker, "nmd-macos-manual-cutover").unwrap();
         assert!(!Mode::Resident.authorized(&binary));
-        std::fs::write(&marker, "nmd-macos-resident-v1\n").unwrap();
+        write_fixture(&marker, "nmd-macos-resident-v1\n").unwrap();
         assert!(Mode::Resident.authorized(&binary));
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o666)).unwrap();
