@@ -203,8 +203,15 @@ fn accept_loop(listener: TcpListener, panel: Arc<Panel>, stop: &AtomicBool) -> R
 }
 
 fn handle(mut stream: TcpStream, panel: Arc<Panel>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    // Accepted sockets can inherit the listener's nonblocking mode. Only
+    // the accept loop polls. A worker must wait for fragmented requests.
+    let timeout = Some(Duration::from_secs(5));
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_read_timeout(timeout).is_err()
+        || stream.set_write_timeout(timeout).is_err()
+    {
+        return;
+    }
     let port = stream.local_addr().map(|addr| addr.port()).unwrap_or(0);
     let mut header = Vec::new();
     let mut buf = [0_u8; 1024];
@@ -1435,6 +1442,34 @@ fn set_cloexec(fd: libc::c_int) -> bool {
 mod tests {
     use super::http_date;
     use super::node_id;
+
+    #[test]
+    fn accepted_nonblocking_socket_waits_for_the_rest_of_the_headers() {
+        use super::{handle, Arc, Duration, Panel, Read, TcpListener, TcpStream, Write};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client
+            .write_all(b"GET /api/capabilities HTTP/1.0\r\n")
+            .unwrap();
+        let peer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            write!(client, "Host: {addr}\r\n\r\n").unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.0 200 OK"), "{response:?}");
+        });
+        let unused = std::env::temp_dir();
+        let panel = Panel::new(unused.clone(), None, None, None, unused.clone(), unused);
+        handle(server, Arc::new(panel));
+        peer.join().unwrap();
+    }
 
     #[test]
     fn epoch_date_is_thursday() {
