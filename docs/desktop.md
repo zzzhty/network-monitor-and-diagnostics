@@ -1,9 +1,9 @@
-# 桌面壳（Tauri，Phase 1）
+# 桌面壳（Tauri 2）
 
-`apps/desktop/src-tauri` 是 NMD dashboard 的桌面外壳：窗口、托盘与自动切换的
-系统通知。它**不是第二个实现**——出口切换、测速、自动模式的全部逻辑仍由
-Python（`nmd gui` / `nmd source` / 采集器）唯一拥有，所有写操作保持走回环
-HTTP 路径，壳只是只读消费者加一个子进程的管理者。
+`apps/desktop/src-tauri` 管理窗口、托盘、系统通知和自己启动的面板进程。
+桌面窗口与浏览器加载同一份 `web/` 页面，所有业务写操作都走回环 HTTP API。
+当前 Rust 面板仍通过 Python 处理部分出口操作。前端组件化与依赖升级见
+[桌面与面板目标架构](rust-single-binary.md#桌面与面板目标架构)。
 
 ## 壳做什么、不做什么
 
@@ -38,8 +38,8 @@ cargo run --release
 ```
 
 Windows 壳代码纳入 `desktop-shell` 的三平台 CI 矩阵。本机桌面壳安装支持 Linux 与 macOS，
-Windows 的 CLI 和浏览器面板见 [Windows 使用说明](windows.md)。macOS 的监控配置编辑、
-常驻守护面板和接管控制由 Python 回环服务提供。使用方式见 [macOS 使用说明](macos.md)。
+Windows 的 CLI 和浏览器面板见 [Windows 使用说明](windows.md)。macOS 的普通面板支持监控配置编辑，
+常驻守护的用户进程还提供守护状态、停止接管和保存下次出口。使用方式见 [macOS 使用说明](macos.md)。
 
 ## 安装与自启（用户级）
 

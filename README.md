@@ -258,10 +258,10 @@ VPS 校验失败不激活、探测失败恢复以及已运行服务重启。不�
 ## 诊断与 GUI
 
 Linux、macOS 和 Windows 的诊断均可独立于 mihomo 运行。下面的源码命令适用于 Linux 与 macOS。
-Windows 的命令和计划任务见 [Windows 使用说明](docs/windows.md)。`apps/desktop` 另有实验性
-Tauri 桌面壳（托盘、自动切换系统通知；逻辑仍唯一由 Python 拥有），Linux/macOS 上
-`nmd desktop install` 一条命令用户级安装（需 Rust 工具链；macOS 无需证书、不生成
-DMG，首次先 `./install.sh --manager-only`，见 [docs/desktop.md](docs/desktop.md)）。
+Windows 的命令和计划任务见 [Windows 使用说明](docs/windows.md)。可选的 Tauri 2 桌面壳与浏览器
+共用回环面板，另提供托盘和自动切换通知。前端迁移见[桌面与面板目标架构](docs/rust-single-binary.md#桌面与面板目标架构)。
+Linux 和 macOS 用户可运行 `nmd desktop install` 安装桌面壳，需要 Rust 工具链。
+macOS 首次安装前先运行 `./install.sh --manager-only`，无需证书，也不生成 DMG。详见[桌面壳安装指南](docs/desktop.md)。
 `nmd update` 不会重装已经装好的桌面壳；macOS 上要更新菜单名或 `NMD.app` 时再跑一次
 `nmd desktop install`。
 

@@ -1,8 +1,79 @@
 # 把 NMD 收成一个 Rust 二进制
 
-这份说明先固定运行形态和迁移顺序，再约束第一阶段可以改什么。产品今天靠执行明文 Python 脚本工作。目标是一份可执行文件拥有 CLI、采集、面板和（最后）macOS 接管的程序逻辑。一次改完 `scripts/` 里大约两万行 Python 不安全，所以按阶段替换，没被替换的 Python 留在树上。
+## 全仓库移除 Python 依赖
 
-数字按 `ffe6c8a` 的 `wc -l`：`scripts/*.py` 19916 行，仓库里全部 Python（含测试）大约 4 万行。体积集中在 `scripts/macos_takeover.py`（3129）、`scripts/nmd_daemon.py`（2239）、`scripts/manager.py`（1837）、`scripts/macos_preflight.py`（1650）、`scripts/macos_prepare.py`（1442）。
+**目标**　先让 Linux、macOS、Windows 的已有产品功能在没有 Python 的机器上完整运行，再等价替换仓库的测试、CI 和开发工具。产品采用 [Rust、Tauri 2、Svelte 5、TypeScript 与 SQLite](#桌面与面板目标架构)。保留平台启动脚本和已有系统工具。VPS 独立命令只核对依赖，保持原有职责。
+
+**当前检查点**　`2f4b06d` 已有 Rust 主入口、采集循环和面板。阶段 7 待实施。跟踪的 58 个 Python 文件中，21 个在 `scripts/`，35 个是 `tests/test_*.py`，另有套接字夹具和实网故障演练。还要清理 Rust 和 Shell 内嵌脚本、安装时生成的命令及服务配置。后续在这里更新已验证的范围、未覆盖项和下一步。
+
+**下一步**　先在 [采集集成测试](../apps/nmd/tests/phase3.rs) 固定下表的样本结果，再替换 [采集器](../apps/nmd/src/collect.rs) 的 `SOCKET_CODE` 和空来源目录下的 `auto_cycle` 调用。使用临时 HOME、私有 SQLite 目录和空的 `--sources-dir`，对每种配置分别执行 `monitor run --once` 和 `monitor status`。Linux 用 `strace -f -e trace=execve,execveat` 跟踪合成场景的进程树，再在没有解释器的环境复测。只记录调用次数与脱敏结果。
+
+| Linux 场景 | `2f4b06d` 实测 | 阶段 7 验收，均不得启动 Python |
+| --- | --- | --- |
+| 仅被动采集 | 1 次，来自 `auto_evaluate` | 写入本地样本，保持自动策略关闭时的状态语义 |
+| 仅增加 DNS 探针，目标 `127.0.0.1` | 2 次，另一次来自套接字探针 | 成功，计时只含 `dns` |
+| 仅增加 TCP 探针，回环端口正在监听 | 2 次 | 成功，保留解析、连接和总耗时 |
+| 仅增加 TLS 探针，回环端口返回明文 | 2 次 | 失败，错误为 `tls_error`，不泄漏对端信息 |
+
+在没有 Python 的 Linux 隔离环境中，当前 `monitor run --once` 退出 0，采集器显示 `fresh`，DNS 样本却为 `unknown / tool_missing`。验收要逐项断言结果。另一个独立缺口是 `monitor --help` 退出 127，阶段 9 需覆盖帮助、额外参数和未知命令。macOS 与 Windows 尚未执行这组无解释器验证。
+
+### 产品迁移
+
+各项先以现有实现和独立场景确认行为，再切换调用方。保留[已有兼容约束](#必须保持不变的行为)。中途失败时保留上一个可用版本和原有私有状态。旧入口在相应调用方、回退路径和测试迁移完成前继续受原检查保护。[前端迁移](#前端迁移与验收)随阶段 7–12 推进，采集器仍是下一项工作。
+
+| 阶段 | 改动范围 | 通过条件 |
+| --- | --- | --- |
+| 7 采集 | `collect.rs`、`runner.rs` 和 `bridge.rs`。原生实现 DNS、TCP、TLS，空来源目录不启动策略桥接。HTTP 保留 curl。 | 用 [套接字用例](../tests/test_socket_probe.py) 核对单次解析、IPv6/IPv4 回退、总超时、阻塞解析回收、SNI、证书验证、累计计时、停止和脱敏。已有注册表仍能启用自动策略，损坏或不可信的文件不会被当作空注册表。 |
+| 8 出口管理 | 将 `egress_sources.py`、`egress_bench.py`、`egress_diagnose.py` 和 PyYAML 的受限导入迁入 Rust。CLI、面板、采集器和部署渲染共用同一实现。 | 合成控制器覆盖导入、刷新、选择、测速、诊断、自动切换与恢复。核对旧策略迁移、写锁、并发选择、期望出口 IP、失败分类、事件保留和凭据脱敏。覆盖启用策略的真实执行分支，不能靠返回空结果通过。 |
+| 9 公共入口与发布 | 覆盖 `dispatch.rs` 的委托命令、帮助和错误路径、桌面管理、`checkout.rs` 对 `manager.py` 的定位依赖、`lifecycle.rs` 的 Python 编译检查与 `scope_install.rs` 的错误解释。让安装与更新取得可验证、与版本匹配的二进制。 | 空白安装、旧版升级、异常中断、卸载和回退都可复现。保留 CLI 参数、退出码、JSON、PID、权限及私有状态。缺失、过期或不可信的产物须明确失败并提供恢复办法。禁止 root 执行用户检出产物。 |
+| 10 Linux | 替换 `install.sh`、`local-setup.sh` 内嵌 Python、`check-tailscale-dns.py`、面板提权和 systemd 管理路径。覆盖个人和系统安装。 | 隔离演练旧 Python 单元升级、重启、回退和历史续写。用替身验证部署、验收失败、旧 VPS 回退与多来源限制。更新代码不应用网络。真实网关验收按[运维手册](../runbook.md)单独执行。 |
+| 11 Windows | 迁移 `install.ps1`、`nmd.ps1`、已安装的 `nmd-entry.ps1` 和计划任务，去掉解释器发现与绑定。 | 在 Windows 上验证首次安装、含空格和非 ASCII 的路径、任务启动与登录触发、失败回退、卸载和 ACL。保留 Smart App Control、重解析点和不安全启动路径的防护。 |
+| 12 macOS | 迁移引导、只读采集、预检、地理数据、出口读写、守护安装、特权重入、前台接管与独立回退。清除旧 plist 和 IPC 对 Python 的依赖。 | 默认构建仍不切网。验证受信安装、旧收据、开机就绪、睡醒、异常退出、同秒回退及失败后禁止再次接管。按[实机验收](macos-mihomo-tailscale.md#rust-隔离验收)执行。遵守阶段 5 的至少一个发布周期回退要求，证据不足时保留原恢复工具并标明未完成。 |
+
+**产品验收**　在三端无 Python 环境分别验证源码与已安装入口、后台服务、面板、桌面壳适用功能、升级及回退。覆盖正常、错误和可选功能。检查子进程、动态加载及生成的服务命令，包含绝对路径、内嵌解释器和后备分支。仅清空 PATH、查看主进程或运行 `version --build` 都不足以通过。离线结果与实机结果分别记录，实机网络变更不纳入常规 CI。
+
+### 测试、CI 与工具迁移
+
+产品验收后执行以下两步。期间仍按 [AGENTS.md](../AGENTS.md) 和[现有检查](#每阶段如何验证)执行，禁止提高架构基线、删除失败用例或通过跳过平台来完成迁移。
+
+1. **阶段 13，等价覆盖。** 按失败场景把 Python unittest、`tests/fixtures/socket_probe.py`、`tests/live_proxy_failure.py` 和 Rust 测试中的 Python 子进程迁到 Rust 或现有浏览器测试。实网故障演练继续独立运行。对照旧实现验证兼容性，再用独立输入和预期结果证明新测试能捕获同类回归，尤其是权限、隐私、破坏性操作、跨平台命令和故障恢复。
+2. **阶段 14，替换工具与检查。** 迁移 `check_architecture.py`、`build_icons.py`、`macos_boot_acceptance.py` 及其依赖。新旧检查并行验证通过和拒绝样例，保留对比度、测试覆盖、Windows 作业与启动安全、平台文档和失败退出码。等价性成立后同步更新仓库规则、[CI 工作流](../.github/workflows/offline-tests.yml)和使用文档，再移除无调用方的 Python 源码、夹具、解释器安装步骤及依赖清单。
+
+**关闭条件**　三端干净环境均能完成各自适用的构建、安装、测试、架构检查、工具生成和产品验收。`git ls-files '*.py' '*.pyw' '*.pyi'` 无输出。检查跟踪文件、安装产物和实际进程，确认没有内嵌 Python、解释器回退、打包运行时、PyYAML、Pillow 或其他 Python 包依赖。历史记录中的 Python 字样可以保留。所有必需实机验证和回退过渡期均有证据后才能关闭任务。
+
+## 桌面与面板目标架构
+
+**当前状态**　`2f4b06d` 的 [Web 面板](../web/index.html) 使用原生 HTML、CSS 和 JavaScript。[桌面壳依赖](../apps/desktop/src-tauri/Cargo.lock)锁定 Tauri 2.12.4。Svelte 5、TypeScript 和 Tauri 2.13.1 均为待实施的迁移目标。
+
+浏览器和桌面窗口打开同一个回环地址，使用同一份静态资源。没有桌面壳的机器也能通过浏览器使用后端开放的全部面板功能。
+
+```mermaid
+flowchart TD
+    Browser["浏览器"] --> UI["Svelte 5 + TypeScript 面板"]
+    Desktop["Tauri 2 系统 WebView"] --> UI
+    UI -->|"同源 HTTP /api/*"| Panel["Rust 面板服务"]
+    Panel -->|"读取快照"| DB[("SQLite")]
+    Collector["Rust 采集器"] -->|"写入样本和事件"| DB
+    Panel --> Core["Rust 配置、出口与平台管理"]
+    CLI["nmd 命令行"] --> Core
+    Core --> System["私有文件与系统服务"]
+```
+
+| 组件 | 职责与边界 |
+| --- | --- |
+| [Rust 后端](../apps/nmd/src/panel.rs) | CLI 和面板共用业务逻辑。后端负责采集、配置校验、写锁、权限检查、脱敏与恢复。保留回环监听、Host 与 Origin 校验、请求体限制和内容安全策略。 |
+| Svelte 5 + TypeScript | 在 `web/` 内按页面拆分组件。统一的 TypeScript 客户端处理请求、响应校验、超时与错误。根据 `/api/capabilities` 显示操作，能力未知时禁用写入。轮询不得覆盖未保存的编辑或较新的操作结果。 |
+| [Tauri 2 桌面壳](desktop.md) | 独立的 `nmd-desktop` 管理窗口、托盘、通知和本地错误页。优先复用已识别的面板，只回收自己启动的子进程。所有业务写入走同一 HTTP API，页面无需 Tauri 专用 IPC。 |
+| [SQLite 与私有状态](mvp.md) | Rust 采集器写入历史，面板后端读取快照。保留现有库、事件、空窗、保留策略和采集锁。配置与来源注册表沿用原有私有文件。页面和桌面壳不直接访问数据库或凭据。 |
+
+### 前端迁移与验收
+
+1. **阶段 7–8，先固定接口，再迁移只读页面。** 以 `/api/capabilities`、`/api/snapshot` 和现有错误响应为准定义类型，保留 `schema_version` 与 `native_desktop` 语义。先迁移概览、探测明细、事件记录和主题切换。覆盖空数据、过期样本、观测空窗和服务断开，区分探测失败与没有观测结果。
+2. **阶段 9，交付静态资源并单独升级桌面壳。** 前端构建使用锁定依赖，Node.js 只用于开发、构建和测试。安装与更新取得和后端匹配的预构建资源，用户无需运行前端开发服务器或安装 Node.js。首版沿用 `/`、`/app.js`、`/style.css`、`/logo.png`，保持 Rust 与过渡期 Python 服务的资源白名单一致。保留独立的 `desktop-error.html`。单独验证 Tauri 2.12.4 到 2.13.1 的升级，Tauri 3 预览版不在本轮范围。
+3. **阶段 10–12，按平台迁移写操作。** Linux 验证出口、自动策略与显式授权部署。Windows 和 macOS 验证监控配置编辑。macOS 守护面板另验停止接管和保存下次出口，保存操作不得启动接管。使用合成服务验证拒绝、超时和重复提交，保留只读与演示模式。
+4. **分批验收。** 每批页面先通过 [Playwright 用例](../web/tests/dashboard.spec.cjs)，再用 Rust 面板服务验证实际构建产物。脚本与样式从同源文件加载。将页面移入组件前，先确保静态检查仍能检查文字和样式，避免只检查空挂载点。浏览器继续在亮暗主题下检查导航序号、弱化文字和页脚的 WCAG AA 对比度。阶段 13–14 替换检查工具时沿用这些场景。
+
+桌面壳继续在三平台构建和测试，在已支持安装的 Linux 与 macOS 上实测窗口、托盘、通知、复用已有服务和退出回收。浏览器测试与桌面实测分别记录。前端切换失败时恢复上一套兼容静态资源，桌面壳升级失败时恢复旧壳。两种回退均保留采集服务、SQLite 和网络配置。
 
 ## 当前运行形态
 
@@ -30,7 +101,7 @@ Windows 源码入口是 `nmd.cmd` → `nmd.ps1`。合格的 `apps\nmd\target\rel
 | macOS root supervisor | launchd `KeepAlive`，`/Library/LaunchDaemons` | 新安装的 `ProgramArguments` 指向 root 拥有的 `/Library/Application Support/nmd/nmd`，参数是 `macos daemon supervise`。不指向检出里的 `target/debug` 或 `target/release`。`--home` 仍是安装树。旧 plist 在重新 `daemon install` 之前仍是当时的解释器 + `scripts/nmd_daemon.py`。 |
 | macOS 用户采集器 | 用户 LaunchAgent | 同一个已安装二进制 + `macos daemon run-user`。预检仍接受旧的五参数 Python 形状。 |
 | 本地面板 | `nmd gui`，或上面的 daemon 持有的回环 HTTP | 二进制提供 `web/`。`scripts/observability.py` 仍在，供 Windows 计划任务和尚未原生的委托。 |
-| 桌面壳 | 可选的 Tauri 程序 `nmd-desktop` | 只打开窗口并 spawn `nmd gui --port <port>`。不调用 `scripts/*.py`。`native_desktop` 仍是 false。 |
+| 桌面壳 | 可选的 Tauri 程序 `nmd-desktop` | 优先复用已有面板，找不到时启动 `nmd gui --port <port>`。不直接调用 `scripts/*.py`。`native_desktop` 仍是 false。 |
 | VPS 上的 `nmd` | `vps-setup.sh` 复制到 `/usr/local/bin/nmd` | 独立的 shell，只有 `mihomo-update` 和 `geo-update`。家里的 `nmd` 不调用它。本阶段不改。 |
 
 桌面壳在 `apps/desktop/src-tauri`，包名 `nmd-desktop`。它已经是 Rust，但它是 WebKit/GTK 窗口，不是产品逻辑的二进制。面板资源是 `web/` 下的静态文件，由 `nmd gui` 读取。
@@ -43,8 +114,7 @@ macOS 单次接管是 `sudo nmd macos takeover|rollback|accept`。shell 在 euid
 
 下面这些不算进这一份文件，也不挡「不再执行明文 Python」：
 
-- 桌面壳继续是单独的 `nmd-desktop`。它链接系统 WebView，和 CLI 放进同一个二进制没有好处。它以后仍只 spawn `nmd gui`。
-- `web/` 在逻辑搬完之前仍是安装树里的文件。要不要 `include_str!` 进二进制，放到 Python 已经删除之后再定。
+- 桌面壳和面板静态资源按[目标架构](#桌面与面板目标架构)独立交付。是否把静态资源嵌入二进制，留到移除 Python 依赖后再评估。
 - `local-setup.sh`、`install.sh`、`vps-setup.sh` 是 shell。VPS 上的 `/usr/local/bin/nmd` 继续是 `vps-setup.sh` 的副本，直到单独的一步替换它。家里的入口不能拿去覆盖 VPS 的命令。
 - Windows 的 `nmd.cmd` / `nmd.ps1` 在有合格 `nmd.exe` 时启动它。没有这份文件，或命令仍要委托时，继续用 `Find-NmdPython` 挑解释器。智能应用控制要挡的是 uv 生成的 `python.exe` 跳板；Rust 构建的 `nmd.exe` 不是那条路径。脚本里不能出现命令行 `uv venv`。安装后的 `nmd-entry.ps1` 和计划任务在安装会编译并安装这份二进制之前，仍启动记下的解释器。
 
@@ -63,6 +133,8 @@ macOS 单次接管是 `sudo nmd macos takeover|rollback|accept`。shell 在 euid
 委托给 Python 时必须 `exec`（Windows 没有 `exec` 时才等待子进程并传回退出码），不能在 Rust 父进程下面挂一个 Python 子进程。桌面壳、sudo 重入和前台接管都靠 pid 不变：调用方启动的那个进程要变成最后的解释器。
 
 ## 迁移阶段
+
+以下阶段 1–6 记录当时切换的范围与过渡约束。后续工作见[全仓库移除 Python 依赖](#全仓库移除-python-依赖)。
 
 每一阶段都保留上一阶段的测试，并加上该阶段新行为的测试。没被该阶段替换的 Python 不删。已安装的 launchd、systemd 和计划任务在对应阶段明确切换之前不改。
 
