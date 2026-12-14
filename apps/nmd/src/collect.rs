@@ -1,8 +1,5 @@
-//! Rust collector and SQLite history. The probe runner confines DNS/TCP/TLS
-//! to a short-lived copy of nmd and HTTP to curl. Opt-in macOS diagnostics
-//! still use the Python bridge.
+//! Native monitor sampling and SQLite storage.
 
-use crate::bridge::BridgeError;
 use crate::capabilities::host_platform;
 use crate::configcheck::{self, tcp_endpoint};
 use crate::jsonutil::{dumps, object_get, parse_json, sort_keys, Json};
@@ -422,7 +419,7 @@ pub fn collect(
                     store.gap(prev_wall, wall, "sleep_or_clock_jump")?;
                 }
             }
-            let results = sample_probe(&config, scripts, stop)?;
+            let results = sample_probe(&config, stop)?;
             store.record(&results, None)?;
             if let Some(dir) = sources_dir {
                 store.auto_cycle(dir, scripts)?;
@@ -454,19 +451,13 @@ fn sleep_until(delay: f64, stop: &AtomicBool) {
     }
 }
 
-fn sample_probe(config: &Json, scripts: &Path, stop: &AtomicBool) -> Result<Vec<Json>, Fail> {
+fn sample_probe(config: &Json, stop: &AtomicBool) -> Result<Vec<Json>, Fail> {
     let now = snapshot::now_unix();
     let local = localobs::sample_local();
     let settings = object_get(config, "macos_readonly")
         .cloned()
         .unwrap_or(Json::Null);
-    let report =
-        localobs::macos_report(host_platform(), &settings, scripts).map_err(|err| match err {
-            BridgeError::Source(text) => Fail::value(text),
-            BridgeError::Unavailable => {
-                Fail::diagnostic("RuntimeError", "macos_readonly_unavailable")
-            }
-        })?;
+    let report = localobs::macos_report(host_platform(), &settings);
     let mut results = vec![local_json(now, local, report)];
     let probes = object_get(config, "probes")
         .and_then(Json::as_array)

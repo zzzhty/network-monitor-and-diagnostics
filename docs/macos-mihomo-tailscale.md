@@ -136,7 +136,7 @@ Tailscale status 仍不可用：隔离采集把 `tailscale status --json` 的 st
 | 顺序 | 模块任务 | 实现与验收范围 |
 | --- | --- | --- |
 | 1 | `scripts/macos_coexist.py` 的规则、探针、代理和 status 白名单 | 纯函数，离线验证 |
-| 2 | 只读适配：把完整 stdout 交给 `normalize_tailscale_status` | 已由 `scripts/macos_readonly.py` 接入。不在解析前按输出上限切片 |
+| 2 | 只读适配：把完整 stdout 交给 `normalize_tailscale_status` | Rust 采集器和 Python 兼容实现均先读取完整的有界输出，超限丢弃 |
 | 3 | 显式打开的 macOS 采样字段，默认关闭 | 已接入。`macos_readonly.enabled` 默认为 false |
 | 4 | 配置生成与启动前快照 | 已接入：`scripts/macos_prepare.py`（Phase A）。离线生成 + 只读快照；不启动进程、不改网络、不用 sudo |
 | 5 | 切网或回退控制器 | `scripts/macos_takeover.py`（Phase B）。sudo 前台、绝对截止、幂等回退。`accept` 实机观察见 [2026-11-18 记录](#2026-11-18-实机记录b83d27a) |
@@ -151,7 +151,7 @@ Tailscale status 仍不可用：隔离采集把 `tailscale status --json` 的 st
 - 输出只有 `availability`、`reason`、`backend_state`、`self_online`、`peer_summary`、`peer_count`、`peers_online`。没有主机名、地址、公钥或原文。
 - `unavailable` 是命令失败、超限、截断或 JSON 无效。`unknown` 是 JSON 有效但 BackendState 或 Self.Online 缺失。`offline` 是字段齐了但不是 Running 且 Online。`healthy` 只表示 BackendState 为 Running 且 Self.Online 为 true。peer 缺失时 peer 摘要是 unknown，不会把节点说成 offline，也不会把缺字段说成 healthy。
 
-权限和平台：上面的纯函数没有系统权限，也不自己执行命令。Linux Home 的 `config.yaml` 与 Windows 范围不变。只读命令在 `scripts/macos_readonly.py`，由下面的采集接入在 macOS 上显式执行。它不写入路由、DNS、代理或 Tailscale，也不使用 sudo。
+权限和平台：上面的纯函数没有系统权限，也不自己执行命令。Linux Home 的 `config.yaml` 与 Windows 范围不变。Rust 采集器通过[只读模块](../apps/nmd/src/localobs/readonly.rs)执行命令，`scripts/macos_readonly.py` 保留给显式观察、兼容入口与对照测试。它不写入路由、DNS、代理或 Tailscale，也不使用 sudo。
 
 离线命令是真实的，示例输出也来自这条命令，不是一次实机采集：
 
@@ -182,7 +182,9 @@ JSON
 
 ## 只读采集接入
 
-这一步把 Tailscale、路由、DNS、系统代理和可选 VPS 端口接进现有采集器。它依赖 PR #4（`cursor/macos-mihomo-tailscale-coexist-2919`）。合并顺序是先合并 PR #4，再合并本变更。本变更不合并 PR #4。
+历史依赖：最初接入只读采集时，约定先合并 PR #4（`cursor/macos-mihomo-tailscale-coexist-2919`），再合并采集变更。两项当时独立提交。
+
+采集器读取 Tailscale、路由、DNS、系统代理和可选 VPS 端口。构建匹配的 Rust 产物后，`monitor run` 和新版用户 LaunchAgent 均直接采集。只读 DNS 统计支持带接口标识的 IPv6 地址，不保留原始地址或标识。守护升级和兼容路径见 [macOS 指南](macos.md)。
 
 入口有两个，都只读：
 

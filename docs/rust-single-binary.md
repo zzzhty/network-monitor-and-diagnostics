@@ -4,9 +4,11 @@
 
 **目标**　先让 Linux、macOS、Windows 的已有产品功能在没有 Python 的机器上完整运行，再等价替换仓库的测试、CI 和开发工具。产品采用 [Rust、Tauri 2、Svelte 5、TypeScript 与 SQLite](#桌面与面板目标架构)。保留平台启动脚本和已有系统工具。VPS 独立命令只核对依赖，保持原有职责。
 
-**当前检查点（2026-12-14，本地）**　本轮仅验收 Linux。当前布局的 Linux CLI、安装与升级、采集、出口管理、面板、桌面壳管理和部署辅助命令已切换到 Rust。个人和系统安装使用与目标 Git 提交匹配的预构建产物。目标环境不需要 Python。发布构建仍在构建机上检查旧脚本，仓库仍跟踪 58 个 Python 文件。没有切换日常安装、发布产物或变更真实网络。
+**当前进度**　Linux 已完成运行时切换。macOS 已迁移只读采集、快照目录选择、守护面板出口、部分用户命令和安装前准备命令，下一步见[阶段 12 执行顺序](#阶段-12-macos-执行顺序)。Windows 和全仓库移除 Python 仍开放。
 
-**验收范围**　macOS 留给用户日后在实机测试，本轮不采用先前的测试结果。Windows 实机验收也未执行。两者不阻塞 Linux 运行时验收。全仓库去 Python 任务仍开放。
+**Linux 检查点（2026-12-14，本地）**　本轮仅验收 Linux。当前布局的 Linux CLI、安装与升级、采集、出口管理、面板、桌面壳管理和部署辅助命令已切换到 Rust。个人和系统安装使用与目标 Git 提交匹配的预构建产物。目标环境不需要 Python。发布构建仍在构建机上检查旧脚本，仓库仍跟踪 58 个 Python 文件。没有切换日常安装、发布产物或变更真实网络。
+
+**Linux 验收范围**　下表只覆盖 Linux。其他平台的实机结果单独记录。
 
 | 已验证的范围 | 尚未验收 |
 | --- | --- |
@@ -60,6 +62,22 @@ Linux 隔离验证中，四种场景均未启动 Python，样本符合上表预�
 | 12 macOS | 迁移引导、只读采集、预检、地理数据、出口读写、守护安装、特权重入、前台接管与独立回退。清除旧 plist 和 IPC 对 Python 的依赖。 | 默认构建仍不切网。验证受信安装、旧收据、开机就绪、睡醒、异常退出、同秒回退及失败后禁止再次接管。按[实机验收](macos-mihomo-tailscale.md#rust-隔离验收)执行。遵守阶段 5 的至少一个发布周期回退要求，证据不足时保留原恢复工具并标明未完成。 |
 
 **产品验收**　在三端无 Python 环境分别验证源码与已安装入口、后台服务、面板、桌面壳适用功能、升级及回退。覆盖正常、错误和可选功能。检查子进程、动态加载及生成的服务命令，包含绝对路径、内嵌解释器和后备分支。仅清空 PATH、查看主进程或运行 `version --build` 都不足以通过。离线结果与实机结果分别记录，实机网络变更不纳入常规 CI。
+
+### 阶段 12 macOS 执行顺序
+
+本阶段尚未完成。源码构建、受管检出、系统安装的守护和桌面应用各有独立版本。先在源码检出执行 `cargo build --locked --manifest-path apps/nmd/Cargo.toml`，分别检查 `./nmd version --build` 与 `nmd version --build`。用两份 launchd 作业的实际程序路径、安装收据和守护 IPC 核实后台版本与接管状态。不要用 `apply` 更新守护二进制，重载会中断当前接管。
+
+| 顺序 | 范围与进度 | 进入下一步前要验证的行为 |
+| --- | --- | --- |
+| 1 采集与查询 | [只读观测](../apps/nmd/src/localobs/readonly.rs)、[状态目录](../apps/nmd/src/managed.rs)、[采集线程恢复](../apps/nmd/src/macos/installed.rs)已实现。 | 用独立 HOME 与状态目录分别开关 `macos_readonly`。核对代理冲突、IPv6 解析器、最长路由、输出超限和脱敏。对比默认 `monitor status`、`machine status` 与显式历史路径。权限错误不能通过放宽目录权限解决。 |
+| 2 用户命令和面板 | [用户 CLI](../apps/nmd/src/macos/cli.rs)提供顶层状态、守护帮助、初始化、开机策略、守护状态与停止接管。[出口读写](../apps/nmd/src/macos/exits.rs)和[套接字客户端](../apps/nmd/src/macos/ipc.rs)已原生化。 | 用临时配置和合成守护检查初始化拒绝覆盖、只改指定字段、拒绝链接和不安全权限。保存下次出口不启动接管。停止超时、回复超限或回退不完整均不得报告成功。实际停止只在隔离验收时测试。 |
+| 3 安装前准备 | 普通用户直接执行的 [onboard](../apps/nmd/src/macos/setup/onboard.rs)、[macos preflight](../apps/nmd/src/macos/setup/preflight.rs) 和 [macos geodata ensure](../apps/nmd/src/macos/setup/geodata.rs) 已迁移。安装、重载和接管内部调用随第 4、5 批切换。 | 对照旧实现验证交互取消、目标和版本拒绝、只读预检的 0/1/3 退出码、下载校验、并发和失败保留旧文件。预检失败或未知不得提权或停止原守护。 |
+| 4 安装和升级 | [desktop status 与帮助](../apps/nmd/src/macos/desktop.rs)已迁移。待迁移 bootstrap、update、apply、refresh、桌面安装卸载和自启管理、守护安装卸载与启停、特权重入和启动接管。 | 在隔离安装中验证匹配构建、旧 plist 与收据、运行中拒绝覆盖、升级中断后恢复、历史续写。默认构建拒绝切网。root 只执行受信的已安装程序。核对新版桌面窗口、托盘、通知、面板复用和退出回收。 |
+| 5 恢复与实机 | 待迁移前台接管、accept、独立回退及守卫命令。保留 Python 恢复路径至少一个发布周期。 | 按[隔离验收](macos-mihomo-tailscale.md#rust-隔离验收)分别测主动重连、开机就绪、唤醒、守护中断、同秒回退和失败后拒绝重入。对照同次开机的 DNS、代理、双栈路由和实际请求。恢复不完整时停止部署，保留固定快照。 |
+
+第 4 批先在隔离目录验证旧收据、版本匹配和待应用状态。随后迁移安装、升级与重载调用方，复用第 3 批的检查。守护重启可以识别自己的接管，前台接管必须把同一现象判为冲突。活动状态未知时阻止停止和提权。最后在可本地恢复的隔离 Mac 上验证受信安装和桌面生命周期。
+
+每批执行[当前验证要求](../AGENTS.md#当前验证要求)。源码验证使用匹配的 Rust 产物和禁止启动 Python 的环境，核对正常输出、错误响应和实际 SQLite 样本。真实无解释器机器上的安装与恢复、旧版回退窗口和实机网络演练仍是独立的关闭条件。
 
 ### 测试、CI 与工具迁移
 
@@ -237,14 +255,14 @@ Rust 守护重启时，先读取已有会话，再用固定快照恢复遗留的
 | `scripts/install_scope.py` | 委托到 `manager.py` 的安装命令；系统前门检查的 Python 实现与 Rust 并列保留 |
 | `scripts/nmd_platform.py` | `manager.py` 与能力 JSON 的对照测试 |
 | `scripts/nmd_windows.py` | Windows 安装入口、计划任务文本 |
-| `scripts/nmd_onboard.py` | `manager.py` 的引导命令 |
+| `scripts/nmd_onboard.py` | 兼容入口的引导命令和测试 |
 | `scripts/nmd_daemon.py` | 已安装二进制在非 root 时 `exec` 回 Python；旧 plist；`prepare` 与套接字校验 |
 | `scripts/macos_takeover.py` | `sudo nmd macos takeover`、`rollback`、`accept`；非 root 的 sudo 重入；已安装二进制回滚不能恢复时的操作步骤 |
 | `scripts/macos_prepare.py` | 接管前的配置与快照；已安装二进制的 `takeover.start` 返回 `prepare_unavailable`，不在 Rust 里开始新的接管 |
-| `scripts/macos_preflight.py` | `nmd macos preflight` |
-| `scripts/macos_geodata.py` | `nmd macos geodata` |
+| `scripts/macos_preflight.py` | 兼容入口、守护生命周期、安装与前台接管的预检和测试 |
+| `scripts/macos_geodata.py` | 兼容入口、重载、守护和前台接管时的准备和测试 |
 | `scripts/macos_coexist.py` | prepare、takeover、daemon 导入 |
-| `scripts/macos_readonly.py` | 二进制桥接仍调用它做已启用的 macOS 只读采集 |
+| `scripts/macos_readonly.py` | 阶段 6 曾由二进制桥接调用。阶段 12 的原生采集已切换，显式观察、兼容入口和测试仍使用它 |
 | `scripts/egress_sources.py` | 旧管理器、测试、特权或无合格产物时的 `local-setup.sh` |
 | `scripts/egress_diagnose.py` | 旧 Python 面板和测试 |
 | `scripts/egress_bench.py` | `egress_sources.py` |

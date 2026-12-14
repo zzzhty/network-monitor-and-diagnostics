@@ -933,28 +933,65 @@ fn bounded_until(
     argv: &[String],
     timeout: Duration,
 ) -> Result<(i32, String), super::trust::TakeoverError> {
+    bounded_output(argv, timeout, COMMAND_OUTPUT_LIMIT)
+}
+
+pub(crate) fn bounded_output(
+    argv: &[String],
+    timeout: Duration,
+    limit: usize,
+) -> Result<(i32, String), super::trust::TakeoverError> {
+    bounded_capture(argv, timeout, limit, false).map(|(code, out, _)| (code, out))
+}
+
+/// Capture diagnostics only for probes where a clean miss is meaningful.
+/// Never mix stderr with the protocol on stdout.
+pub(super) fn bounded_capture(
+    argv: &[String],
+    timeout: Duration,
+    limit: usize,
+    diagnostics: bool,
+) -> Result<(i32, String, String), super::trust::TakeoverError> {
     use super::trust::TakeoverError;
     use std::io::ErrorKind;
     use std::os::unix::io::AsRawFd;
-    let mut child = tool_command(argv)?
+    let mut command = tool_command(argv)?;
+    if diagnostics {
+        command.stderr(std::process::Stdio::piped());
+    }
+    let mut child = command
         .stdout(std::process::Stdio::piped())
         .spawn()
-        .map_err(|_| TakeoverError::new("tool_missing"))?;
+        .map_err(|err| {
+            TakeoverError::new(if err.kind() == ErrorKind::PermissionDenied {
+                "permission_denied"
+            } else {
+                "tool_missing"
+            })
+        })?;
     let mut finished = None;
     let result = (|| {
-        let mut pipe = child
-            .stdout
-            .take()
-            .ok_or_else(|| TakeoverError::new("output_unavailable"))?;
-        let fd = pipe.as_raw_fd();
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            return Err(TakeoverError::new("output_unavailable"));
+        let unavailable = || TakeoverError::new("output_unavailable");
+        let stdout = child.stdout.take().ok_or_else(unavailable)?;
+        let stderr = child.stderr.take();
+        let mut pipes = vec![(
+            stdout.as_raw_fd(),
+            Box::new(stdout) as Box<dyn Read>,
+            Vec::new(),
+            false,
+        )];
+        if let Some(pipe) = stderr {
+            pipes.push((pipe.as_raw_fd(), Box::new(pipe), Vec::new(), false));
+        }
+        for (fd, ..) in &pipes {
+            let flags = unsafe { libc::fcntl(*fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(*fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(unavailable());
+            }
         }
         let started = Instant::now();
-        let mut bytes = Vec::new();
-        let mut buf = [0u8; 8192];
-        let mut eof = false;
+        let mut buf = [0; 8192];
         loop {
             if started.elapsed() >= timeout {
                 return Err(TakeoverError::new("timeout"));
@@ -964,25 +1001,37 @@ fn bounded_until(
                     .try_wait()
                     .map_err(|_| TakeoverError::new("tool_wait_failed"))?;
             }
-            if !eof {
+            let mut received = false;
+            for (_, pipe, bytes, eof) in &mut pipes {
+                if *eof {
+                    continue;
+                }
                 match pipe.read(&mut buf) {
-                    Ok(0) => eof = true,
+                    Ok(0) => *eof = true,
                     Ok(n) => {
-                        if bytes.len().saturating_add(n) > COMMAND_OUTPUT_LIMIT {
+                        if bytes.len().saturating_add(n) > limit {
                             return Err(TakeoverError::new("output_too_large"));
                         }
                         bytes.extend_from_slice(&buf[..n]);
-                        continue;
+                        received = true;
                     }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
-                    Err(_) => return Err(TakeoverError::new("output_unavailable")),
+                    Err(e)
+                        if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+                    Err(_) => return Err(unavailable()),
                 }
             }
-            if let Some(status) = finished.filter(|_| eof) {
-                let text =
-                    String::from_utf8(bytes).map_err(|_| TakeoverError::new("invalid_text"))?;
-                return Ok((status.code().unwrap_or(1), text));
+            if received {
+                continue;
+            }
+            if let Some(status) = finished.filter(|_| pipes.iter().all(|p| p.3)) {
+                let mut text = pipes.into_iter().map(|(_, _, bytes, _)| {
+                    String::from_utf8(bytes).map_err(|_| TakeoverError::new("invalid_text"))
+                });
+                return Ok((
+                    status.code().unwrap_or(1),
+                    text.next().ok_or_else(unavailable)??,
+                    text.next().transpose()?.unwrap_or_default(),
+                ));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1059,7 +1108,7 @@ fn emit_report(report: &RollbackReport) {
     }
 }
 
-fn collector_can_lock(path: &Path) -> bool {
+pub(super) fn collector_can_lock(path: &Path) -> bool {
     if !path.exists() {
         return true;
     }
@@ -1073,7 +1122,7 @@ fn collector_can_lock(path: &Path) -> bool {
     current_euid() == Some(meta.uid()) && meta.mode() & 0o077 == 0
 }
 
-fn collector_state_dir(preferred: &Path) -> Result<PathBuf, &'static str> {
+pub(crate) fn collector_state_dir(preferred: &Path) -> Result<PathBuf, &'static str> {
     if collector_can_lock(preferred) {
         return Ok(preferred.to_path_buf());
     }
@@ -1091,12 +1140,15 @@ fn collector_state_dir(preferred: &Path) -> Result<PathBuf, &'static str> {
     Ok(sibling)
 }
 
-fn note_mtime(
+fn collector_needs_restart(
     previous: &mut Option<std::time::SystemTime>,
     observed: Option<std::time::SystemTime>,
+    worker_exited: bool,
 ) -> bool {
     if *previous == observed {
-        return false;
+        // A busy SQLite lock can clear without any config edit. Reuse
+        // the supervisor poll interval as backoff, never overlap workers.
+        return worker_exited && observed.is_some();
     }
     *previous = observed;
     true
@@ -1116,7 +1168,12 @@ fn supervise_collector(
                 break;
             }
             let observed = fs::metadata(&monitor).and_then(|meta| meta.modified()).ok();
-            if note_mtime(&mut seen, observed) && !is_checkout_build(&monitor) {
+            if collector_needs_restart(
+                &mut seen,
+                observed,
+                worker.as_ref().is_some_and(|(_, job)| job.is_finished()),
+            ) && !is_checkout_build(&monitor)
+            {
                 if let Some((flag, handle)) = worker.take() {
                     flag.store(true, Ordering::SeqCst);
                     let _ = handle.join();
@@ -1127,14 +1184,24 @@ fn supervise_collector(
                     let collect_state = state.clone();
                     let collect_scripts = scripts.clone();
                     let handle = std::thread::spawn(move || {
-                        let _ = crate::collect::collect(
+                        if let Err(err) = crate::collect::collect(
                             &loaded,
                             &collect_state,
                             false,
                             None,
                             &collect_scripts,
                             &collect_stop,
-                        );
+                        ) {
+                            let reason = match err {
+                                crate::output::Fail::Diagnostic { detail, .. }
+                                    if detail == "collector_already_running" =>
+                                {
+                                    "collector_already_running"
+                                }
+                                _ => "collector_failed",
+                            };
+                            error_line(reason);
+                        }
                     });
                     worker = Some((flag, handle));
                 }
@@ -1298,11 +1365,12 @@ mod tests {
     #[test]
     fn config_mtime_changes_restart_collection() {
         let mut seen = None;
-        assert!(!note_mtime(&mut seen, None));
+        assert!(!collector_needs_restart(&mut seen, None, false));
         let stamp = std::time::SystemTime::UNIX_EPOCH;
-        assert!(note_mtime(&mut seen, Some(stamp)));
-        assert!(!note_mtime(&mut seen, Some(stamp)));
-        assert!(note_mtime(&mut seen, None));
+        assert!(collector_needs_restart(&mut seen, Some(stamp), false));
+        assert!(!collector_needs_restart(&mut seen, Some(stamp), false));
+        assert!(collector_needs_restart(&mut seen, Some(stamp), true));
+        assert!(collector_needs_restart(&mut seen, None, false));
     }
 
     #[test]
@@ -1312,7 +1380,7 @@ mod tests {
         let config = root.join("daemon.json");
         fs::write(
             &config,
-            r#"{"schema_version":1,"dashboard":{"port":8765},"takeover":{"inputs":{"proxy_name":"VPS","server":"203.0.113.20","port":1080},"profile":null,"on_boot":false,"check_interval_seconds":20,"critical_failures":3,"mihomo_path":null,"state_dir":null}}"#,
+            r#"{"schema_version":1,"dashboard":{"port":8765},"takeover":{"inputs":{"proxy_name":"VPS","server":"203.0.113.20","port":1080},"profile":null,"on_boot":true,"check_interval_seconds":20,"critical_failures":3,"mihomo_path":null,"state_dir":null}}"#,
         )
         .unwrap();
         let mut file_mode = fs::metadata(&config).unwrap().permissions();
@@ -1357,7 +1425,7 @@ mod tests {
             None,
             None,
             None,
-            repo.join("scripts"),
+            root.join("no-python-scripts"),
             repo.join("web"),
         )
         .with_daemon(sock, config.clone());
@@ -1390,6 +1458,46 @@ mod tests {
         );
         assert_eq!(status, 409, "{body}");
         assert_eq!(fs::read(&config).unwrap(), before);
+        let (status, body) = http(
+            running.port,
+            "POST",
+            "/api/daemon/takeover/exit",
+            Some(r#"{"server":"100.64.1.3","port":1081}"#),
+        );
+        assert_eq!(status, 200, "{body}");
+        let reply = parse_json(&body, true).unwrap();
+        assert_eq!(
+            object_get(&reply, "takeover_started"),
+            Some(&Json::Bool(false))
+        );
+        assert_eq!(object_get(&reply, "on_boot"), Some(&Json::Bool(true)));
+        let after = parse_json(&fs::read_to_string(&config).unwrap(), true).unwrap();
+        let inputs = object_get(object_get(&after, "takeover").unwrap(), "inputs").unwrap();
+        assert_eq!(
+            object_get(inputs, "server").and_then(Json::as_str),
+            Some("100.64.1.3")
+        );
+        assert_eq!(
+            object_get(inputs, "proxy_name").and_then(Json::as_str),
+            Some("VPS")
+        );
+        assert_eq!(
+            object_get(object_get(&after, "takeover").unwrap(), "on_boot"),
+            Some(&Json::Bool(true))
+        );
+        let saved = fs::read(&config).unwrap();
+        let backup = root.join("saved.json");
+        fs::rename(&config, &backup).unwrap();
+        std::os::unix::fs::symlink(&backup, &config).unwrap();
+        let (status, body) = http(
+            running.port,
+            "POST",
+            "/api/daemon/takeover/exit",
+            Some(r#"{"server":"100.64.1.4","port":1080}"#),
+        );
+        assert_eq!(status, 409, "{body}");
+        assert!(config.is_symlink());
+        assert_eq!(fs::read(&backup).unwrap(), saved);
         drop(running);
         stop.store(true, Ordering::SeqCst);
         let _ = listener.join();

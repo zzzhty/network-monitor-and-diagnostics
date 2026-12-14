@@ -127,7 +127,13 @@ fn desktop_status_without_python() {
         .unwrap();
     assert_eq!(
         output.status.code(),
-        Some(if cfg!(target_os = "linux") { 1 } else { 127 }),
+        Some(
+            if cfg!(target_os = "linux") || (cfg!(target_os = "macos") && non_root()) {
+                1
+            } else {
+                127
+            }
+        ),
         "{:?}",
         output.stderr
     );
@@ -267,4 +273,148 @@ fn capabilities_help_obeys_host_policy() {
     assert_eq!(output.status.code(), Some(42), "{:?}", output.stderr);
     let args = split_args(&capture);
     assert_eq!(&args[3..], ["machine", "capabilities", "--help"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn daemon_config_edits_without_python_are_private_and_do_not_start_services() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new("daemon-init");
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let input = root.join("inputs.json");
+    std::fs::write(&input, r#"{"server":"100.64.1.5","port":1080}"#).unwrap();
+    std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let run = |args: &[&str], code| {
+        let output = Command::new(bin())
+            .args(["macos", "daemon"])
+            .args(args)
+            .env("HOME", &root)
+            .env("XDG_CONFIG_HOME", &root)
+            .env("PATH", &root)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(if code == 0 {
+            output.stdout
+        } else {
+            output.stderr
+        })
+        .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{text}");
+        assert!(!text.contains("100.64.1.5"));
+        if code == 0 {
+            assert!(
+                text.contains("\"takeover_started\": false")
+                    && text.contains("\"loaded_daemon\": false")
+            );
+        }
+        text
+    };
+    let init = ["init", "--inputs", input.to_str().unwrap()];
+    assert!(run(&init, 0).contains("\"on_boot\": false"));
+    let config = root.join("nmd/daemon.json");
+    assert_eq!(
+        std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(run(&["on-boot", "on"], 0).contains("\"changed\": true"));
+    assert!(run(&init, 1).contains("daemon_config_exists"));
+    assert!(run(&["on-boot", "status"], 0).contains("\"on_boot\": true"));
+    assert!(run(&["on-boot", "on"], 0).contains("\"changed\": false"));
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(run(&["on-boot", "off"], 1).contains("config_group_or_world_writable"));
+    assert!(std::fs::read_to_string(config)
+        .unwrap()
+        .contains("\"on_boot\": true"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_preparation_rejects_invalid_inputs_without_an_interpreter_or_side_effects() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Temp::new("prepare");
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    for (args, expected, reason) in [
+        (&["onboard"][..], 1, "not_a_terminal"),
+        (
+            &["onboard", "--server", "100.64.1.1", "--port", "22"],
+            1,
+            "ssh_port_not_allowed",
+        ),
+        (
+            &["onboard", "--server", "203.0.113.20", "--port", "1080"],
+            1,
+            "placeholder_inputs",
+        ),
+        (&["macos", "geodata", "ensure"], 1, "daemon_config_missing"),
+        (&["macos", "preflight", "--json", "--summary"], 2, "usage:"),
+    ] {
+        let output = Command::new(bin())
+            .args(args)
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{args:?}");
+        let response = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(response.contains(reason), "{response}");
+        assert_eq!(home.path().read_dir().unwrap().count(), 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_preparation_without_python_reuses_aliases_and_preserves_disabled_dns() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Temp::new("disabled");
+    let home = home.path();
+    fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg = home.join("nmd/daemon.json");
+    let geo = home.join(".config/mihomo");
+    fs::create_dir_all(&geo).unwrap();
+    let input = home.join("inputs.json");
+    fs::write(&input, r#"{"server":"100.64.4.7","port":1080}"#).unwrap();
+    let call = |args: &[&str]| {
+        let output = Command::new(bin())
+            .args(args)
+            .env("HOME", home)
+            .env("PATH", home)
+            .env("XDG_CONFIG_HOME", home)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    call(&[
+        "macos",
+        "daemon",
+        "init",
+        "--inputs",
+        input.to_str().unwrap(),
+    ]);
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&cfg).unwrap()).unwrap();
+    let mut custom: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../examples/macos-mihomo-coexist.experiment.json"
+    ))
+    .unwrap();
+    custom["dns_mode"]["selected"] = "disabled".into();
+    custom["dns_mode"]["system_dns"] = serde_json::Value::Null;
+    config["takeover"]["profile"] = custom;
+    fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+    fs::write(geo.join("GeoSite.dat"), [10; 64]).unwrap();
+    let mut mmdb = vec![0; 128];
+    mmdb.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+    fs::write(geo.join("Country.mmdb"), mmdb).unwrap();
+    let result = call(&["macos", "geodata", "ensure"]);
+    assert_eq!(
+        result["present"],
+        serde_json::json!(["geosite.dat", "geoip.metadb"])
+    );
+    assert_eq!(result["downloaded"], serde_json::json!([]));
+    assert_eq!(result["preflight_geodata"], "pass");
+    let loaded: serde_json::Value = serde_json::from_slice(&fs::read(cfg).unwrap()).unwrap();
+    assert_eq!(loaded, config);
 }

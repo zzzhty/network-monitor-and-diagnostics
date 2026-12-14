@@ -1,0 +1,412 @@
+//! User commands only. Reading status must not load a job or change pendingApply.
+use super::{
+    ipc::{self, Failure},
+    prepare, session, settings,
+};
+use crate::jsonutil::{
+    dumps, object_get as get, sort_keys, Json,
+    Json::{Bool, Int, Null},
+};
+use crate::managed::read_setting;
+use crate::output::{print_line, write_stderr, write_stdout};
+use std::ffi::OsString;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+const HELP: &str = include_str!("../text/macos_daemon_help.txt");
+fn text(s: &str) -> Json {
+    Json::String(s.to_owned())
+}
+fn json(j: &Json, failed: bool) -> i32 {
+    let Ok(body) = dumps(j, Some(2)) else {
+        return 1;
+    };
+    if failed {
+        write_stderr(&format!("{body}\n"));
+        1
+    } else {
+        print_line(&body)
+    }
+}
+fn usage() -> i32 {
+    write_stderr(HELP);
+    2
+}
+
+pub(crate) fn handles(args: &[OsString]) -> bool {
+    if super::setup::handles(args) {
+        return true;
+    }
+    match args {
+        [single] => single == "status" || single == "desktop",
+        [a, b, ..] if a == "desktop" => {
+            matches!(b.to_str(), Some("status" | "help" | "--help" | "-h"))
+        }
+        [a, b, rest @ ..] if a == "macos" && b == "daemon" => {
+            rest.is_empty()
+                || rest.iter().any(|s| s == "-h" || s == "--help")
+                || matches!(
+                    rest[0].to_str(),
+                    Some("init" | "on-boot" | "status" | "takeover-stop")
+                )
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn run(root: &Path, args: &[OsString]) -> i32 {
+    if args[0] == "desktop" {
+        return super::desktop::run(root, &args[1..]);
+    }
+    if super::setup::handles(args) {
+        return super::setup::run(root, args);
+    }
+    if args.iter().any(|s| s == "--help" || s == "-h") {
+        return write_stdout(HELP);
+    }
+    if args.len() == 1 {
+        return status(root, true);
+    }
+    let Some((action, rest)) = args[2..].split_first() else {
+        return usage();
+    };
+    if action == "status" || action == "takeover-stop" {
+        if !rest.is_empty() {
+            return usage();
+        }
+        if action == "status" {
+            return status(root, false);
+        }
+        let reply = rpc("takeover.stop", 80000).unwrap_or_else(|e| ipc_error(e, true));
+        let code = json(&reply, false);
+        return if crate::panel::stop_finished(&reply) {
+            code
+        } else {
+            1
+        };
+    }
+    let path = config_path(root);
+    let command = format!("nmd macos daemon {}", action.to_string_lossy());
+    let fail = |error: &str, show: bool| {
+        let mut pairs = vec![
+            ("schema_version".into(), Int(1)),
+            ("command".into(), text(&command)),
+            ("error".into(), text(error)),
+        ];
+        if show {
+            pairs.push(("path".into(), text(&path.to_string_lossy())))
+        }
+        json(&Json::Object(pairs), true)
+    };
+    if action == "init" {
+        let config = match init_config(rest) {
+            Ok(c) => c,
+            Err("invalid_arguments") => return usage(),
+            Err(e) => return fail(e, false),
+        };
+        if let Err(e) = create(&path, &config) {
+            return fail(e, true);
+        }
+        let note = concat!(
+            "已写入 daemon.json，takeover.on_boot 为 JSON false。",
+            "没有安装或加载 LaunchDaemon，没有开始接管，也没有改网络。",
+            "安装用 nmd macos daemon install；改开机策略用 nmd macos daemon on-boot。"
+        );
+        let report = Json::object([
+            ("schema_version", Int(1)),
+            ("command", text(&command)),
+            ("result", text("daemon_config_written")),
+            ("path", text(&path.to_string_lossy())),
+            ("on_boot", Bool(false)),
+            ("installed", Bool(false)),
+            ("loaded_daemon", Bool(false)),
+            ("takeover_started", Bool(false)),
+            ("note", text(note)),
+        ]);
+        return json(&report, false);
+    }
+    let desired = match rest {
+        [] => None,
+        [s] if s == "status" => None,
+        [s] if s == "on" || s == "off" => Some(s == "on"),
+        _ => return usage(),
+    };
+    if path
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return fail("daemon_config_missing", true);
+    }
+    let doc = match settings::load(&path) {
+        Ok(d) => d,
+        Err(e) => return fail(e, true),
+    };
+    let Some(Bool(old)) = get(&doc, "takeover").and_then(|t| get(t, "on_boot")) else {
+        return fail("invalid_on_boot", true);
+    };
+    let value = desired.unwrap_or(*old);
+    if value != *old {
+        if let Err(e) = settings::replace(&path, &doc, "on_boot", Bool(value)) {
+            return fail(e, true);
+        }
+    }
+    let note = concat!(
+        "只读取或写入了 daemon.json 的 takeover.on_boot。",
+        "没有加载 LaunchDaemon，也没有开始接管。",
+        "之后的 nmd macos daemon start 或 nmd apply，",
+        "只有在管理器把这次启动当成新的一次开机时才可能马上接管。"
+    );
+    let report = Json::object([
+        ("schema_version", Int(1)),
+        ("command", text(&command)),
+        ("on_boot", Bool(value)),
+        ("changed", Bool(value != *old)),
+        ("path", text(&path.to_string_lossy())),
+        ("loaded_daemon", Bool(false)),
+        ("takeover_started", Bool(false)),
+        ("note", text(note)),
+    ]);
+    json(&report, false)
+}
+
+fn init_config(args: &[OsString]) -> Result<Json, &'static str> {
+    let mut input = None;
+    let mut mihomo = None;
+    for pair in args.chunks(2) {
+        let [flag, value] = pair else {
+            return Err("invalid_arguments");
+        };
+        let value = value
+            .to_str()
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .ok_or("invalid_arguments")?;
+        if flag == "--inputs" && input.is_none() {
+            input = Some(value)
+        } else if flag == "--mihomo" && mihomo.is_none() {
+            mihomo = Some(value)
+        } else {
+            return Err("invalid_arguments");
+        }
+    }
+    let raw = trusted_json(input.ok_or("invalid_arguments")?)?;
+    let inputs = prepare::inputs(&raw)?;
+    if inputs.server == prepare::PLACEHOLDER {
+        return Err("placeholder_inputs");
+    }
+    new_config(&inputs, mihomo)
+}
+
+pub(super) fn config_path(root: &Path) -> PathBuf {
+    read_setting(root, "configDir")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(crate::service::user_config_dir)
+        .join("daemon.json")
+}
+pub(super) fn trusted_json(input: &str) -> Result<Json, &'static str> {
+    let path = std::path::absolute(input).map_err(|_| "invalid_inputs")?;
+    let uid = path
+        .symlink_metadata()
+        .map_err(|_| "untrusted_exec_path")?
+        .uid();
+    if uid != 0 && Some(uid) != crate::output::current_euid() {
+        return Err("untrusted_exec_path");
+    }
+    prepare::load_config_for_uid(&path, Some(uid))
+}
+pub(super) fn new_config(
+    inputs: &prepare::Inputs<'_>,
+    mihomo: Option<&str>,
+) -> Result<Json, &'static str> {
+    let doc = Json::object([
+        ("schema_version", Int(1)),
+        ("dashboard", Json::object([("port", Int(8765))])),
+        (
+            "takeover",
+            Json::object([
+                ("inputs", inputs.normalized()),
+                ("profile", Null),
+                ("on_boot", Bool(false)),
+                ("check_interval_seconds", Int(20)),
+                ("critical_failures", Int(3)),
+                ("mihomo_path", mihomo.map_or(Null, text)),
+                ("state_dir", Null),
+            ]),
+        ),
+    ]);
+    prepare::takeover_config(&doc)?;
+    Ok(doc)
+}
+pub(super) fn create(path: &Path, doc: &Json) -> Result<(), &'static str> {
+    match path.symlink_metadata() {
+        Ok(_) => return Err("daemon_config_exists"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("config_unreadable"),
+    }
+    settings::trusted_path(path)?;
+    let parent = path.parent().ok_or("config_not_regular")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|_| "config_unavailable")?;
+    settings::trusted_path(path)?;
+    let text = dumps(&sort_keys(doc), Some(2)).map_err(|_| "invalid_config")?;
+    session::write_private(parent, path, &text, false).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "daemon_config_exists"
+        } else {
+            "config_unavailable"
+        }
+    })?;
+    if sort_keys(&settings::load(path)?) != sort_keys(doc) {
+        return Err("invalid_config");
+    }
+    Ok(())
+}
+
+pub(super) fn rpc(cmd: &str, ms: u64) -> Result<Json, Failure> {
+    ipc::call(
+        Path::new(super::plist::SOCKET_PATH),
+        &Json::object([("cmd", text(cmd))]),
+        std::time::Duration::from_millis(ms),
+    )
+}
+fn ipc_error(error: Failure, stop: bool) -> Json {
+    let code = match error {
+        Failure::Timeout if stop => "stop_timeout",
+        Failure::Invalid => "invalid_reply",
+        _ => "daemon_unavailable",
+    };
+    Json::object([("error", text(code))])
+}
+
+fn receipt(root: &Path) -> Result<Option<Json>, &'static str> {
+    let raw = read_setting(root, "daemonReceipt").map_err(|_| "daemon_invalid_receipt")?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let doc = crate::jsonutil::parse_json(&raw, true).map_err(|_| "daemon_invalid_receipt")?;
+    let keys = |key: &str| {
+        get(&doc, key).is_some_and(|object| {
+            object.as_object().is_some_and(|v| v.len() == 2)
+                && get(object, "root_plist").is_some()
+                && get(object, "user_plist").is_some()
+        })
+    };
+    if get(&doc, "version") != Some(&Int(1)) || !keys("paths") || !keys("files") {
+        return Err("daemon_invalid_receipt");
+    }
+    Ok(get(&doc, "paths").cloned())
+}
+
+fn status(root: &Path, index: bool) -> i32 {
+    let receipt = receipt(root);
+    if !index {
+        let paths = match receipt {
+            Ok(paths) => paths,
+            Err(e) => return crate::output::error_line(e),
+        };
+        let path = |key: &str| {
+            paths
+                .as_ref()
+                .and_then(|p| get(p, key))
+                .cloned()
+                .unwrap_or(Null)
+        };
+        return json(
+            &Json::object([
+                ("installed", Bool(paths.is_some())),
+                ("root_plist", path("root_plist")),
+                ("user_plist", path("user_plist")),
+                (
+                    "daemon",
+                    rpc("status", 1500).unwrap_or_else(|e| ipc_error(e, false)),
+                ),
+            ]),
+            false,
+        );
+    }
+    let revision = match crate::managed::home_matches(root) {
+        Ok(false) => "不是管理安装，没有 appliedRevision。".into(),
+        Ok(true) => {
+            let setting = |key| {
+                read_setting(root, key).map(|s| {
+                    if s.is_empty() {
+                        "尚未记录".into()
+                    } else {
+                        s
+                    }
+                })
+            };
+            match (setting("appliedRevision"), setting("pendingApply")) {
+                (Ok(a), Ok(p)) => format!("已应用修订: {a}\n待应用: {p}"),
+                _ => "修订读不出".into(),
+            }
+        }
+        Err(_) => "修订读不出".into(),
+    };
+    let receipt = match receipt {
+        Ok(Some(_)) => "收据: 已安装",
+        Ok(None) => "收据: 未安装",
+        Err(_) => "收据读不出",
+    };
+    let supervisor = supervisor_text(rpc("status", 1500));
+    print_line(&format!(
+        "{revision}\n{receipt}\n{supervisor}\n采集快照：nmd monitor status
+合成快照：nmd monitor status --dry-run
+桌面壳：nmd desktop status
+本机样本：nmd machine status
+只读预检：nmd macos preflight
+管理器 JSON：nmd macos daemon status
+开机策略只读：nmd macos daemon on-boot status（只读，不会把策略打开）"
+    ))
+}
+
+fn supervisor_text(reply: Result<Json, Failure>) -> String {
+    let doc=match reply{
+        Err(Failure::Absent)=>return "套接字: 没有应答\n接管: 套接字没有应答，所以不知道\n运行中的 on_boot: 套接字没有应答，不读 daemon.json。".into(),
+        Ok(doc) if get(&doc,"error").is_none() && matches!(get(&doc,"takeover_active"),Some(Bool(_)))=>doc,
+        _=>return "套接字: 读不清\n接管: 读不清。不把这当成已停止\n运行中的 on_boot: 套接字读不清，不读 daemon.json。".into()
+    };
+    let active = get(&doc, "takeover_active") == Some(&Bool(true));
+    let state = if active {
+        "正在接管"
+    } else {
+        "没有在接管。管理器仍在应答，这不是守护已停止"
+    };
+    let boot = match get(&doc, "on_boot") {
+        Some(Bool(v)) => format!("{v}。改它仍只用 nmd macos daemon on-boot。"),
+        _ => "回复里没有布尔，不读 daemon.json。".into(),
+    };
+    let mut result = format!("套接字: 有应答\n接管: {state}\n运行中的 on_boot: {boot}");
+    if let Some(phase @ ("direct" | "starting" | "active" | "needs_rollback" | "rolled_back")) =
+        get(&doc, "phase").and_then(Json::as_str)
+    {
+        result.push_str(&format!("\n阶段: {phase}"));
+        if !active && phase == "active" {
+            result.push_str("\n字段不一致，本命令不采取动作")
+        }
+    }
+    result
+}
+
+#[test]
+fn invalid_and_contradictory_replies_never_confirm_a_stop() {
+    for reply in [
+        Err(Failure::Timeout),
+        Ok(Json::object([("takeover_active", Int(0))])),
+    ] {
+        assert!(supervisor_text(reply).contains("不把这当成已停止"));
+    }
+    let view = supervisor_text(Ok(Json::object([
+        ("takeover_active", Bool(false)),
+        ("phase", text("active")),
+    ])));
+    assert!(view.contains("字段不一致") && view.contains("回复里没有布尔"));
+    assert!(!crate::panel::stop_finished(&Json::object([
+        ("result", text("stopped")),
+        ("error", text("rollback_pending"))
+    ])));
+}

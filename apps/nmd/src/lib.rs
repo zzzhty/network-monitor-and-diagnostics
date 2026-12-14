@@ -11,17 +11,14 @@
 //! The Unix shell still does not exec a checkout binary as root.
 //! `native_desktop` stays false. See `docs/rust-single-binary.md`.
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(not(unix), test))]
 mod bridge;
-#[cfg(all(target_os = "linux", not(test)))]
+#[cfg(all(unix, not(test)))]
 mod bridge {
-    use crate::jsonutil::Json;
     pub enum BridgeError {
+        #[cfg(target_os = "linux")]
         Source(String),
         Unavailable,
-    }
-    pub fn call(_: &std::path::Path, _: &str, _: &Json) -> Result<Json, BridgeError> {
-        Err(BridgeError::Unavailable)
     }
 }
 mod capabilities;

@@ -37,3 +37,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "nmd"
 path = "src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip"] }
+tempfile = "3"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+unicode-width = "0.2"
+flate2 = "1"

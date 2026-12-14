@@ -496,3 +496,49 @@ fn channels_share_private_cache_and_stage_only_the_selected_provider_first() {
         assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_status_follows_the_private_user_collector_but_never_redirects_explicit_history() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let home = Temp::new();
+    let primary = home.0.join("state/nmd-monitor");
+    let sibling = home.0.join("state/nmd-monitor-user");
+    std::fs::set_permissions(&home.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&primary)
+        .unwrap();
+    std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o770)).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&sibling)
+        .unwrap();
+    let config = repo().join("examples/monitor-local.json");
+    let collected = run(
+        &[
+            "monitor",
+            "run",
+            "--once",
+            "--config",
+            config.to_str().unwrap(),
+            "--state-dir",
+            sibling.to_str().unwrap(),
+        ],
+        &home.0,
+    );
+    assert_eq!(collected.0, 0, "{collected:?}");
+    for command in ["monitor", "machine"] {
+        let default = run(&[command, "status"], &home.0);
+        assert_eq!(default.0, 0, "{default:?}");
+        assert!(default.1.contains("\"passive\""));
+        let explicit = run(
+            &[command, "status", "--state-dir", primary.to_str().unwrap()],
+            &home.0,
+        );
+        assert_ne!(explicit.0, 0);
+    }
+    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(run(&["monitor", "status"], &home.0).0, 0);
+}

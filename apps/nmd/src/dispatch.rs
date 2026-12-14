@@ -221,6 +221,10 @@ pub fn execute(args: &[OsString]) -> i32 {
         }
     }
     let uid = current_euid();
+    #[cfg(target_os = "macos")]
+    if uid.is_some_and(|id| id != 0) && crate::macos::cli::handles(args) {
+        return with_checkout(|root| crate::macos::cli::run(root, args));
+    }
     #[cfg(target_os = "linux")]
     let uid = if admin { None } else { uid };
     match route(args, uid) {

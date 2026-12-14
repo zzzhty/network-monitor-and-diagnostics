@@ -181,11 +181,14 @@ struct Resolved {
 
 fn resolve(root: &Path, gui: bool, help: bool) -> Result<Resolved, Fail> {
     let platform = host_platform();
+    #[cfg(not(target_os = "macos"))]
     let mut state_dir = managed::default_state_dir();
     let mut config_file = None;
     let mut sources_dir = None;
     let mut deploy = false;
     let installed = managed::home_matches(root)?;
+    #[cfg(target_os = "macos")]
+    let mut state_dir = managed::macos_state_dir(root, installed);
     if platform == "linux" {
         sources_dir = Some(user_config_dir().join("egress"));
         if installed {

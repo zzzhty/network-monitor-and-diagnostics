@@ -2,7 +2,7 @@
 
 `apps/desktop/src-tauri` 管理窗口、托盘、系统通知和自己启动的面板进程。
 桌面窗口与浏览器加载同一份 `web/` 页面，所有业务写操作都走回环 HTTP API。
-Linux 业务逻辑与桌面壳管理由 Rust 提供。图形部署使用 pkexec，特权检查需要[管理员程序](../runbook.md#linux-管理员程序)。macOS 守护操作仍有 Python 依赖。前端组件化与依赖升级见
+Linux 业务逻辑与桌面壳管理由 Rust 提供。图形部署使用 pkexec，特权检查需要[管理员程序](../runbook.md#linux-管理员程序)。macOS 管理安装里的 `desktop status` 和桌面命令帮助已支持匹配的 Rust 产物，安装、卸载、自启管理和部分守护操作仍需 Python。前端组件化与依赖升级见
 [桌面与面板目标架构](rust-single-binary.md#桌面与面板目标架构)。
 
 ## 壳做什么、不做什么

@@ -5,8 +5,10 @@ macOS 是桌面机。NMD 在这里的定位是监控（monitor）和诊断（dia
 在一台新的 Mac 上把实验性常驻守护装起来的命令顺序，见下文「新机器：实验性常驻守护」。那不是与 Clash Verge Rev 一起用时的默认路径。
 平台分工见 [跨平台分工](platforms.md)。
 
-需要机器上已有的 Python 3.9+ 与 Bash；诊断、SQLite 和 HTTP 使用 Python 标准库。
-不要求安装 PyYAML、Node 或其他运行时；来源管理的既有可选依赖只用于 Linux 功能。
+Bash 入口按 Git 提交和文件权限选择 Rust 产物。源码检出可用 `cargo build --locked --manifest-path apps/nmd/Cargo.toml` 构建，再运行 `./nmd version --build` 核对。工作树有未提交改动时要重新构建，提交号本身不能证明改动已编入。
+匹配的 Rust 产物支持采集、SQLite 快照、面板、顶层 `status` 和 `macos daemon` 的 `init`、`on-boot`、`status`、`takeover-stop`。停止接管会请求守护恢复网络，不能作为只读检查。
+普通用户直接执行 `onboard`、`macos preflight` 和 `macos geodata ensure` 也走 Rust。预检只读。引导和补齐地理数据会按需下载，均不启动接管。用户工具保留旧配置的 `dns-mode=disabled`，Rust 常驻接管仍要求 native DNS。
+管理安装的 `desktop status` 由 Rust 读取应用包、旧收据和自启文件。安装、更新、`apply`、`refresh`、守护启停、启动接管、桌面安装卸载、自启变更和人工恢复等仍需 Python 3.9+。这些流程内部仍使用原来的预检和地理数据准备逻辑。没有匹配产物时也会使用 Python 兼容入口。日常使用无需 Node 或 PyYAML。详见[阶段 12 执行顺序](rust-single-binary.md#阶段-12-macos-执行顺序)。
 当前界面是浏览器面板；可选的用户级 Tauri 桌面壳（需 Rust 工具链）提供
 `~/Applications/NMD.app` 包装，见 [desktop.md](desktop.md)。
 
@@ -293,13 +295,15 @@ nmd_state=$(mktemp -d "${TMPDIR:-/tmp}/nmd-local.XXXXXX")
 
 去掉 `--once` 才会持续前台采样，Ctrl+C 结束；关闭 GUI 不会停止这个独立采集器。
 `--state-dir` 必须由当前账户独占且目录为 0700、文件为 0600；读取者必须同 UID。
-未指定路径时仍遵循绝对 `XDG_STATE_HOME/nmd-monitor` 或 `~/.local/state/nmd-monitor`。
+未指定路径时，Rust 源码入口使用绝对的 `$XDG_STATE_HOME/nmd-monitor` 或 `~/.local/state/nmd-monitor`。受管入口优先使用受信 `daemon.json` 的 `takeover.state_dir`，其次用安装记录中的 `stateDir`。如果首选目录属于 root 或不满足采集器的私有权限要求，用户采集器会改用同级的 `<目录名>-user`。该目录已有用户数据库时，默认快照与独立面板也读取它。显式 `--state-dir` 始终只使用指定路径，权限不合格就报错。
+
+旧版出现 `PermissionError` 时，先确认用户采集器使用的目录。默认安装可用 `nmd monitor status --state-dir "$HOME/.local/state/nmd-monitor-user"` 读取。不要放宽 root 接管目录的权限。
 开发验证请使用合成目标和配置，避免把真实网络配置或密钥作为测试输入。
 
 ## 平台实现与验证范围
 
-`nmd` 通过 Python 标准库解析源码/命令链接路径，保留参数与 stdin，无 GNU readlink 依赖。
-`nmd_platform.py` 隔离 Linux 的 `/sys`、`/proc`、systemctl 与 Darwin 的只读元数据命令。
+`nmd` 用 Bash 解析命令链接，保留参数与 stdin，不依赖 GNU readlink。
+[只读采集](../apps/nmd/src/localobs/readonly.rs)在显式开启后运行固定的系统查询。命令超时或输出超限只影响对应观测项。检查 `macos_readonly` 内各项状态，不能只看采集器的 `fresh`。
 共享状态目录仍逐级 no-follow 校验所有权、私有权限、链接和目录身份；Linux 使用 procfs
 描述符路径，macOS 使用 `/.vol/<device>/<inode>` 并先验证身份，保持目录改名后指向原对象。
 Apple 将此路径机制定义为兼容行为，未来 OS 或部分文件系统可能不支持；此时失败关闭，
