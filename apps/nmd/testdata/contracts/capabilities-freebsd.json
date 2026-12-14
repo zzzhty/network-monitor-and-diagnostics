@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "component": "nmd-observability",
+  "read_only_gui": true,
+  "local_egress_control": false,
+  "commands": [
+    "monitor run",
+    "monitor status",
+    "monitor config-check",
+    "gui"
+  ],
+  "platform": "freebsd",
+  "supported_platforms": [
+    "linux",
+    "macos",
+    "windows"
+  ],
+  "network_mutations": false,
+  "native_desktop": false,
+  "local_observations": {
+    "interfaces": false,
+    "ipv4_routes": false,
+    "systemd_services": false
+  },
+  "background_service": false,
+  "background_mechanism": null,
+  "limitations": []
+}
