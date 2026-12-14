@@ -11,14 +11,14 @@ jobs:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Shell syntax
         run: |
-          for script in install.sh fetch-assets.sh nmd local-setup.sh vps-setup.sh; do
+          for script in install.sh fetch-assets.sh nmd local-setup.sh vps-setup.sh scripts/build-nmd.sh scripts/nmd-admin.sh; do
             bash -n "$script"
           done
       - name: Python syntax and SQLite runtime
@@ -31,6 +31,10 @@ jobs:
         run: |
           python3 -m pip install --target "$RUNNER_TEMP/nmd-source-deps" -r requirements-sources.txt
           echo "PYTHONPATH=$RUNNER_TEMP/nmd-source-deps" >> "$GITHUB_ENV"
+      - name: Build Linux CLI for launcher and deployment regressions
+        run: |
+          ./scripts/build-nmd.sh
+          ./tests/linux-release.sh
       - name: Isolated regression tests
         # live_proxy_failure.py is intentionally excluded: it mutates real networking.
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v

@@ -229,3 +229,270 @@ fn dry_run_panel_is_served_by_this_binary() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_source_cycle_clears_old_policy_without_an_interpreter() {
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let home = Temp::new();
+    let root = &home.0;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = root.join("egress");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = root.join("monitor.json");
+    fs::write(&config, "{}").unwrap();
+    let trap = root.join("python3");
+    fs::write(
+        &trap,
+        "#!/bin/sh\necho invoked >> \"$HOME/called\"\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&trap, fs::Permissions::from_mode(0o700)).unwrap();
+    let cycle = || {
+        let result = Command::new(bin())
+            .args(["monitor", "run", "--once", "--config"])
+            .arg(&config)
+            .arg("--sources-dir")
+            .arg(&dir)
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env(
+                "PATH",
+                std::env::join_paths([root.as_path(), std::path::Path::new("/usr/bin")]).unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    cycle();
+    let db = rusqlite::Connection::open(root.join("state/nmd-monitor/monitor.sqlite3")).unwrap();
+    db.execute_batch(r#"INSERT OR REPLACE INTO metadata(key,value) VALUES ('auto_fault','{"kind":"old"}'),('auto_runtime','{"legacy":true}')"#).unwrap();
+    cycle();
+    assert!(!root.join("called").exists());
+    let meta = |key: &str| {
+        db.query_row("SELECT value FROM metadata WHERE key=?1", [key], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(meta("auto_fault"), "null");
+    assert_eq!(meta("auto_runtime"), "{}");
+    let registry = dir.join("sources.json");
+    let save = |text: &str| {
+        fs::write(&registry, text).unwrap();
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    save(
+        r#"{
+        "schema_version":1, "cache":{}, "selected":null,
+        "sources":{"a":{"kind":"tailnet","server":"100.64.0.1","port":1080}},
+        "auto":{"version":3,"enabled":true,"paused":false,
+            "fail_after":2,"recover_after":2,"cooldown":2,
+            "candidates":[{"source":"a","node":"nmd-a-00000000000000000000"},
+                          {"source":"a","node":"nmd-a-11111111111111111111"}]}
+    }"#,
+    );
+    cycle();
+    let suspended = meta("auto_runtime");
+    assert!(suspended.contains("suspended"), "{suspended}");
+    let remains_suspended = || {
+        cycle();
+        assert_eq!(meta("auto_runtime"), suspended);
+    };
+    save(r#"{"schema_version":1,"sources":false,"cache":{}}"#);
+    remains_suspended();
+    save("{");
+    remains_suspended();
+    assert!(meta("auto_fault").contains("auto_cycle_failed"));
+    fs::remove_file(&registry).unwrap();
+    symlink("missing", &registry).unwrap();
+    remains_suspended();
+    fs::remove_file(&registry).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    remains_suspended();
+    assert!(!root.join("called").exists());
+}
+
+#[test]
+fn native_probes_record_loopback_results_without_a_python_interpreter() {
+    use std::net::TcpListener;
+    let home = Temp::new();
+    let root = &home.0;
+    let cfg = root.join("monitor.json");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let refused = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = refused.local_addr().unwrap().port();
+    drop(refused);
+    let responder = std::thread::spawn(move || {
+        for mut stream in listener.incoming().take(2).flatten() {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+        }
+    });
+    // Use the collector's default deadline. On Windows a loopback refusal
+    // can take longer than two seconds to reach the socket.
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"{{"probes":[
+        {{"id":"resolve","type":"dns","target":"127.0.0.1"}},
+        {{"id":"open","type":"tcp","target":"127.0.0.1:{port}"}},
+        {{"id":"closed","type":"tcp","target":"127.0.0.1:{closed}"}},
+        {{"id":"invalid","type":"tls","target":"127.0.0.1:{port}"}},
+        {{"id":"disabled","type":"tcp","target":"127.0.0.1:{closed}","enabled":false}}
+    ]}}"#
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let trap = root.join("python3");
+        std::fs::write(
+            &trap,
+            format!("#!/bin/sh\ntouch '{}/called'\nexit 1\n", root.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(trap, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let state = root.join("history");
+    let mut cmd = Command::new(bin());
+    cmd.args(["monitor", "run", "--once", "--config"])
+        .arg(cfg)
+        .arg("--state-dir")
+        .arg(&state)
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("NMD_REQUIRE_SAFE_PYTHON", "1")
+        .env_remove("NMD_PYTHON");
+    #[cfg(unix)]
+    cmd.env(
+        "PATH",
+        std::env::join_paths([root.as_path(), std::path::Path::new("/usr/bin")]).unwrap(),
+    );
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!root.join("called").exists());
+    let db = rusqlite::Connection::open(state.join("monitor.sqlite3")).unwrap();
+    for (id, status, error, keys) in [
+        ("resolve", "success", None, "dns"),
+        ("open", "success", None, "dns,connect,total"),
+        ("closed", "failure", Some("connect_error"), ""),
+        ("invalid", "failure", Some("tls_error"), ""),
+        ("disabled", "skipped", Some("disabled"), ""),
+    ] {
+        let row: (String, Option<String>, String, String) = db
+            .query_row(
+                "SELECT json_extract(payload,'$.status'), json_extract(payload,'$.error'),
+                    coalesce((SELECT group_concat(key) FROM json_each(payload,'$.timings')),''),
+                    payload FROM samples WHERE json_extract(payload,'$.id')=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (row.0.as_str(), row.1.as_deref(), row.2.as_str()),
+            (status, error, keys),
+            "{id}"
+        );
+        assert!(!row.3.contains("127.0.0.1"));
+    }
+    responder.join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn channels_share_private_cache_and_stage_only_the_selected_provider_first() {
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let home = Temp::new();
+    let root = &home.0;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let sources = root.join("egress");
+    let definition = root.join("source.json");
+    fs::write(
+        &definition,
+        r#"{"kind":"subscription","url":"https://example.invalid/private-token"}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&definition, fs::Permissions::from_mode(0o600)).unwrap();
+    let invoke = |alias: &str, words: &[&str]| {
+        Command::new(bin())
+            .arg(alias)
+            .arg("--sources-dir")
+            .arg(&sources)
+            .args(words)
+            .env("HOME", root)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap()
+    };
+    let add = invoke(
+        "source",
+        &["add", "sub", "--file", definition.to_str().unwrap()],
+    );
+    assert!(add.status.success(), "{add:?}");
+    let provider = repo().join("tests/fixtures/provider.yaml");
+    let refresh = invoke(
+        "channel",
+        &["refresh", "sub", "--fixture", provider.to_str().unwrap()],
+    );
+    assert!(refresh.status.success(), "{refresh:?}");
+    let nodes = invoke("source", &["nodes", "--json"]);
+    assert!(nodes.status.success());
+    let view: Value = serde_json::from_slice(&nodes.stdout).unwrap();
+    let selected = view["nodes"][1]["id"].as_str().unwrap();
+    assert!(invoke("channel", &["select", selected, "--defer"])
+        .status
+        .success());
+    let share = invoke("source", &["export"]);
+    let text = String::from_utf8(share.stdout).unwrap();
+    assert!(!text.contains("SYNTHETIC") && !text.contains("private-token"));
+    let denied = invoke("channel", &["remove", "sub"]);
+    assert!(!denied.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&denied.stderr).unwrap()["error"],
+        "selected_source_choose_another_first"
+    );
+
+    let output = root.join("config.yaml");
+    let rendered = Command::new(bin())
+        .args(["--nmd-source-backend", "render", "--template"])
+        .arg(repo().canonicalize().unwrap().join("config.yaml"))
+        .arg("--output")
+        .arg(&output)
+        .arg("--sources-dir")
+        .arg(&sources)
+        .env("HOME", root)
+        .output()
+        .unwrap();
+    assert!(rendered.status.success(), "{rendered:?}");
+    assert!(rendered.stdout.is_empty() && rendered.stderr.is_empty());
+    let config: Value = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+    assert_eq!(config["allow-lan"], false);
+    assert_eq!(config["proxy-groups"][0]["use"], json!(["nmd-sub"]));
+    assert_eq!(
+        config["rules"].as_array().unwrap().last().unwrap(),
+        "MATCH,NMD-EXIT"
+    );
+    let file = root.join(
+        config["proxy-providers"]["nmd-sub"]["path"]
+            .as_str()
+            .unwrap(),
+    );
+    let contents: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(contents["proxies"][0]["name"], selected);
+    for item in contents["proxies"].as_array().unwrap() {
+        assert!(item.get("display").is_none());
+        assert!(item.get("interface-name").is_none());
+    }
+    for path in [file, output, sources.join("sources.json")] {
+        assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+    }
+}

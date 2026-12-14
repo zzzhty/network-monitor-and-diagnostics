@@ -43,7 +43,7 @@ NMD 生命周期：
   diagnostics  可选设备探测；通过 NMD_TAILNET_HOST / NMD_LAN_HOST 配置目标
   环境变量: NMD_VPS_TS_IP / NMD_VPS_PUB 配置旧 VPS 地址及期望出口（默认读 /etc/mihomo/nmd-local.env）
   logs         查看最近 50 条 mihomo 日志
-  start        启动已部署配置，不改开机自启或 Tailscale 偏好
+  start        启动已部署配置。请先在 Tailscale 中取消选择 exit node，不改开机自启
   stop         停止 mihomo、清 DNS 缓存；保留 Tailscale 和直连网络
   restart      校验已部署配置并重启
   enable       开机自启（不立即启动）
@@ -52,8 +52,6 @@ NMD 生命周期：
   apply        部署当前配置和 DNS，并把 checkout 里的地理数据装进 /etc/mihomo。不更换已有的 /usr/bin/mihomo。保持原来的启停状态
   mihomo-update  只升级本机 /usr/bin/mihomo。核对 SHA-256 通过后才停服务、更换、再启动，然后自动执行 geo-update。不改配置
   geo-update   只核对并升级 geoip.metadb 与 GeoSite.dat。不更换 mihomo。也可以单独运行
-  cutover      检查 VPS 后关闭 exit node，应用并启动分流、设为自启
-  rollback     停止分流并取消自启，显式恢复 VPS exit node（仍依赖 VPS）
   test-stop    临时停机验证 Tailscale 连通性，结束时恢复原来的启停状态
 nmd update 只快进代码，不在本脚本里。apply 不升级已有核心。
 mihomo-update 核对并更换核心后自动执行 geo-update。单独更新地理数据用 geo-update。

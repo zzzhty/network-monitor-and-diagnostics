@@ -203,8 +203,15 @@ fn accept_loop(listener: TcpListener, panel: Arc<Panel>, stop: &AtomicBool) -> R
 }
 
 fn handle(mut stream: TcpStream, panel: Arc<Panel>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    // Accepted sockets can inherit the listener's nonblocking mode. Only
+    // the accept loop polls. A worker must wait for fragmented requests.
+    let timeout = Some(Duration::from_secs(5));
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_read_timeout(timeout).is_err()
+        || stream.set_write_timeout(timeout).is_err()
+    {
+        return;
+    }
     let port = stream.local_addr().map(|addr| addr.port()).unwrap_or(0);
     let mut header = Vec::new();
     let mut buf = [0_u8; 1024];
@@ -419,11 +426,7 @@ fn sources_get(stream: &mut TcpStream, panel: &Panel) -> std::io::Result<()> {
             ]),
         );
     };
-    match bridge::call(
-        &panel.scripts,
-        "public_status",
-        &obj(&[("dir", Json::String(dir.display().to_string()))]),
-    ) {
+    match crate::egress::action(dir, &panel.scripts, "/api/sources", &Json::Null) {
         Ok(value) => write_json(stream, 200, &value),
         Err(_) => write_json(
             stream,
@@ -1025,75 +1028,7 @@ fn egress_post(stream: &mut TcpStream, panel: &Panel, path: &str, body: &Json) {
         );
         return;
     }
-    let dir_json = Json::String(dir.display().to_string());
-    let result = match path {
-        "/api/channels" => bridge::call(
-            &panel.scripts,
-            "put_source",
-            &obj(&[
-                ("dir", dir_json),
-                ("id", object_get(body, "id").cloned().unwrap_or(Json::Null)),
-                (
-                    "definition",
-                    object_get(body, "definition")
-                        .cloned()
-                        .unwrap_or(Json::Null),
-                ),
-            ]),
-        ),
-        "/api/channels/rename" => bridge::call(
-            &panel.scripts,
-            "rename_source",
-            &obj(&[
-                ("dir", dir_json),
-                ("id", object_get(body, "id").cloned().unwrap_or(Json::Null)),
-                (
-                    "display_name",
-                    object_get(body, "display_name")
-                        .cloned()
-                        .unwrap_or(Json::Null),
-                ),
-            ]),
-        ),
-        "/api/channels/refresh" => bridge::call(
-            &panel.scripts,
-            "refresh",
-            &obj(&[
-                ("dir", dir_json),
-                ("id", object_get(body, "id").cloned().unwrap_or(Json::Null)),
-            ]),
-        ),
-        "/api/egress/select" => bridge::call(
-            &panel.scripts,
-            "select",
-            &obj(&[
-                ("dir", dir_json),
-                (
-                    "node",
-                    object_get(body, "node").cloned().unwrap_or(Json::Null),
-                ),
-            ]),
-        ),
-        "/api/egress/delay" => bridge::call(
-            &panel.scripts,
-            "delay",
-            &obj(&[
-                ("dir", dir_json),
-                (
-                    "node",
-                    object_get(body, "node").cloned().unwrap_or(Json::Null),
-                ),
-            ]),
-        ),
-        "/api/egress/diagnose" => {
-            bridge::call(&panel.scripts, "diagnose", &obj(&[("dir", dir_json)]))
-        }
-        _ => bridge::call(
-            &panel.scripts,
-            "auto_configure",
-            &obj(&[("dir", dir_json), ("body", body.clone())]),
-        ),
-    };
+    let result = crate::egress::action(dir, &panel.scripts, path, body);
     match result {
         Ok(value) => {
             let _ = write_json(stream, 200, &value);
@@ -1226,26 +1161,21 @@ fn start_deployment(panel: &Arc<Panel>, node: Option<String>) -> Option<Json> {
 }
 
 fn finish_deployment(panel: Arc<Panel>, node: Option<String>) {
-    let root = panel.deploy_root.clone().unwrap_or_default();
     let node_json = match &node {
         Some(value) => Json::String(value.clone()),
         None => Json::Null,
     };
-    let result = bridge::call(
-        &panel.scripts,
-        "apply",
-        &obj(&[
-            ("root", Json::String(root.display().to_string())),
-            ("node", node_json.clone()),
-        ]),
-    )
-    .unwrap_or_else(|_| {
-        obj(&[
-            ("status", Json::String("failed".into())),
-            ("applied", Json::Bool(false)),
-            ("error", Json::String("deployment_failed".into())),
-        ])
-    });
+    #[cfg(target_os = "linux")]
+    let result = crate::lifecycle::dashboard_apply(
+        panel.deploy_root.as_deref().expect("deployment capability"),
+        node.as_deref(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let result = obj(&[
+        ("status", Json::String("failed".into())),
+        ("applied", Json::Bool(false)),
+        ("error", Json::String("deployment_unavailable".into())),
+    ]);
     let mut pairs = vec![
         ("schema_version".into(), Json::Int(1)),
         ("node".into(), node_json),
@@ -1512,6 +1442,34 @@ fn set_cloexec(fd: libc::c_int) -> bool {
 mod tests {
     use super::http_date;
     use super::node_id;
+
+    #[test]
+    fn accepted_nonblocking_socket_waits_for_the_rest_of_the_headers() {
+        use super::{handle, Arc, Duration, Panel, Read, TcpListener, TcpStream, Write};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client
+            .write_all(b"GET /api/capabilities HTTP/1.0\r\n")
+            .unwrap();
+        let peer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            write!(client, "Host: {addr}\r\n\r\n").unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.0 200 OK"), "{response:?}");
+        });
+        let unused = std::env::temp_dir();
+        let panel = Panel::new(unused.clone(), None, None, None, unused.clone(), unused);
+        handle(server, Arc::new(panel));
+        peer.join().unwrap();
+    }
 
     #[test]
     fn epoch_date_is_thursday() {

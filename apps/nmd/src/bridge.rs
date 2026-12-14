@@ -1,9 +1,12 @@
 //! One-shot `python3 -c` calls for the pieces phase 3 does not reimplement:
-//! egress source control, dashboard apply, and an enabled macOS readonly collect.
+//! macOS daemon exits and an enabled macOS readonly collect.
 //! The payload is stdin JSON. The long-running process stays the nmd binary.
 //! On Windows the interpreter is the same `NMD_PYTHON` choice as delegation.
 //! A missing or blocked interpreter is unavailable. It is not a PATH search
 //! that can start a uv launcher Smart App Control blocks.
+
+#[cfg(any(windows, test))]
+mod windows;
 
 use crate::jsonutil::{dumps, object_get, parse_json, Json};
 use std::ffi::{OsStr, OsString};
@@ -18,11 +21,9 @@ pub enum BridgeError {
 
 const BRIDGE: &str = r#"
 import json, os, sys
-from pathlib import Path
 
 def _claim_stdout():
-    # Children inherit fd 1. A dashboard apply runs local-setup.sh, which
-    # prints deployment and PASS lines on that fd. Point it at the null
+    # Children inherit fd 1. Point that stream at the null
     # device and keep the original pipe for the one JSON object below.
     sys.stdout.flush()
     saved = os.dup(sys.stdout.fileno())
@@ -61,32 +62,9 @@ def source_error(exc):
     return type(exc).__name__ == "SourceError"
 
 try:
-    if op == "public_status":
-        import egress_sources
-        finish(True, egress_sources.public_status(payload["dir"], include_display=True))
-    elif op == "auto_evaluate":
-        try:
-            import egress_sources
-        except ImportError:
-            finish(True, {"outcome": "off"})
-        else:
-            events = []
-            def emit(kind, detail):
-                events.append({"kind": kind, "detail": detail})
-            try:
-                runtime = egress_sources.auto_evaluate(payload["dir"], payload.get("runtime") or {}, emit)
-            except egress_sources.SourceError:
-                finish(True, {"outcome": "source", "events": events})
-            except Exception:
-                finish(True, {"outcome": "error", "events": events})
-            else:
-                finish(True, {"outcome": "ok", "runtime": runtime, "events": events})
-    elif op == "macos_collect":
+    if op == "macos_collect":
         import macos_readonly
         finish(True, macos_readonly.collect(payload["platform"], payload["settings"]))
-    elif op == "apply":
-        import manager
-        finish(True, manager.apply_from_dashboard(Path(payload["root"]), payload.get("node")))
     elif op == "daemon_exits":
         import nmd_daemon
         import macos_prepare
@@ -133,30 +111,7 @@ try:
                 },
             })
     else:
-        import egress_sources
-        directory = payload["dir"]
-        store = egress_sources.Store(directory)
-        if op == "put_source":
-            egress_sources.put_source(store, payload["id"], payload["definition"])
-            finish(True, {"result": "saved_pending_apply"})
-        elif op == "rename_source":
-            egress_sources.rename_source(store, payload["id"], payload["display_name"])
-            finish(True, {"result": "channel_renamed"})
-        elif op == "refresh":
-            egress_sources.refresh(store, payload["id"])
-            finish(True, {"result": "refreshed_pending_apply"})
-        elif op == "select":
-            egress_sources.select(store, payload["node"])
-            finish(True, {"result": "selected_and_observed", "active": payload["node"]})
-        elif op == "delay":
-            finish(True, egress_sources.delay_test(directory, payload["node"]))
-        elif op == "diagnose":
-            import egress_diagnose
-            finish(True, egress_diagnose.build_report(directory))
-        elif op == "auto_configure":
-            finish(True, egress_sources.auto_configure(store, payload["body"]))
-        else:
-            finish(False)
+        finish(False)
 except Exception as exc:
     if source_error(exc):
         finish(False, source_error=str(exc))
@@ -242,7 +197,7 @@ fn bridge_program_for(
 #[cfg(any(windows, test))]
 fn bridge_from_path(path: Option<&OsStr>) -> Option<OsString> {
     for name in ["python", "python3"] {
-        if let Some(found) = crate::collect::windows_interpreter_on_path(name, path) {
+        if let Some(found) = windows::windows_interpreter_on_path(name, path) {
             return Some(found.into_os_string());
         }
     }
@@ -274,10 +229,10 @@ mod tests {
     use super::call;
     use crate::jsonutil::{object_get, Json};
 
-    const NOISY_MANAGER: &str = r#"
+    const NOISY_COLLECTOR: &str = r#"
 import os, subprocess, sys
 
-def apply_from_dashboard(root, node):
+def collect(platform, settings):
     os.write(1, b"PASS from-parent\n")
     subprocess.run(
         [sys.executable, "-c", "import os; os.write(1, b'PASS from-child\\n')"],
@@ -287,7 +242,7 @@ def apply_from_dashboard(root, node):
 "#;
 
     #[test]
-    fn apply_stdout_noise_stays_out_of_the_json() {
+    fn collector_stdout_noise_stays_out_of_the_json() {
         let dir = std::env::temp_dir().join(format!(
             "nmd-bridge-{}-{}",
             std::process::id(),
@@ -297,9 +252,12 @@ def apply_from_dashboard(root, node):
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("manager.py"), NOISY_MANAGER).unwrap();
-        let payload = Json::object([("root", Json::String(dir.display().to_string()))]);
-        let value = match call(&dir, "apply", &payload) {
+        std::fs::write(dir.join("macos_readonly.py"), NOISY_COLLECTOR).unwrap();
+        let payload = Json::object([
+            ("platform", Json::String("macos".into())),
+            ("settings", Json::Null),
+        ]);
+        let value = match call(&dir, "macos_collect", &payload) {
             Ok(value) => value,
             Err(crate::bridge::BridgeError::Source(error)) => {
                 panic!("bridge source error: {error}")

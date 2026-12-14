@@ -10,9 +10,48 @@ NMD_SOURCES_DIR=${NMD_SOURCES_DIR:-/etc/nmd/egress}
 # The manager passes the recorded scope across sudo as a path, never credentials.
 if [[ ${2:-} == --sources-dir && $# == 3 ]]; then NMD_SOURCES_DIR=$3; fi
 source_mode() { [[ -e "$NMD_SOURCES_DIR/sources.json" || -L "$NMD_SOURCES_DIR/sources.json" ]]; }
-source_backend() { python3 "$SETUP_DIR/scripts/egress_sources.py" "$@" --sources-dir "$NMD_SOURCES_DIR"; }
+native_backend() (
+  if [[ $EUID == 0 && $OSTYPE == linux* ]]; then
+    source "$SETUP_DIR/scripts/nmd-admin.sh" || return 1
+    nmd_admin_binary || return 1
+    return 0
+  fi
+  # Reuse the launcher checks for unprivileged staging and selector readback.
+  # A privileged deployment must never run a user checkout binary.
+  if [[ $EUID != 0 && $OSTYPE == linux* && -f "$SETUP_DIR/nmd" ]]; then
+    source "$SETUP_DIR/nmd"
+    local uid revision choice
+    uid=$(/usr/bin/id -u 2>/dev/null || true)
+    revision=$(nmd_checkout_revision "$SETUP_DIR" || true)
+    choice=$(nmd_choose_front_door "$SETUP_DIR" "$uid" "$revision")
+    uid=$(/usr/bin/id -u 2>/dev/null || true)
+    if nmd_may_exec_checkout_binary "$SETUP_DIR" "$uid" "$choice"; then
+      printf '%s\n' "$choice"
+      return 0
+    fi
+  fi
+  return 1
+)
+
+require_legacy_backend() {
+  if [[ $OSTYPE == linux* ]]; then
+    echo '缺少安全的 Rust 入口。普通用户请重新构建，特权操作需要管理员部署 /usr/local/libexec/nmd。' >&2
+    return 1
+  fi
+}
+
+source_backend() (
+  local binary
+  if binary=$(native_backend); then
+    if (( EUID == 0 )); then
+      exec "$binary" --nmd-source-backend "$SETUP_DIR" "$@" --sources-dir "$NMD_SOURCES_DIR"
+    fi
+    exec "$binary" --nmd-source-backend "$@" --sources-dir "$NMD_SOURCES_DIR"
+  fi
+  require_legacy_backend || return 1
+  exec python3 "$SETUP_DIR/scripts/egress_sources.py" "$@" --sources-dir "$NMD_SOURCES_DIR"
+)
 VPS_TS_DEFAULT=203.0.113.20
-VPS_PORT=1080
 # 仓库保持脱敏：203.0.113.10 是 RFC 5737 文档占位端点。真实 VPS 公网出口经
 # NMD_LOCAL_ENV（默认 /etc/mihomo/nmd-local.env）的 NMD_VPS_TS_IP / NMD_VPS_PUB
 # 注入。仓库里的服务地址同样只是文档占位，不能用来探测或部署。
@@ -73,7 +112,7 @@ usage() {
   diagnostics  可选设备探测；通过 NMD_TAILNET_HOST / NMD_LAN_HOST 配置目标
   环境变量: NMD_VPS_TS_IP / NMD_VPS_PUB 配置旧 VPS 地址及期望出口（默认读 /etc/mihomo/nmd-local.env）
   logs         查看最近 50 条 mihomo 日志
-  start        启动已部署配置，不改开机自启或 Tailscale 偏好
+  start        启动已部署配置。请先在 Tailscale 中取消选择 exit node，不改开机自启
   stop         停止 mihomo、清 DNS 缓存；保留 Tailscale 和直连网络
   restart      校验已部署配置并重启
   enable       开机自启（不立即启动）
@@ -82,8 +121,6 @@ usage() {
   apply        部署当前配置和 DNS，并把 checkout 里的地理数据装进 /etc/mihomo。不更换已有的 /usr/bin/mihomo。保持原来的启停状态
   mihomo-update  只升级本机 /usr/bin/mihomo。核对 SHA-256 通过后才停服务、更换、再启动，然后自动执行 geo-update。不改配置
   geo-update   只核对并升级 geoip.metadb 与 GeoSite.dat。不更换 mihomo。也可以单独运行
-  cutover      检查 VPS 后关闭 exit node，应用并启动分流、设为自启
-  rollback     停止分流并取消自启，显式恢复 VPS exit node（仍依赖 VPS）
   test-stop    临时停机验证 Tailscale 连通性，结束时恢复原来的启停状态
 nmd update 只快进代码，不在本脚本里。apply 不升级已有核心。
 mihomo-update 核对并更换核心后自动执行 geo-update。单独更新地理数据用 geo-update。
@@ -100,6 +137,31 @@ require_root() {
   fi
 }
 
+render_legacy() {
+  local template="$SETUP_DIR/config.yaml"
+  if [[ $VPS_PUB != "$VPS_PUB_DEFAULT" ]] && ! grep -Fq "$VPS_PUB_DEFAULT" "$template"; then
+    echo 'config.yaml 缺少公网出口占位字段；未部署。' >&2
+    return 1
+  fi
+  if [[ $VPS_TS_IP != "$VPS_TS_DEFAULT" ]] && ! grep -Eq "^[[:space:]]*server:[[:space:]]*${VPS_TS_DEFAULT//./[.]}[[:space:]]*$" "$template"; then
+    echo 'config.yaml 缺少旧 VPS 服务地址占位字段；未部署。' >&2
+    return 1
+  fi
+  # Replace complete IPv4 tokens only. A longer literal may share its prefix.
+  awk -v pub0="$VPS_PUB_DEFAULT" -v pub="$VPS_PUB" -v srv0="$VPS_TS_DEFAULT" -v srv="$VPS_TS_IP" '
+    function replace_ip(line, old, newval,    pos, left, right, out) {
+      while ((pos = index(line, old))) {
+        left = substr(line, 1, pos - 1)
+        right = substr(line, pos + length(old))
+        out = out left ((left ~ /[[:alnum:]_]$/ || right ~ /^[[:alnum:]_]/) ? old : newval)
+        line = right
+      }
+      return out line
+    }
+    { print replace_ip(replace_ip($0, pub0, pub), srv0, srv) }
+  ' "$template"
+}
+
 render_config() {
   if source_mode; then
     source_backend render --template "$SETUP_DIR/config.yaml" --output "$1"
@@ -107,19 +169,7 @@ render_config() {
   fi
   # $1 = destination. Inject operator-owned endpoints over both doc placeholders.
   local dest=$1
-  python3 - "$SETUP_DIR/config.yaml" "$VPS_PUB_DEFAULT" "$VPS_PUB" "$VPS_TS_DEFAULT" "$VPS_TS_IP" > "$dest" <<'PY' || return 1
-from pathlib import Path
-import re, sys
-text = Path(sys.argv[1]).read_text(encoding="utf-8")
-public_default, public, server_default, server = sys.argv[2:]
-if public != public_default and public_default not in text:
-    raise SystemExit('config.yaml 缺少公网出口占位字段；未部署。')
-if server != server_default and not re.search(r'(?m)^\s*server:\s*' + re.escape(server_default) + r'\s*$', text):
-    raise SystemExit('config.yaml 缺少旧 VPS 服务地址占位字段；未部署。')
-for default, value in ((public_default, public), (server_default, server)):
-    text = re.sub(r'\b' + re.escape(default) + r'\b', value, text)
-print(text, end='')
-PY
+  render_legacy > "$dest" || return 1
   chmod 644 "$dest"
 }
 
@@ -199,11 +249,17 @@ activate_dns() {
 
 ensure_no_exit_node() {
   # A selected exit node would retain a VPS dependency after stopping mihomo.
+  local binary
+  if binary=$(native_backend); then
+    tailscale debug prefs | "$binary" --nmd-tailscale no-exit
+    return
+  fi
+  require_legacy_backend || return 1
   tailscale debug prefs | python3 -c '
 import json,sys
 p=json.load(sys.stdin)
 if p.get("ExitNodeID") or p.get("ExitNodeIP"):
-    sys.exit("已选择 Tailscale exit node；请用 cutover 显式迁移后再启动分流。")'
+    sys.exit("已选择 Tailscale exit node。请先在 Tailscale 中取消选择，再启动分流。")'
 }
 
 wait_running() {
@@ -263,18 +319,25 @@ status() {
   systemctl show mihomo -p LoadState -p ActiveState -p SubState -p Result -p UnitFileState
   ip -br addr show mihomo 2>/dev/null || echo '(无 mihomo TUN)'
   echo '== Tailscale =='
-  if ! tailscale status --json | python3 -c '
+  local binary
+  if binary=$(native_backend); then
+    tailscale status --json | "$binary" --nmd-tailscale status || failed=1
+    tailscale debug prefs | "$binary" --nmd-tailscale prefs || failed=1
+  else
+    require_legacy_backend || return 1
+    if ! tailscale status --json | python3 -c '
 import json,sys
 d=json.load(sys.stdin)
 print("state:",d.get("BackendState"),"online:",d.get("Self",{}).get("Online"))
 print("health:",d.get("Health") or [])
 sys.exit(0 if d.get("BackendState")=="Running" and d.get("Self",{}).get("Online") else 1)'; then
-    failed=1
-  fi
-  tailscale debug prefs | python3 -c '
+      failed=1
+    fi
+    tailscale debug prefs | python3 -c '
 import json,sys
 p=json.load(sys.stdin)
 print("accept-dns:",p.get("CorpDNS"),"exit-node:",p.get("ExitNodeIP") or p.get("ExitNodeID") or "none")' || failed=1
+  fi
   echo '== 路由 =='
   ip rule show
   if source_mode; then
@@ -316,7 +379,13 @@ peer_probe() {
 tailscale_checks() {
   local failed=0 route destination
   ensure_no_exit_node || failed=1
-  probe 'Tailscale 域名返回真实 IP' timeout 20 python3 "$SETUP_DIR/scripts/check-tailscale-dns.py" || failed=1
+  local binary
+  if binary=$(native_backend); then
+    probe 'Tailscale 域名返回真实 IP' timeout 20 "$binary" --nmd-tailscale dns || failed=1
+  else
+    require_legacy_backend || return 1
+    probe 'Tailscale 域名返回真实 IP' timeout 20 python3 "$SETUP_DIR/scripts/check-tailscale-dns.py" || failed=1
+  fi
   probe 'Tailscale 登录 HTTPS' curl --noproxy '*' --connect-timeout 4 --max-time 10 \
     -fsS -o /dev/null https://login.tailscale.com/ || failed=1
   probe 'Tailscale 控制服务 HTTPS' curl --noproxy '*' --connect-timeout 4 --max-time 10 \
@@ -660,12 +729,8 @@ main() {
     if [[ $# != 3 || $2 != --sources-dir || $3 != /* ]]; then usage >&2; return 2; fi
     NMD_SOURCES_DIR=$3
   fi
-  if source_mode && [[ $cmd == cutover || $cmd == rollback ]]; then
-    echo '多来源模式不推断 exit node 回退；请查看 nmd source status，显式选择来源。旧 VPS cutover/rollback 仅适用于旧配置。' >&2
-    return 2
-  fi
   case $cmd in
-    verify|setup|apply|deploy|cutover|rollback|test-stop)
+    verify|setup|apply|deploy|test-stop)
       require_legacy_endpoint || return $? ;;
   esac
   case $cmd in
@@ -681,10 +746,16 @@ main() {
         journalctl -u mihomo -n 50 --no-pager
       fi
       return ;;
-    start|stop|restart|enable|disable|setup|apply|deploy|cutover|rollback|test-stop|mihomo-update|geo-update) ;;
+    start|stop|restart|enable|disable|setup|apply|deploy|test-stop|mihomo-update|geo-update) ;;
     *) echo "未知命令: $cmd" >&2; usage >&2; return 2 ;;
   esac
   if (( $# > 1 )); then require_root "$cmd" --sources-dir "$NMD_SOURCES_DIR"; else require_root "$cmd"; fi
+  if [[ $OSTYPE == linux* && $EUID == 0 ]]; then
+    case $cmd in
+      setup|apply|deploy|start|restart|test-stop)
+        native_backend >/dev/null || { echo '需要管理员部署 /usr/local/libexec/nmd，未开始操作。' >&2; return 1; } ;;
+    esac
+  fi
   case $cmd in
     start) start_service ;;
     stop) stop_service ;;
@@ -705,7 +776,7 @@ main() {
       check_source
       deploy_files
       activate_dns
-      echo '安装完成；使用 cutover 检查 VPS 并启动分流。'
+      echo '配置已部署。确认未选择 Tailscale exit node 后，运行 nmd start 启动分流，再运行 nmd verify 验证。需要开机自启时运行 nmd enable。'
       ;;
     mihomo-update)
       update_mihomo_binary
@@ -720,23 +791,6 @@ main() {
       else
         deploy_initial
       fi
-      ;;
-    cutover)
-      check_source
-      curl --noproxy '' --proxy "socks5h://$VPS_TS_IP:$VPS_PORT" \
-        --connect-timeout 4 --max-time 15 -fsS \
-        https://www.cloudflare.com/cdn-cgi/trace | grep -q "^ip=${VPS_PUB//./\\.}$"
-      tailscale set --exit-node= --accept-dns=true
-      apply_config
-      start_service
-      systemctl enable mihomo
-      verify
-      ;;
-    rollback)
-      stop_service
-      systemctl disable mihomo
-      tailscale set --accept-dns=true --exit-node="$VPS_TS_IP"
-      echo '已选择 VPS exit node；此模式仍依赖 VPS，不属于故障直连。'
       ;;
     test-stop) test_stop ;;
   esac

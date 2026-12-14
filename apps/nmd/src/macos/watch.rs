@@ -107,6 +107,7 @@ fn run_with_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::macos::write_fixture;
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
@@ -133,13 +134,13 @@ mod tests {
             ));
             fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
             for name in [SNAPSHOT, NEWER] {
-                fs::write(
+                write_fixture(
                     scratch.join(name),
                     r#"{"tailscale":{"prefs":{}},"dns":{"services":[]}}"#,
                 )
                 .unwrap();
             }
-            fs::write(
+            write_fixture(
                 scratch.join("rollback-pin.json"),
                 format!(r#"{{"snapshot":"{NEWER}"}}"#),
             )
@@ -151,7 +152,7 @@ mod tests {
                 r#"{{"schema_version":1,"label":"io.github.zzzhty.nmd-daemon","phase":"{phase}","snapshot_name":"{snapshot}","watch_ticket":"{ticket}","rollback_deadline_unix":{deadline}}}"#
             );
             let pending = self.0.join(".new-session");
-            fs::write(&pending, bytes).unwrap();
+            write_fixture(&pending, bytes).unwrap();
             fs::rename(pending, self.0.join("daemon-session.json")).unwrap();
         }
         fn spawn(&self, max_lease_ms: u64) -> Child {
@@ -285,7 +286,7 @@ mod tests {
             r#"{"mutation_eligible":false,"#,
             1,
         );
-        fs::write(&journal, uncommitted).unwrap();
+        write_fixture(&journal, uncommitted).unwrap();
         let mut child = state.spawn(4000);
         state.wait_for_ready(&mut child);
         drop(child.stdin.take());

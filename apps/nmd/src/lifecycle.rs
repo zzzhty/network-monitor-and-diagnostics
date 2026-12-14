@@ -35,8 +35,68 @@ struct Call<'a> {
     external: &'a dyn Fn(&[String]) -> Result<(), Fail>,
 }
 
-struct LockGuard {
+pub(crate) struct LockGuard {
     _file: File,
+}
+
+#[cfg(target_os = "linux")]
+pub fn monitor_cli(root: &Path, action: &str, remove_cli: bool) -> i32 {
+    finish((|| {
+        crate::managed::require_managed(root, "linux")?;
+        let _lock = lock(&root.join(".git/nmd.lock"))?;
+        let scope = crate::managed::scope_name(root, "linux")?;
+        let config = setting_get(root, "configDir")?;
+        scope_install::manage_monitor(
+            root,
+            &scope,
+            Path::new(&config),
+            action,
+            current_euid_or_max(),
+            &live_external,
+        )?;
+        if action == "uninstall" {
+            setting_set(root, "monitorInstalled", "false")?;
+            if remove_cli {
+                let bin = PathBuf::from(setting_get(root, "binDir")?);
+                if !bin.is_absolute() {
+                    return Err(msg("命令目录必须是绝对路径。"));
+                }
+                let link = bin.join("nmd");
+                if is_symlink(&link) && link_target(&link)? == root.join("nmd") {
+                    fs::remove_file(&link).map_err(|e| py_os(&e, &link))?;
+                }
+                live_print("已卸载 monitor 和所属命令链接；保留代码、配置与历史，不影响 mihomo/tailscaled。\n");
+            }
+        }
+        Ok(())
+    })())
+}
+
+#[cfg(target_os = "linux")]
+pub fn network_cli(root: &Path, cmd: &str) -> i32 {
+    finish((|| {
+        crate::managed::require_managed(root, "linux")?;
+        let read_only = matches!(cmd, "status" | "check" | "verify" | "logs" | "diagnostics");
+        let _guard = if read_only {
+            None
+        } else {
+            Some(lock(&root.join(".git/nmd.lock"))?)
+        };
+        if cmd == "status" {
+            let scope = crate::managed::scope_name(root, "linux")?;
+            let remote = git(root, &["remote", "get-url", "origin"])?;
+            let head = git(root, &["rev-parse", "--short", "HEAD"])?;
+            let applied = setting_get(root, "appliedRevision")?;
+            let pending = setting_get(root, "pendingApply")?;
+            let state = if git(root, &["status", "--porcelain"])?.is_empty() {
+                "干净"
+            } else {
+                "有修改"
+            };
+            live_print(&format!("安装范围: {scope}\n管理目录: {}\n远端: {remote}\n管理版本: {head}\n上次部署并验证的版本: {}\n待应用: {}\n工作区: {state}\n",display_path(root),if applied.is_empty(){"尚未记录"}else{&applied},if pending.is_empty(){"true"}else{&pending}));
+        }
+        network_command(root, cmd)
+    })())
 }
 
 pub fn apply_cli(root: &Path) -> i32 {
@@ -107,14 +167,125 @@ fn apply_body(root: &Path) -> Result<(), Fail> {
     let root = python_resolve(root);
     crate::managed::require_managed(&root, "linux")?;
     let _lock = lock(&root.join(".git/nmd.lock"))?;
-    setting_set(&root, "pendingApply", "true")?;
-    ensure_assets(&root)?;
-    network_command(&root, "apply")?;
-    network_command(&root, "verify")?;
-    let head = git(&root, &["rev-parse", "HEAD"])?;
-    setting_set(&root, "appliedRevision", &head)?;
-    setting_set(&root, "pendingApply", "false")?;
-    Ok(())
+    apply_locked(&root, || {
+        ensure_assets(&root)?;
+        network_command(&root, "apply")?;
+        network_command(&root, "verify")
+    })
+}
+
+fn apply_locked(root: &Path, activate: impl FnOnce() -> Result<(), Fail>) -> Result<(), Fail> {
+    setting_set(root, "pendingApply", "true")?;
+    activate()?;
+    let head = git(root, &["rev-parse", "HEAD"])?;
+    setting_set(root, "appliedRevision", &head)?;
+    setting_set(root, "pendingApply", "false")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn dashboard_apply(root: &Path, node: Option<&str>) -> crate::jsonutil::Json {
+    dashboard_apply_with(root, node, Path::new("/usr/bin/pkexec"))
+}
+
+#[cfg(target_os = "linux")]
+fn dashboard_apply_with(root: &Path, node: Option<&str>, pkexec: &Path) -> crate::jsonutil::Json {
+    use crate::jsonutil::Json;
+    let fail = |error: &str, applied: bool| {
+        Json::object([
+            ("status", Json::String("failed".into())),
+            ("applied", Json::Bool(applied)),
+            ("error", Json::String(error.into())),
+        ])
+    };
+    if current_euid_or_max() == 0
+        || !matches!(crate::managed::linux_scope(root).as_deref(), Ok("user"))
+    {
+        return fail("deployment_unavailable", false);
+    }
+    if crate::managed::require_managed(root, "linux").is_err() {
+        return fail("deployment_failed", false);
+    }
+    let _guard = match lock(&root.join(".git/nmd.lock")) {
+        Ok(guard) => guard,
+        Err(Fail::Message(error)) if error == LOCK_BUSY => return fail("deployment_busy", false),
+        Err(_) => return fail("deployment_failed", false),
+    };
+    let Ok(sources) = source_directory(root) else {
+        return fail("deployment_failed", false);
+    };
+    if let Some(name) = node {
+        match crate::egress::deployment::known_node(root, &sources, name) {
+            Ok(true) => {}
+            Ok(false) => return fail("node_not_found", false),
+            Err(_) => return fail("deployment_failed", false),
+        }
+    }
+    // Keep all helper output away from the dashboard process' public streams.
+    // Only fixed status codes cross this boundary.
+    let mut error = "deployment_failed";
+    let result = apply_locked(root, || {
+        if ASSETS.iter().any(|name| !root.join(name).is_file()) {
+            let status = quiet_status(Command::new("bash").arg(root.join("fetch-assets.sh")))
+                .map_err(|_| msg(error))?;
+            if !status.success() {
+                return Err(msg(error));
+            }
+        }
+        let setup = root.join("local-setup.sh");
+        let auth = quiet_status(
+            Command::new(pkexec)
+                .arg("--disable-internal-agent")
+                .arg(&setup)
+                .arg("apply")
+                .arg("--sources-dir")
+                .arg(&sources),
+        );
+        match auth {
+            Ok(status) if status.success() => {}
+            Ok(status) if matches!(status.code(), Some(126 | 127)) => {
+                error = "deployment_authorization_incomplete";
+                return Err(msg(error));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                error = "deployment_authorization_unavailable";
+                return Err(msg(error));
+            }
+            _ => return Err(msg(error)),
+        }
+        let verified = quiet_status(
+            Command::new("bash")
+                .arg(setup)
+                .arg("verify")
+                .arg("--sources-dir")
+                .arg(&sources),
+        )
+        .map_err(|_| msg(error))?;
+        if verified.success() {
+            Ok(())
+        } else {
+            Err(msg(error))
+        }
+    });
+    if result.is_err() {
+        return fail(error, false);
+    }
+    if node
+        .is_some_and(|name| crate::egress::deployment::select_node(root, &sources, name).is_err())
+    {
+        return fail("deployment_selection_failed", true);
+    }
+    Json::object([
+        ("status", Json::String("succeeded".into())),
+        ("applied", Json::Bool(true)),
+    ])
+}
+
+#[cfg(target_os = "linux")]
+fn quiet_status(cmd: &mut Command) -> io::Result<ExitStatus> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
 }
 
 fn install_body(
@@ -197,6 +368,8 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
             ],
         )?;
         let checked = validate_candidate(&root, &candidate);
+        #[cfg(target_os = "linux")]
+        let native = candidate.join("apps/nmd/Cargo.toml").is_file();
         git(
             &root,
             &["worktree", "remove", "--force", &display_path(&candidate)],
@@ -208,10 +381,35 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
         }
         let previous_pending = setting_get(&root, "pendingApply")?;
         setting_set(&root, "pendingApply", "true")?;
+        #[cfg(target_os = "linux")]
+        let publication = if native {
+            match crate::release::Publication::publish(&root) {
+                Ok(change) => Some(change),
+                Err(err) => {
+                    restore_pending(&root, &previous_pending)?;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
         if let Err(err) = git(&root, &["merge", "--ff-only", &target]) {
+            #[cfg(target_os = "linux")]
+            if let Some(change) = publication {
+                change.restore()?;
+            }
             restore_pending(&root, &previous_pending)?;
             return Err(err);
         }
+    }
+    #[cfg(target_os = "linux")]
+    if previous == target
+        && root.join("apps/nmd/Cargo.toml").is_file()
+        && crate::release::can_repair(&root, &target)
+    {
+        validate_code(&root)?;
+        crate::release::Publication::publish(&root)?;
+        print("已从同版本发布产物修复安装入口。\n");
     }
     print("代码更新完成。没有部署网络配置，没有更换 mihomo，也没有重启服务。\n");
     print(
@@ -330,7 +528,14 @@ fn bootstrap_at(source: &Path, options: &BootstrapOptions, call: &Call<'_>) -> R
         let temp = unique_dir(parent, ".nmd-clone-")?;
         let stage = temp.path.join("repo");
         let cloned = clone_repository(&repository_url(options), &stage);
-        let validated = cloned.and_then(|()| validate_code(&stage));
+        let validated = cloned.and_then(|()| {
+            validate_code(&stage)?;
+            #[cfg(target_os = "linux")]
+            if stage.join("apps/nmd/Cargo.toml").is_file() {
+                crate::release::Publication::publish(&stage)?;
+            }
+            Ok(())
+        });
         let renamed =
             validated.and_then(|()| fs::rename(&stage, &root).map_err(|err| py_os(&err, &root)));
         drop(temp);
@@ -421,7 +626,7 @@ fn clean(root: &Path) -> Result<(), Fail> {
     Ok(())
 }
 
-fn ensure_assets(root: &Path) -> Result<(), Fail> {
+pub(crate) fn ensure_assets(root: &Path) -> Result<(), Fail> {
     let missing = ASSETS.iter().any(|name| !root.join(name).is_file());
     if missing {
         run_argv(
@@ -463,6 +668,24 @@ fn validate_code(root: &Path) -> Result<(), Fail> {
             false,
         )?;
     }
+    #[cfg(target_os = "linux")]
+    if root.join("apps/nmd/Cargo.toml").is_file() || !python_files(root)?.is_empty() {
+        if root.join("scripts/nmd-admin.sh").is_file() {
+            run_argv(
+                &[
+                    "bash".into(),
+                    "-n".into(),
+                    display_path(&root.join("scripts/nmd-admin.sh")),
+                ],
+                false,
+            )?;
+        }
+        if !git(root, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty() {
+            return Err(msg("候选检出含本地改动，未安装。"));
+        }
+        crate::release::validate(root, &git(root, &["rev-parse", "HEAD"])?)?;
+    }
+    #[cfg(not(target_os = "linux"))]
     for path in python_files(root)? {
         compile_py(&path)?;
     }
@@ -484,6 +707,7 @@ fn python_files(root: &Path) -> Result<Vec<PathBuf>, Fail> {
     Ok(files)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn compile_py(path: &Path) -> Result<(), Fail> {
     let script = r#"import pathlib, sys
 path = sys.argv[1]
@@ -522,6 +746,19 @@ fn preflight_links(root: &Path, bindir: &Path) -> Result<(), Fail> {
         )));
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn repair_links(root: &Path) -> Result<(), Fail> {
+    crate::managed::require_managed(root, "linux")?;
+    let _lock = lock(&root.join(".git/nmd.lock"))?;
+    install_links(
+        root,
+        Path::new(&setting_get(root, "binDir")?),
+        crate::managed::linux_scope(root)? == "user",
+        &crate::managed::home_dir(),
+        &live_print,
+    )
 }
 
 fn install_links(
@@ -671,7 +908,9 @@ fn install_lock(root: &Path) -> Result<PathBuf, Fail> {
     Ok(parent.join(format!(".{stripped}.install.lock")))
 }
 
-fn lock(path: &Path) -> Result<LockGuard, Fail> {
+const LOCK_BUSY: &str = "另一个安装/更新/管理操作正在运行，请稍后重试。";
+
+pub(crate) fn lock(path: &Path) -> Result<LockGuard, Fail> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| py_os(&err, parent))?;
     }
@@ -685,7 +924,7 @@ fn lock(path: &Path) -> Result<LockGuard, Fail> {
     if rc != 0 {
         let err = io::Error::last_os_error();
         if is_lock_busy(&err) {
-            return Err(msg("另一个安装/更新/管理操作正在运行，请稍后重试。"));
+            return Err(msg(LOCK_BUSY));
         }
         return Err(py_os(&err, path));
     }
@@ -699,11 +938,11 @@ fn is_lock_busy(err: &io::Error) -> bool {
     code == libc::EAGAIN || code == libc::EWOULDBLOCK
 }
 
-fn setting_get(root: &Path, key: &str) -> Result<String, Fail> {
+pub(crate) fn setting_get(root: &Path, key: &str) -> Result<String, Fail> {
     crate::managed::git_config_get(root, key, Channel::Version)
 }
 
-fn setting_set(root: &Path, key: &str, value: &str) -> Result<(), Fail> {
+pub(crate) fn setting_set(root: &Path, key: &str, value: &str) -> Result<(), Fail> {
     run_argv(
         &[
             "git".into(),
@@ -1129,7 +1368,8 @@ mod tests {
                 std::process::id(),
                 SEQ.fetch_add(1, Ordering::Relaxed)
             ));
-            fs::create_dir_all(&path).unwrap();
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             let path = path.canonicalize().unwrap_or(path);
             Self(path)
         }
@@ -1183,7 +1423,7 @@ mod tests {
                 events.display()
             );
             write_exec(&source.join("fetch-assets.sh"), &fetch);
-            fs::write(source.join("scripts/ok.py"), "value = 1\n").unwrap();
+            fs::write(source.join("scripts/README"), "fixture\n").unwrap();
             fs::write(
                 source.join(".gitignore"),
                 "mihomo.deb\ngeoip.metadb\nGeoSite.dat\n",
@@ -1518,6 +1758,57 @@ mod tests {
         assert!(!home.exists());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn graphical_deployment_authorization_verification_and_busy_fail_closed() {
+        use crate::jsonutil::{object_get, Json};
+        let fix = Fix::new();
+        fix.bootstrap(true);
+        let helper = fix.root_dir.0.join("fake-pkexec");
+        let apply = |node| dashboard_apply_with(&fix.install, node, &helper);
+        let failed = |result: Json, code: &str| {
+            assert_eq!(
+                object_get(&result, "error").and_then(Json::as_str),
+                Some(code),
+                "{result:?}"
+            );
+            assert_eq!(object_get(&result, "applied"), Some(&Json::Bool(false)));
+        };
+        {
+            let _busy = lock(&fix.install.join(".git/nmd.lock")).unwrap();
+            failed(apply(None), "deployment_busy");
+        }
+        failed(apply(Some("missing")), "node_not_found");
+        failed(apply(None), "deployment_authorization_unavailable");
+        write_exec(
+            &helper,
+            "#!/bin/bash
+echo untrusted
+exit 126
+",
+        );
+        failed(apply(None), "deployment_authorization_incomplete");
+        assert_eq!(fix.config("pendingApply"), "true");
+        write_exec(
+            &helper,
+            r#"#!/bin/bash
+[[ $1 == --disable-internal-agent && $3 == apply && $4 == --sources-dir ]] || exit 2
+shift
+echo deployment-output
+exec "$@"
+"#,
+        );
+        fs::write(&fix.fail_verify, "1").unwrap();
+        failed(apply(None), "deployment_failed");
+        assert_eq!(fix.config("pendingApply"), "true");
+        fs::remove_file(&fix.fail_verify).unwrap();
+        let result = apply(None);
+        assert_eq!(object_get(&result, "applied"), Some(&Json::Bool(true)));
+        assert_eq!(fix.config("pendingApply"), "false");
+        assert_eq!(fix.config("appliedRevision"), fix.head(&fix.install));
+        assert_eq!(fix.events(), "assets\napply\nverify\napply\nverify\n");
+    }
+
     #[test]
     fn manager_only_bootstrap_update_and_apply_use_recorded_commands() {
         let fix = Fix::new();
@@ -1715,20 +2006,20 @@ mod tests {
             } else {
                 git_ok(&fix.install, &["config", "nmd.pendingApply", previous]);
             }
-            let marker = fix.source.join("scripts/ok.py");
+            let marker = fix.source.join("scripts/README");
             let mut text = fs::read_to_string(&marker).unwrap();
             text.push_str(&format!("\n# {previous}\n"));
             fs::write(&marker, text).unwrap();
             git_ok(&fix.source, &["add", "."]);
             git_ok(&fix.source, &["commit", "-m", previous]);
             git_ok(&fix.source, &["push", "origin", "main"]);
-            let before = fs::read_to_string(scripts.join("ok.py")).unwrap();
+            let before = fs::read_to_string(scripts.join("README")).unwrap();
             fs::set_permissions(&scripts, fs::Permissions::from_mode(0o555)).unwrap();
             let result = update_body(&fix.install, false, &|_| {});
             fs::set_permissions(&scripts, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(result.is_err(), "{result:?}");
             assert_eq!(fix.head(&fix.install), head);
-            assert_eq!(fs::read_to_string(scripts.join("ok.py")).unwrap(), before);
+            assert_eq!(fs::read_to_string(scripts.join("README")).unwrap(), before);
             assert_eq!(git_out(&fix.install, &["status", "--porcelain"]), "");
             let got = Command::new("git")
                 .arg("-C")

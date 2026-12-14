@@ -250,7 +250,7 @@ struct Opened {
 }
 
 #[cfg(unix)]
-struct OwnedFd(libc::c_int);
+pub(crate) struct OwnedFd(libc::c_int);
 
 #[cfg(unix)]
 impl Drop for OwnedFd {
@@ -264,7 +264,7 @@ impl Drop for OwnedFd {
 
 #[cfg(unix)]
 impl OwnedFd {
-    fn raw(&self) -> libc::c_int {
+    pub(crate) fn raw(&self) -> libc::c_int {
         self.0
     }
 }
@@ -291,7 +291,16 @@ fn open_unix(path: &Path) -> Result<Option<Opened>, Fail> {
 }
 
 #[cfg(unix)]
-fn open_dir_fd(path: &Path, create: bool) -> Result<Option<OwnedFd>, Fail> {
+pub(crate) fn open_dir_fd(path: &Path, create: bool) -> Result<Option<OwnedFd>, Fail> {
+    open_owned_dir(path, create, unsafe { libc::getuid() })
+}
+
+#[cfg(unix)]
+pub(crate) fn open_owned_dir(
+    path: &Path,
+    create: bool,
+    owner: u32,
+) -> Result<Option<OwnedFd>, Fail> {
     let parts = state_parts(path_parts(path)?)?;
     let root = unsafe {
         libc::open(
@@ -303,7 +312,7 @@ fn open_dir_fd(path: &Path, create: bool) -> Result<Option<OwnedFd>, Fail> {
         return Err(io_fail(io::Error::last_os_error()));
     }
     let mut fd = OwnedFd(root);
-    check_directory(fd.raw(), parts.len() == 1)?;
+    check_directory(fd.raw(), parts.len() == 1, owner)?;
     for (index, name) in parts.iter().enumerate().skip(1) {
         let child = match open_child(fd.raw(), name) {
             Ok(child) => child,
@@ -324,7 +333,7 @@ fn open_dir_fd(path: &Path, create: bool) -> Result<Option<OwnedFd>, Fail> {
             Err(Walk::Bad(err)) => return Err(err),
         };
         fd = OwnedFd(child);
-        check_directory(fd.raw(), index + 1 == parts.len())?;
+        check_directory(fd.raw(), index + 1 == parts.len(), owner)?;
     }
     Ok(Some(fd))
 }
@@ -383,14 +392,13 @@ fn unix_cstring(name: &std::ffi::OsStr) -> Result<std::ffi::CString, ()> {
 }
 
 #[cfg(unix)]
-fn check_directory(fd: libc::c_int, leaf: bool) -> Result<(), Fail> {
+fn check_directory(fd: libc::c_int, leaf: bool, me: u32) -> Result<(), Fail> {
     let mut info: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut info) } != 0 {
         return Err(io_fail(io::Error::last_os_error()));
     }
     let mode = info.st_mode;
     let uid = info.st_uid;
-    let me = unsafe { libc::getuid() };
     if leaf {
         if uid != me || mode & 0o077 != 0 {
             return Err(Fail::value("state_directory_must_be_owner_private"));

@@ -6,6 +6,8 @@
 
 1. **观察 VPS mihomo 是否再次静默挂起**。复发时对照 `nmd-vps-watchdog` 的探测和重启结果，
    再核对 客户端侧 `all_unhealthy` 时段。看门狗定义由 [VPS 安装脚本](../vps-setup.sh) 管理。
+2. [全仓库移除 Python 依赖](rust-single-binary.md#全仓库移除-python-依赖)。先迁移产品，再等价替换测试、CI 与工具。
+   [桌面与面板迁移](rust-single-binary.md#前端迁移与验收)随产品阶段推进。
 
 ## 待验收与实现
 

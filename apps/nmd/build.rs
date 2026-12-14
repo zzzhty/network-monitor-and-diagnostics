@@ -10,6 +10,7 @@ fn git(args: &[&str]) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=NMD_VALIDATED_REVISION");
     // HEAD covers branch switches/detached commits; the worktree's common
     // packed-refs and loose branch cover commits without a HEAD file change.
     for name in ["HEAD", "packed-refs"] {

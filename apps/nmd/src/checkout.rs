@@ -1,8 +1,8 @@
 //! Locate the source checkout that contains this binary.
 //!
 //! The binary lives at `apps/nmd/target/<profile>/nmd`. The nearest ancestor
-//! that contains both `nmd` and `scripts/manager.py` is the checkout the
-//! Python trampoline must run.
+//! with the launcher and CLI manifest owns native commands. The manager
+//! marker remains supported for old installation layouts during migration.
 
 use std::path::{Path, PathBuf};
 
@@ -23,7 +23,8 @@ pub fn find_checkout(start: &Path) -> Option<PathBuf> {
 }
 
 fn is_checkout(dir: &Path) -> bool {
-    dir.join("nmd").is_file() && dir.join("scripts").join("manager.py").is_file()
+    dir.join("nmd").is_file()
+        && (dir.join("apps/nmd/Cargo.toml").is_file() || dir.join("scripts/manager.py").is_file())
 }
 
 pub fn canonical(path: &Path) -> PathBuf {
@@ -102,11 +103,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_manager_is_not_a_checkout() {
+    fn launcher_alone_is_not_a_checkout_but_a_native_tree_needs_no_manager() {
         let temp = Temp::new();
         touch(&temp.0.join("nmd"));
         let binary = temp.0.join("apps/nmd/target/debug/nmd");
         touch(&binary);
         assert_eq!(find_checkout(&binary), None);
+        touch(&temp.0.join("apps/nmd/Cargo.toml"));
+        assert_eq!(find_checkout(&binary), Some(temp.0.clone()));
     }
 }

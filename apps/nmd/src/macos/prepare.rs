@@ -22,10 +22,10 @@ const TAILNET6: &str = "fd7a:115c:a1e0::/48";
 const DIRECT: &str = "Tailscale-Direct";
 const LIMIT: u64 = 65_536;
 
-struct Inputs<'a> {
-    server: &'a str,
-    port: i64,
-    name: &'a str,
+pub(crate) struct Inputs<'a> {
+    pub(crate) server: &'a str,
+    pub(crate) port: i64,
+    pub(crate) name: &'a str,
 }
 
 pub(super) fn rollback_window(request: &Json) -> Result<Option<i64>, &'static str> {
@@ -36,7 +36,7 @@ pub(super) fn rollback_window(request: &Json) -> Result<Option<i64>, &'static st
     }
 }
 
-fn inputs(value: &Json) -> Result<Inputs<'_>, &'static str> {
+pub(crate) fn inputs(value: &Json) -> Result<Inputs<'_>, &'static str> {
     let fields = value.as_object().ok_or("invalid_inputs")?;
     if fields
         .iter()

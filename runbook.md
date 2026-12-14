@@ -12,7 +12,7 @@
 ## 管理安装与 monitor 范围
 
 源码仓库通常位于 `~/Projects/network-monitor-and-diagnostics`，日常管理使用安装器独立
-克隆的 checkout。唯一入口是 `nmd`；安装 scope 写入安装凭据，后续命令不会根据 sudo 猜测。
+克隆的 checkout。安装前按 [Linux Rust CLI](README.md#linux-rust-cli) 备好目标版本的产物。唯一入口是 `nmd`；安装 scope 写入安装凭据，后续命令不会根据 sudo 猜测。
 
 | 项目 | user（默认） | system（显式） |
 |---|---|---|
@@ -35,6 +35,18 @@
 Git 认证由执行安装/更新的账户现有配置负责，不把令牌写入仓库地址；系统安装需管理员
 上下文具备私有仓库访问权限。个人管理命令不加 sudo；系统管理使用绝对入口
 `sudo /opt/nmd/nmd ...`，避免 PATH 同时存在两个安装时选错范围。
+
+### Linux 管理员程序
+
+系统安装和提权后的部署渲染、Tailscale 检查只认 `/usr/local/libexec/nmd`。个人监控和只读源码诊断不需要它。管理员要通过受信渠道取得适配本机的发布文件，核对来源和版本，再用管理员控制的文件部署。不要以 root 运行用户仓库里的构建产物。示例假设管理员已把核验过的文件放入 `/root/releases/nmd`，目标目录由 root 独占写入。
+
+```bash
+sudo install -d -o root -g root -m 0755 /usr/local/libexec
+sudo install -o root -g root -m 0755 /root/releases/nmd /usr/local/libexec/nmd
+sudo /usr/local/libexec/nmd version --build
+```
+
+路径的每一层都必须由 root 拥有，不能包含符号链接，也不能对组或其他用户开放写权限。文件必须可执行且没有其他硬链接。系统升级前先准备目标提交的管理员程序。此路径不属于个人安装，卸载个人 monitor 不会删除它。
 
 ### monitor 生命周期
 
@@ -85,8 +97,8 @@ origin/main，再从已审阅的新版源码目录执行：
 原有安装凭据中的 home 必须与当前路径一致，操作账户必须是 checkout 的所有者。
 `--system` 仅接受 root 所有的 `/opt/nmd`，不能把家目录 checkout 直接改为系统模式。
 旧 `nmd update` 可能仍会隐式 apply，不要用它完成这一步升级。
-确实位于 `/opt/nmd` 的旧 root 安装需管理员从新版源码对应执行
-`sudo ./nmd adopt --home /opt/nmd --system`、`sudo ./nmd update --home /opt/nmd`，
+确实位于 `/opt/nmd` 的旧 root 安装需管理员用新版[管理员程序](#linux-管理员程序)执行
+`sudo /usr/local/libexec/nmd adopt --home /opt/nmd --system`、`sudo /usr/local/libexec/nmd update --home /opt/nmd`，
 然后 `sudo /opt/nmd/nmd monitor install`；这不是将旧个人目录转换为系统安装的办法。
 
 旧命名安装的 `--migrate-from` 选项已随 mh 一代彻底清理而退役。安装不再接管或删除
@@ -125,8 +137,8 @@ Ubuntu/systemd-resolved、Tailscale、VPS 与系统权限。个人安装显式�
 ### 旧 VPS 端点的本机配置
 
 本节仅适用于没有来源注册表的旧单 VPS 模式。多来源仍按当前 selector 和来源的可选
-expected_egress_ip 验收；来源模式不会读取本机旧 VPS 覆盖值，cutover/rollback 也不会
-推断多来源的 exit-node 回退。
+`expected_egress_ip` 验收。来源模式不会读取本机旧 VPS 覆盖值。Linux 上的 NMD 保留
+Tailscale 的 exit node 设置，启用分流前请在 Tailscale 中取消选择。
 
 仓库里的 SOCKS5 服务地址 `203.0.113.20` 和公网出口 `203.0.113.10` 均为文档占位符，
 不能作为部署目标。把 `examples/nmd-local.env.example` 复制到 checkout 外的私有位置，
@@ -138,7 +150,7 @@ expected_egress_ip 验收；来源模式不会读取本机旧 VPS 覆盖值，cu
 sudo 时以该私有文件为准，不能假定 sudo 保留环境变量。部署不会改写这份本机数据。`nmd onboard` 也不会写 `/etc/mihomo/nmd-local.env`。它把 Tailnet 的 IPv4 记到当前用户自己的 `nmd-local.env`（已记录的 configDir，否则 `~/.config/nmd`），端口固定 1080。在交互终端里可以不带参数运行：地址必填，端口直接回车是 1080，确认之前不下载、不写文件；直接回车、EOF 或 Ctrl-C 退出。不是交互终端时不带参数会立刻失败。脚本使用 `nmd onboard --server ADDR --port 1080` 或 `--inputs FILE`。官方 Tailscale 不在 `/usr/bin/tailscale` 或 `/usr/local/bin/tailscale` 时，命令在下载之前停止；这个仓库没有 Tailscale 安装器。mihomo 不在 `/usr/bin/mihomo` 时，它只运行现有的 `fetch-assets.sh` 把 deb 下载到 checkout，不执行 `dpkg`、`setup` 或 `apply`，也不改 DNS、路由或代理。deb 落地之后二进制仍不可执行，则不写端点文件。已有文件里的 `NMD_VPS_PUB` 若仍是文档前缀（`192.0.2.`、`198.51.100.`、`203.0.113.`），同样在下载之前停止，不改写该文件。
 
 文件只接受这两个变量的字面 IPv4 赋值（可带单/双引号）、空行和独立注释，不执行
-shell、export、变量替换或命令替换。旧 VPS 的部署、verify/cutover/rollback/test-stop
+shell、export、变量替换或命令替换。旧 VPS 的部署、`verify` 和 `test-stop`
 在地址未填写时会在 sudo、探测或系统变更之前失败。`status` 仍只读，未配置时跳过
 旧 VPS 的目标路由查询；帮助、停止和已部署服务的启停边界不因此改变。
 
@@ -165,8 +177,6 @@ Actions 日志或产物中的旧值；公开前需要单独处理这些表面。
 | `enable` / `disable` | 仅更改 mihomo 开机自启 |
 | `logs` | 旧单 VPS 模式显示最近 50 条 mihomo 日志。来源模式用 `nmd source status` 查看脱敏状态 |
 | `setup` | 无运行配置时用 checkout 里的资产安装核心和部署配置。采集单元由 `nmd monitor install` 管理 |
-| `cutover` | 检查 VPS → 清除 exit node → 应用、启动并自启 mihomo → 验证 |
-| `rollback` | 停止 mihomo 并取消自启，显式选择 VPS exit node，仍依赖 VPS |
 | `test-stop` | 临时停止 mihomo 检查 Tailscale，退出时尝试恢复原状态 |
 | `uninstall` | 卸载 monitor 及所属命令链接，保留代码/配置/历史和 mihomo/tailscaled |
 
@@ -182,7 +192,9 @@ Git 是版本记录；安装 checkout 的 `.git/config` 中 `nmd` 段记录 home
 配置/状态目录，以及上次成功网络部署提交与 `pendingApply`。无需手改凭据。安装/更新
 操作有互斥锁，不并发切换 checkout 或部署配置；路径与所有权检查不是自动迁移工具。
 
-`nmd update` 只更新代码。候选语法校验失败时不切换版本；快进后标记待网络应用，但不会
+先运行 `nmd update --check` 查看目标提交。个人升级从带目标发布产物的独立检出执行 `./nmd update --home "$HOME/.nmd"`。确认安装路径与当前分支，保留原有配置、数据库和安装记录。候选代码、发布产物或目录权限检查失败时不切换版本。Git 合并失败会恢复原入口和原来的待应用标记。若进程异常中断导致入口版本不匹配，核对安装目录与目标提交后，重新从同一份已验证的目标产物执行上述命令。无法快进或工作树有改动时先调查，禁止自动重置。
+
+代码快进后标记待网络应用，但不会
 自动下载资产、执行网络校验或触碰任何服务。已有采集器需显式 `nmd monitor restart`
 才能加载新进程中的代码；需要刷新 monitor 单元时显式运行 `nmd monitor install`。
 安装和代码更新都不会自动启动或重启采集器。
@@ -304,6 +316,7 @@ sudo systemctl kill --kill-whom=main --signal=SIGCONT mihomo
 
 ```bash
 python3 scripts/check_architecture.py
+./scripts/build-nmd.sh      # Linux 回归前先构建
 (for script in install.sh fetch-assets.sh nmd local-setup.sh vps-setup.sh; do bash -n "$script" || exit; done)
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
@@ -342,8 +355,11 @@ DNS 集成或 TUN 崩溃清理。
 2. 当没有 `/etc/mihomo/config.yaml` 时，先在管理 checkout 运行 `bash ./fetch-assets.sh`，再运行
    该安装的 `nmd setup`。`setup` 在缺少 `/usr/bin/mihomo` 时安装已下载的 deb，并部署配置和 DNS。
    若系统已有配置，先确认它的归属与核心是否可执行，再使用 `nmd apply` 部署。核心缺失时须先安装核心。
-3. 确认未启用 Tailscale exit node 后，显式 `nmd start`，按需要 `nmd enable`，然后 `nmd verify`。
-   旧单 VPS 模式若需从 exit node 一次迁移到 mihomo，用 `nmd cutover`。
+3. 首次启动前，先在 Tailscale 中确认未选择 exit node。若 mihomo 尚未启动，运行 `nmd start`，
+   再用 `nmd verify` 验证。按需执行 `nmd enable` 设置开机自启。
+4. 已运行的 mihomo 在 `nmd apply` 成功后已完成部署与验证。多来源模式用 `nmd source status`
+   检查实际选择与期望是否一致。只有需要更换节点时，才对已部署的节点执行
+   `nmd source select <节点ID> --confirm`，随后用 `nmd verify` 复验。
 
 底层 `local-setup.sh deploy` 的首次安装分支会在安装系统包前创建 `.initial-deploy-pending`。
 已有该标记时，修复报错后再运行 `nmd apply`，会继续完成 DNS、服务就绪、开机自启及必要验证，

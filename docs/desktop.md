@@ -1,9 +1,9 @@
-# 桌面壳（Tauri，Phase 1）
+# 桌面壳（Tauri 2）
 
-`apps/desktop/src-tauri` 是 NMD dashboard 的桌面外壳：窗口、托盘与自动切换的
-系统通知。它**不是第二个实现**——出口切换、测速、自动模式的全部逻辑仍由
-Python（`nmd gui` / `nmd source` / 采集器）唯一拥有，所有写操作保持走回环
-HTTP 路径，壳只是只读消费者加一个子进程的管理者。
+`apps/desktop/src-tauri` 管理窗口、托盘、系统通知和自己启动的面板进程。
+桌面窗口与浏览器加载同一份 `web/` 页面，所有业务写操作都走回环 HTTP API。
+Linux 业务逻辑与桌面壳管理由 Rust 提供。图形部署使用 pkexec，特权检查需要[管理员程序](../runbook.md#linux-管理员程序)。macOS 守护操作仍有 Python 依赖。前端组件化与依赖升级见
+[桌面与面板目标架构](rust-single-binary.md#桌面与面板目标架构)。
 
 ## 壳做什么、不做什么
 
@@ -26,6 +26,20 @@ CLI 优先从桌面二进制同目录查找（支持自定义 `binDir`），再�
 重试/重启在 spawn 时就把子进程登记到共享归属槽；退出先取消启动，再持同一把锁
 回收子进程，不等待 readiness 返回，也不会在退出后接受迟到的 readiness 成功。
 
+## 构建面板
+
+日常使用直接加载仓库随附的 `web/app.js`，无需安装 Node.js。更新面板时编辑 [web/src](../web/src)，在仓库根目录运行下列命令并一并提交构建产物。Tauri 2.13.1 仅嵌入 `desktop-error.html`，主窗口与浏览器由回环服务提供相同的静态文件。
+
+```bash
+cd web
+npm ci
+npm run check
+npm run build
+npm test
+```
+
+浏览器测试使用 Playwright 的 Chromium。已安装 Chrome 的 Linux 主机也可运行 `CHROMIUM_PATH=/usr/bin/google-chrome npm test`。更改接口或页面后，另用 `./nmd gui --dry-run` 检查 Rust 服务实际返回的页面、模拟提示、主题、探针与事件。使用空白的临时用户目录，避免带入真实来源。
+
 ## 运行
 
 Linux 前置：`libwebkit2gtk-4.1-dev`、`libayatana-appindicator3-dev`（托盘）与 GTK3 开发
@@ -38,8 +52,8 @@ cargo run --release
 ```
 
 Windows 壳代码纳入 `desktop-shell` 的三平台 CI 矩阵。本机桌面壳安装支持 Linux 与 macOS，
-Windows 的 CLI 和浏览器面板见 [Windows 使用说明](windows.md)。macOS 的监控配置编辑、
-常驻守护面板和接管控制由 Python 回环服务提供。使用方式见 [macOS 使用说明](macos.md)。
+Windows 的 CLI 和浏览器面板见 [Windows 使用说明](windows.md)。macOS 的普通面板支持监控配置编辑，
+常驻守护的用户进程还提供守护状态、停止接管和保存下次出口。使用方式见 [macOS 使用说明](macos.md)。
 
 ## 安装与自启（用户级）
 

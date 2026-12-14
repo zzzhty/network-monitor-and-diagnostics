@@ -1028,6 +1028,9 @@ class DaemonInstallTests(unittest.TestCase):
         root.write_text(d._plist(d.LABEL, [sys.executable, str(script), "supervise",
                                            "--config", str(config), "--state-dir",
                                            str(self.state_dir)]), encoding="utf-8")
+        # Model installed plists so umask 0002 cannot short-circuit the helper.
+        user.chmod(0o644)
+        root.chmod(0o644)
         before = {p: p.read_bytes() for p in (user, root)}
         receipt = {"version": 1, "root": str(self.checkout),
                    "paths": {"root_plist": str(root), "user_plist": str(user)},

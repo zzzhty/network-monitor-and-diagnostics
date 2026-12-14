@@ -7,22 +7,26 @@
 use crate::configcheck;
 use crate::jsonutil::Json;
 use crate::managed::prepare_state_dir;
-use crate::output::Fail;
 use crate::snapshot::{self, emit};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn status(root: &Path) -> i32 {
+    status_at(root, None)
+}
+
+pub fn status_at(root: &Path, requested: Option<PathBuf>) -> i32 {
+    // Always resolve installation scope and check the system monitor UID
+    // before allowing an explicit history path.
     let generated_at = snapshot::now_unix();
     let freshness_at = snapshot::now_unix();
-    match read_status(root, generated_at, freshness_at) {
+    let state = match prepare_state_dir(root) {
+        Ok(default) => requested.unwrap_or(default),
+        Err(err) => return err.render(),
+    };
+    match snapshot::read_snapshot(&state, generated_at, freshness_at) {
         Ok(json) => emit(&json),
         Err(err) => err.render(),
     }
-}
-
-fn read_status(root: &Path, generated_at: f64, freshness_at: f64) -> Result<Json, Fail> {
-    let state_dir = prepare_state_dir(root)?;
-    snapshot::read_snapshot(&state_dir, generated_at, freshness_at)
 }
 
 pub fn config_check(root: &Path, config: &Path) -> i32 {

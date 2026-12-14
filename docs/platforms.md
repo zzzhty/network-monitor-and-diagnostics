@@ -13,7 +13,7 @@ macOS 和 Windows 上，NMD 的默认定位是监控（monitor）和诊断（dia
 
 ## 为什么这样分
 
-无头服务器适合脚本和 systemd。`cutover` 检查 VPS、清掉 Tailscale exit node、再应用并启动 mihomo；`rollback` 停掉 mihomo 并改回 VPS exit node。配置、路由和 DNS 可以在应用前后对照，失败时留下现场，而不是在图形界面里点一步看一步。已有来源注册表时，旧的单 VPS `cutover` / `rollback` 会拒绝执行，避免切回错误的 exit node，见 [出口通道](egress-sources.md)。
+无头服务器适合脚本和 systemd。Linux 用 `nmd apply` 部署并验证配置，用 `nmd start` 和 `nmd stop` 管理 mihomo。多来源模式通过 mihomo 选择出口，见[出口通道](egress-sources.md)。Tailscale exit node 由用户单独管理。
 
 Linux 有 nftables、fwmark 和 systemd-resolved，NMD 才能做可校验、可回滚的部署。本仓库的模板让 Tailscale 的 5210–5270 规则先于 mihomo 的 9000 规则；带标记的 tailscaled 传输走主路由表，mihomo 使用自己的路由表。这些是 Linux 策略路由，不是桌面 TUN 的开关。细节和依据在 [runbook.md](../runbook.md) 的「避免 Tailscale 与 VPS 循环依赖」。
 
@@ -35,7 +35,7 @@ TUN 的 `route-exclude-address` 排除私网、tailnet，以及模板里的占�
 
 MagicDNS 仍由 tailscaled 提供。模板把 `+.ts.net` 送到 `100.100.100.100`，并绑定 Linux 接口 `tailscale0`。exit node 必须为空，否则关掉 mihomo 之后整机仍走 VPS。
 
-monitor 单元和 mihomo 服务是两件事。`nmd monitor install` 不部署网络；`nmd apply`、`nmd cutover` 才动系统 mihomo。
+`nmd monitor install` 只安装采集服务。`nmd apply` 部署系统 mihomo 配置。
 
 ## macOS 与 Windows
 
@@ -67,7 +67,7 @@ Linux `config.yaml` 里可以跨平台对照的意图是：`tailscale.com` 与 `
 - tailnet `100.64.0.0/10` 和 IPv6 `fd7a:115c:a1e0::/48` 直连。Linux 规则带 `no-resolve`，避免为了匹配网段再去解析。
 - MagicDNS 继续由 Tailscale 解析。Linux 模板把 `+.ts.net` 送到 `100.100.100.100`，并绑定接口 `tailscale0`。桌面不要写死这个接口名。
 - DERP 和打洞流量不要被 TUN 劫持。Linux 靠 tailscaled 的 fwmark，不靠一份固定网段。`config.yaml` 里的 `198.51.100.0/24` 与 `203.0.113.0/24` 不能当作 DERP 排除项。
-- 不要同时开 Tailscale exit node。exit node 会把整机再交回某个出口，和客户端接管默认路由叠在一起。Linux 上的 `cutover` 同样先清掉 exit node，再启动 mihomo。
+- 不要同时开 Tailscale exit node。exit node 会把整机再交回某个出口，和客户端接管默认路由叠在一起。Linux 在启动分流前检查 exit node，已选中时拒绝启动。
 
 ### Clash Verge Rev 配置校验（规划）
 
@@ -89,7 +89,7 @@ Linux `config.yaml` 里可以跨平台对照的意图是：`tailscale.com` 与 `
 | 境外走代理，经 Tailscale 到 VPS | `MATCH,VPS`，VPS 为 SOCKS5 | 私网、国内、tailnet 之外走代理，代理落在 Tailscale 上的 VPS。节点在 Verge 里的名字需按实际 Verge/mihomo 版本核对。 |
 | `100.64.0.0/10` 不被劫持 | `IP-CIDR,100.64.0.0/10,DIRECT,no-resolve`，且 TUN 排除该网段 | tailnet 直连。 |
 | MagicDNS 不被劫持 | `+.ts.net` 在 `fake-ip-filter` 中，解析到 `100.100.100.100` | MagicDNS 仍由 Tailscale 解析。桌面不要写死 `tailscale0`。接口绑定方式需按实际 Verge/mihomo 版本核对。 |
-| 不与 Tailscale exit node 冲突 | Linux `cutover` 先清掉 exit node | exit node 与 Verge 接管默认路由同时存在时，这一项失败。exit node 怎么读取，需按实际版本核对。 |
+| 不与 Tailscale exit node 冲突 | Linux `nmd start` 在已选择 exit node 时拒绝启动 | exit node 与 Verge 接管默认路由同时存在时，这一项失败。exit node 怎么读取，需按实际版本核对。 |
 
 DERP 和打洞不要被 TUN 劫持。Linux 靠 tailscaled 的 fwmark。`198.51.100.0/24` 和 `203.0.113.0/24` 是文档占位，不能当成 DERP 排除网段。
 

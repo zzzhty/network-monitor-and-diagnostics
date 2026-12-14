@@ -26,7 +26,7 @@ Linux、macOS 和 Windows 共用采集周期、SQLite、事件、空窗与回环
 
 ## 从源码目录使用
 
-下列 Linux 与 macOS 命令需要 Python 3.9+，直接从源码目录运行。Windows 的入口和路径见
+下面的命令可以从源码目录运行。Linux 先运行 `./scripts/build-nmd.sh`，用 `./nmd version --build` 核对 Rust 入口。旧实现的对照测试和发布时的脚本校验仍使用 Python。Windows 的入口和路径见
 [Windows 使用说明](windows.md)。
 
 ```bash
@@ -86,7 +86,7 @@ path=system 表示遵循系统当前内核路由，可能仍经过 TUN；它不�
 mihomo。path=proxy 只用于 HTTP 探测且需要显式 proxy 地址，不继承环境代理设置。
 DNS / TCP / TLS 只支持 system 路径。URL 不支持凭据、查询参数或片段；不要在配置中
 放密码或令牌。HTTP 探测使用 Linux/macOS 的 `/usr/bin/curl` 或 Windows 的
-`%SystemRoot%\System32\curl.exe`。DNS、TCP 和 TLS 探测使用 Python 标准库。
+`%SystemRoot%\System32\curl.exe`。Rust 采集器启动同一份 `nmd` 二进制执行 DNS、TCP 和 TLS 探针，TLS 使用 rustls 和系统根证书。旧 Python 采集器仍用标准库。
 
 DNS / TCP / TLS 每次探测只调用一次系统解析；TCP 按解析结果顺序尝试多个地址，
 共用 `timeout_seconds` 总预算，TLS 握手只使用剩余预算。系统解析调用无法由 socket
@@ -172,7 +172,7 @@ nmd gui
 个人单元默认写入 `~/.config/systemd/user/nmd-monitor.service`，通过 `systemctl --user`
 管理，采集器与 GUI 以当前用户运行。绝对 XDG_CONFIG_HOME / XDG_STATE_HOME 在安装时
 决定配置/状态默认值。用户会话必须可用；enable 不保证登出后继续采集，也不保证登录前
-启动。若需要系统级持续采集，选择明确的系统安装：
+启动。若需要系统级持续采集，先准备[管理员程序](../runbook.md#linux-管理员程序)再执行系统安装。
 
 ```bash
 sudo ./install.sh --system

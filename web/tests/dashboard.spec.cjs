@@ -54,6 +54,7 @@ let exitView = { schema_version: 1, availability: 'ok', reason: null, skipped: 0
   { server: '100.64.0.8', hostname: 'exit-a', dns_name: 'exit-a.example.ts.net', magic_dns: 'exit-a', online: true, tailscale_exit_active: false, socks_port: null },
   { server: '100.64.0.9', hostname: 'exit-b', dns_name: 'exit-b.example.ts.net', magic_dns: 'exit-b', online: false, tailscale_exit_active: true, socks_port: null }
 ], configured: { proxy_name: 'VPS', server: '100.64.0.8', port: 1080 }, config_error: null };
+let holdSourceRead = null;
 let sourceView = { schema_version: 1, sources: [], nodes: [], active: null, controller: 'not_queried', selection_mode: 'manual' };
 let configView = { schema_version: 1, config_path: '/tmp/nmd-fixture/monitor.json', exists: false,
   config: { schema_version: 1, interval_seconds: 30, timeout_seconds: 5, retention_hours: 168, max_samples: 100000, probes: [] } };
@@ -189,7 +190,13 @@ const server = http.createServer((req, res) => {
   if (req.url === '/api/sources') {
     if (!sourceView) { res.writeHead(503); return res.end('unavailable'); }
     res.setHeader('Content-Type', 'application/json');
-    return res.end(JSON.stringify(sourceView));
+    const body = JSON.stringify(sourceView);
+    if (holdSourceRead) {
+      const hold = holdSourceRead;
+      holdSourceRead = null;
+      return hold(() => res.end(body));
+    }
+    return res.end(body);
   }
   if (req.url === '/api/egress/apply') {
     res.setHeader('Content-Type', 'application/json');
@@ -421,8 +428,15 @@ const server = http.createServer((req, res) => {
     assert.equal(sourceView.active, 'nmd-sub-a-0123456789abcdef0123');
     const publicChannels = await page.evaluate(() => fetch('/api/sources').then(response => response.json()));
     for (const secret of ['SYNTHETIC_URL_SECRET', 'SYNTHETIC_PROXY_USER', 'SYNTHETIC_PROXY_PASSWORD', '192.0.2.30']) assert.equal(JSON.stringify(publicChannels).includes(secret), false);
+    // Return a pre-switch poll only after the new selection has been confirmed.
+    const held = new Promise(resolve => { holdSourceRead = resolve; });
+    await page.locator('#refresh').click();
+    const release = await held;
     await page.locator('.node-select[data-node="nmd-sub-a-aaaaaaaaaaaaaaaaaaaa"]').click();
-    await page.waitForFunction(() => document.querySelector('#egress-current-name').textContent.includes('onerror'));
+    await page.waitForFunction(() => document.querySelector('#egress-action-note').textContent.includes('已切换并读回确认'));
+    release();
+    await page.waitForFunction(() => !document.querySelector('#refresh').disabled);
+    assert.match(await page.locator('#egress-current-name').textContent(), /onerror/);
     assert.ok(posts.some(([url, body]) => url === '/api/egress/select' && body.includes('aaaaaaaaaaaaaaaaaaaa')), 'switch POST');
     await page.locator('.delay-btn[data-node="nmd-sub-a-0123456789abcdef0123"]').click();
     await page.waitForFunction(() => document.querySelector('#egress-node-list').textContent.includes('87 ms'));
@@ -640,6 +654,16 @@ const server = http.createServer((req, res) => {
     assert.equal(await page.locator('#overview').isVisible(), false);
     assert.match(await page.locator('#probe-list').textContent(), /125.0 ms/);
     assert.equal(await page.locator('#probe-list img').count(), 0);
+    const fold = page.locator('#probe-list details').first();
+    await fold.locator('summary').click();
+    await refresh();
+    assert.equal(await fold.evaluate(el => el.open), true, 'polling preserves expanded evidence');
+    capabilityView.native_desktop = 'invalid';
+    await refresh();
+    assert.equal(await page.locator('#channel-add-toggle').evaluate(el => el.hidden), true);
+    capabilityView.native_desktop = false;
+    await refresh();
+    assert.equal(await page.locator('#channel-add-toggle').evaluate(el => el.hidden), false);
     assert.equal(await page.evaluate(() => window.injected), undefined);
     await page.locator('[data-page="incidents"]').click();
     assert.match(await page.locator('#incident-list').textContent(), /监控中断 · 结束未知/);
@@ -648,6 +672,8 @@ const server = http.createServer((req, res) => {
     await page.locator('[data-page="overview"]').click();
     snapshot.collector.last_sample_at = now - 120; await refresh();
     assert.match(await page.locator('#connection').textContent(), /过期/);
+    assert.match(await page.locator('#probe-list').textContent(), /当前未知 · 历史失败/);
+    assert.equal(await page.locator('#probe-list .status-fail').count(), 0);
     assert.equal(await page.locator('#paths .ok').count(), 0);
     assert.equal(await page.locator('#incident-count').textContent(), '未知');
     snapshot.collector.last_sample_at = now + 3600; await refresh();

@@ -1,0 +1,16 @@
+{
+  "name": "nmd-dashboard",
+  "private": true,
+  "scripts": {
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "build": "node build.mjs",
+    "test": "node tests/dashboard.spec.cjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "playwright": "1.57.0",
+    "svelte": "5.61.0",
+    "svelte-check": "4.8.0",
+    "typescript": "5.9.3"
+  }
+}

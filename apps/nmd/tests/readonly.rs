@@ -1,8 +1,7 @@
 //! Phase 2 read-only commands against the Python manager.
 //!
 //! Exact argv matches Python's stdout, stderr, and exit code. Commands whose
-//! JSON includes `time.time()` are compared by shape. Extra arguments still
-//! exec Python.
+//! JSON includes `time.time()` are compared by shape. Linux handles errors natively.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,7 +24,14 @@ impl Temp {
                 .unwrap_or(0),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(&path).unwrap();
+        let mut dir = fs::DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.create(&path).unwrap();
         Self(path)
     }
 
@@ -323,6 +329,20 @@ assert obj["generated_at"] + 5 >= last
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn retired_exit_node_commands_are_unknown_before_manager_access() {
+    let empty = Temp::new("empty-path");
+    for command in ["cutover", "rollback"] {
+        for args in [vec![command], vec![command, "--help"]] {
+            let output = run_bin(&args, &[("PATH", empty.path())]);
+            assert_eq!(output.code, 2, "{args:?} {}", lossy(&output.stderr));
+            assert!(output.stdout.is_empty());
+            assert!(lossy(&output.stderr).contains("未知命令"));
+        }
+    }
+}
+
 #[test]
 fn extra_arguments_keep_pythons_exit_code() {
     assert_same(&["version", "extra"]);
@@ -427,6 +447,11 @@ fn native_commands_do_not_invoke_python() {
         .env("NMD_TEST_CAPTURE", &capture)
         .output()
         .unwrap();
+    if cfg!(target_os = "linux") {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!capture.exists());
+        return;
+    }
     assert_eq!(output.status.code(), Some(42), "{}", lossy(&output.stderr));
     assert_eq!(fs::read_to_string(&capture).unwrap().trim(), "called");
 }

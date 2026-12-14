@@ -1,12 +1,10 @@
-//! Linux monitor install for one recorded scope.
+//! Linux monitor lifecycle for one recorded scope.
 //!
 //! Personal paths stay under the install home and XDG. System paths stay
 //! `/opt/nmd`, `/usr/local/bin`, `/etc/nmd`, and `/var/lib/nmd-monitor`.
 //! A system unit is not written unless the checkout, its parents, the scripts,
 //! the `nmd` entry, and every existing front-door directory are root-owned
-//! and not group- or other-writable. `systemctl` and `useradd` are the only
-//! external commands, and both go through the caller-supplied runner so tests
-//! can record them.
+//! and not group- or other-writable. Service commands use an injectable runner.
 
 use crate::output::{display_path, errno_text, Fail};
 use std::io;
@@ -195,14 +193,8 @@ fn install_monitor_at(
         directory(&state_dir, 0o700, account.uid, Some(account.gid), true)?;
         service_access(&config_dir, account.uid, account.gid, true, fs)?;
         service_access(&state_dir, account.uid, account.gid, true, fs)?;
-        for name in ["observability.py", "nmd_monitor.py"] {
-            service_access(
-                &root.join("scripts").join(name),
-                account.uid,
-                account.gid,
-                false,
-                fs,
-            )?;
+        for name in monitor_code(&root) {
+            service_access(&root.join(name), account.uid, account.gid, false, fs)?;
         }
         service_access(&root.join("nmd"), account.uid, account.gid, false, fs)?;
         if followed_exists(&config_file) {
@@ -271,6 +263,7 @@ pub(crate) fn unit_text(
         "Restart=on-failure".to_string(),
         "RestartSec=5s".to_string(),
         "UMask=0077".to_string(),
+        // Retain the existing generated unit format for legacy installations.
         "Environment=PYTHONDONTWRITEBYTECODE=1".to_string(),
         "NoNewPrivileges=true".to_string(),
     ]);
@@ -347,7 +340,7 @@ fn absolute(path: &Path) -> Result<PathBuf, Fail> {
     Ok(path)
 }
 
-fn plain_path(path: &Path) -> Result<PathBuf, Fail> {
+pub(crate) fn plain_path(path: &Path) -> Result<PathBuf, Fail> {
     let path = absolute(path)?;
     let mut chain = vec![path.clone()];
     let mut parent = path.parent().map(Path::to_path_buf);
@@ -456,8 +449,8 @@ fn validate_system_code(root: &Path, fs: &dyn MetaFs) -> Result<(), Fail> {
             )));
         }
     }
-    for name in ["observability.py", "nmd_monitor.py"] {
-        let path = root.join("scripts").join(name);
+    for name in monitor_code(&root) {
+        let path = root.join(name);
         if !is_regular_file(&path, fs) {
             return Err(msg(format!("缺少监控代码: {name}")));
         }
@@ -465,6 +458,14 @@ fn validate_system_code(root: &Path, fs: &dyn MetaFs) -> Result<(), Fail> {
     require_root_entrypoint(&root, fs)?;
     require_front_door_directories(&root, fs)?;
     reject_user_owned_front_door(&root, fs)
+}
+
+fn monitor_code(root: &Path) -> &'static [&'static str] {
+    if root.join("apps/nmd/Cargo.toml").is_file() {
+        &["apps/nmd/target/release/nmd"]
+    } else {
+        &["scripts/observability.py", "scripts/nmd_monitor.py"]
+    }
 }
 
 fn require_root_entrypoint(root: &Path, fs: &dyn MetaFs) -> Result<(), Fail> {
@@ -829,6 +830,57 @@ fn lchown(path: &Path, uid: u32, gid: u32) -> Result<(), Fail> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn manage_monitor(
+    root: &Path,
+    scope: &str,
+    config: &Path,
+    action: &str,
+    euid: u32,
+    external: &dyn Fn(&[String]) -> Result<(), Fail>,
+) -> Result<(), Fail> {
+    known_scope(scope)?;
+    if !matches!(action, "service-status" | "logs") {
+        require_root(scope, euid)?;
+    }
+    let root = plain_path(root)?;
+    let unit = unit_path(scope, &plain_path(config)?);
+    let check = || check_unit(&unit, &root, scope, euid, &RealFs);
+    check()?;
+    if !followed_exists(&unit) {
+        if action == "uninstall" {
+            return Ok(());
+        }
+        return Err(msg("监控服务尚未安装；请先运行 nmd monitor install。"));
+    }
+    match action {
+        "logs" => {
+            let mut args = vec![String::from("journalctl")];
+            if scope == "user" {
+                args.push("--user".into());
+            }
+            args.extend(["--unit", UNIT_NAME, "--no-pager", "-n", "100"].map(str::to_owned));
+            external(&args)
+        }
+        "service-status" => systemctl(
+            scope,
+            &["status", "--no-pager", "--full", UNIT_NAME],
+            external,
+        ),
+        "start" | "stop" | "restart" | "enable" | "disable" => {
+            systemctl(scope, &[action, UNIT_NAME], external)
+        }
+        "uninstall" => {
+            systemctl(scope, &["disable", "--now", UNIT_NAME], external)?;
+            // Recheck provenance after systemctl. Never unlink another installation's unit.
+            check()?;
+            std::fs::remove_file(&unit).map_err(|e| py_os(&e, &unit))?;
+            systemctl(scope, &["daemon-reload"], external)
+        }
+        _ => Err(msg("未知监控服务命令")),
+    }
+}
+
 fn systemctl(
     scope: &str,
     args: &[&str],
@@ -918,48 +970,14 @@ fn json_string_ascii(value: &str) -> String {
 fn load_config(path: &Path) -> Result<(), Fail> {
     match crate::configcheck::load(path) {
         Ok(_) => Ok(()),
-        Err(Fail::Diagnostic { class, detail }) if class == "ValueError" => Err(msg(detail)),
-        Err(Fail::Diagnostic { .. }) => python_config_message(path),
+        Err(Fail::Diagnostic { class, detail }) => {
+            Err(msg(if detail.is_empty() || detail == "json" {
+                class
+            } else {
+                detail
+            }))
+        }
         Err(other) => Err(other),
-    }
-}
-
-fn python_config_message(path: &Path) -> Result<(), Fail> {
-    let script = r#"
-import json, sys
-path = sys.argv[1]
-try:
-    with open(path, "rb") as handle:
-        data = handle.read(65537)
-    if len(data) > 65536:
-        raise ValueError("config_too_large")
-    json.loads(data)
-except Exception as exc:
-    sys.stdout.write(str(exc))
-    raise SystemExit(1)
-"#;
-    let output = std::process::Command::new(python_name())
-        .arg("-c")
-        .arg(script)
-        .arg(path)
-        .output()
-        .map_err(|err| py_os(&err, Path::new(python_name())))?;
-    if output.status.success() {
-        return Err(msg("invalid_config"));
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Err(msg(if text.is_empty() {
-        "invalid_config".to_string()
-    } else {
-        text
-    }))
-}
-
-fn python_name() -> &'static str {
-    if cfg!(windows) {
-        "python"
-    } else {
-        "python3"
     }
 }
 
@@ -1516,6 +1534,60 @@ mod tests {
                 "--user".to_string(),
                 "daemon-reload".to_string()
             ]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn monitor_service_refuses_foreign_units_and_preserves_history() {
+        let temp = Temp::new();
+        let root = temp.0.join("checkout");
+        let config = temp.0.join("config/nmd");
+        let unit = temp.0.join("config/systemd/user").join(UNIT_NAME);
+        let state = temp.0.join("state");
+        std::fs::create_dir_all(root.join("examples")).unwrap();
+        std::fs::write(root.join("examples/monitor-local.json"), "{}").unwrap();
+        let rec = Rec(Mutex::new(Vec::new()));
+        let manage =
+            |action: &str| manage_monitor(&root, "user", &config, action, euid(), &record(&rec));
+        assert!(manage("restart").is_err());
+        install_monitor(&root, "user", &config, &state, euid(), &record(&rec)).unwrap();
+        let history = state.join("monitor.sqlite3");
+        std::fs::write(&history, "existing").unwrap();
+        let original = std::fs::read(&unit).unwrap();
+        std::fs::write(&unit, "# foreign").unwrap();
+        assert!(manage("uninstall").is_err());
+        assert!(unit.exists());
+        std::fs::write(&unit, original).unwrap();
+        for action in ["enable", "restart", "service-status", "logs"] {
+            manage(action).unwrap();
+        }
+        let reject = |_: &[String]| Err(msg("failed disable"));
+        assert!(manage_monitor(&root, "user", &config, "uninstall", euid(), &reject).is_err());
+        assert!(unit.exists());
+        manage("uninstall").unwrap();
+        manage("uninstall").unwrap();
+        assert!(!unit.exists());
+        assert!(config.join("monitor.json").is_file());
+        assert_eq!(std::fs::read_to_string(history).unwrap(), "existing");
+        let calls = rec
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|args| args.join(" "))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls,
+            [
+                "systemctl --user daemon-reload",
+                "systemctl --user enable nmd-monitor.service",
+                "systemctl --user restart nmd-monitor.service",
+                "systemctl --user status --no-pager --full nmd-monitor.service",
+                "journalctl --user --unit nmd-monitor.service --no-pager -n 100",
+                "systemctl --user disable --now nmd-monitor.service",
+                "systemctl --user daemon-reload"
+            ]
+        );
     }
 
     #[test]
