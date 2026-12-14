@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 import sys
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from egress_sources import yaml_load
 import macos_coexist
 import macos_preflight
 import nmd_daemon
@@ -101,8 +102,10 @@ class OnboardTests(unittest.TestCase):
                 self.assertEqual(nmd_onboard.DARWIN_ASSET_SHA256[name], pins[arch])
         text = (ROOT / "fetch-assets.sh").read_text(encoding="utf-8")
         self.assertIn("mihomo-linux-$ARCH-$VER.deb", text)
-        self.assertIn("VPS_PORT=1080", (ROOT / "local-setup.sh").read_text(encoding="utf-8"))
         self.assertEqual(nmd_onboard.LINUX_SOCKS_PORT, 1080)
+        proxies = yaml_load((ROOT / "config.yaml").read_bytes())["proxies"]
+        self.assertEqual([p["port"] for p in proxies if p["name"] == "VPS" and p["type"] == "socks5"],
+                         [nmd_onboard.LINUX_SOCKS_PORT])
 
     def test_existing_old_or_unknown_mihomo_is_not_overwritten(self):
         for result, error in (
