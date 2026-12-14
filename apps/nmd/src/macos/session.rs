@@ -552,14 +552,20 @@ fn write_session(state: &Path, path: &Path, text: &str) -> std::io::Result<()> {
     write_private(state, path, text, true)
 }
 
-fn write_private(state: &Path, path: &Path, text: &str, replace: bool) -> std::io::Result<()> {
+pub(super) fn write_private(
+    state: &Path,
+    path: &Path,
+    text: &str,
+    replace: bool,
+) -> std::io::Result<()> {
     let tick = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let name = state.join(format!(
-        ".{SESSION_FILE}.{}.{tick}.{seq}",
+        ".{}.{}.{tick}.{seq}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
         std::process::id()
     ));
     let mut file = OpenOptions::new()

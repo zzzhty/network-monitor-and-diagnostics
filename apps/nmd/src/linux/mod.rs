@@ -2,17 +2,13 @@
 //! invalid command to an interpreter or pass it through to a shell.
 mod desktop;
 mod onboard;
-mod usage;
 
+use crate::usage::{help, invalid};
 use crate::{
-    lifecycle, managed,
+    lifecycle,
     output::{self, Fail},
 };
-use std::{
-    ffi::OsString,
-    path::{Path, PathBuf},
-};
-use usage::usage;
+use std::{ffi::OsString, path::Path};
 
 /// Top-level network commands accepted by both dispatch and argument validation.
 pub(super) const NETWORK_COMMANDS: &[&str] = &[
@@ -31,59 +27,6 @@ pub(super) const NETWORK_COMMANDS: &[&str] = &[
     "mihomo-update",
     "geo-update",
 ];
-
-fn invalid(topic: &str, reason: &str) -> i32 {
-    let text = usage(topic).unwrap_or("");
-    let synopsis = text.split("\n\n").next().unwrap_or("");
-    eprintln!("{synopsis}\nnmd {topic}: error: {reason}");
-    2
-}
-
-fn help(root: &Path, cmd: &str, args: &[&str]) -> Option<String> {
-    let topic = match (cmd, args) {
-        ("monitor", [action, ..]) => format!("monitor {action}"),
-        ("source" | "channel", _) => {
-            let mut words = args.iter().copied();
-            let op = loop {
-                match words.next() {
-                    Some("--sources-dir") => {
-                        words.next();
-                    }
-                    Some(v) if v.starts_with("--sources-dir=") => continue,
-                    Some(v) if !v.starts_with('-') => break v,
-                    _ => break "",
-                }
-            };
-            if op == "auto" {
-                format!(
-                    "source auto {}",
-                    words.next().filter(|a| !a.starts_with('-')).unwrap_or("")
-                )
-                .trim_end()
-                .to_owned()
-            } else {
-                format!("source {op}").trim_end().to_owned()
-            }
-        }
-        _ => cmd.to_string(),
-    };
-    let mut message = usage(&topic)?.to_string();
-    if matches!(
-        topic.as_str(),
-        "source" | "monitor run" | "monitor config-check"
-    ) && managed::recorded_home(root).unwrap_or(false)
-    {
-        message = message
-            .replace(
-                " [--sources-dir SOURCES_DIR]\n                  {",
-                "\n                  {",
-            )
-            .replace("  --sources-dir SOURCES_DIR\n", "")
-            .replace(" --config CONFIG ", " [--config CONFIG] ")
-            .replace(" --config CONFIG\n\n", " [--config CONFIG]\n\n");
-    }
-    Some(message)
-}
 
 pub(super) fn other(root: &Path, args: &[OsString]) -> i32 {
     let Some(words) = args
@@ -132,57 +75,7 @@ pub(super) fn other(root: &Path, args: &[OsString]) -> i32 {
         ("desktop", _) => desktop::run(root, tail),
         ("onboard", _) => return onboard::run(root, tail),
         ("install-cli", []) => lifecycle::repair_links(root),
-        ("monitor", ["config-check"]) if managed::recorded_home(root).unwrap_or(false) => {
-            return match managed::read_setting(root, "configDir") {
-                Ok(dir) => {
-                    crate::diagnostics::config_check(root, &PathBuf::from(dir).join("monitor.json"))
-                }
-                Err(e) => e.render(),
-            }
-        }
-        ("monitor", ["config-check" | "run", ..])
-            if !tail
-                .iter()
-                .any(|a| a.starts_with("--config=") || *a == "--config") =>
-        {
-            return invalid(
-                &format!("monitor {}", tail[0]),
-                "the following arguments are required: --config",
-            )
-        }
-        ("gui", ["--port", value]) if value.parse::<i64>().is_err() => {
-            return invalid(
-                "gui",
-                &format!("argument --port: invalid int value: '{value}'"),
-            )
-        }
-        (
-            "monitor",
-            ["status", "--dry-run", "--state-dir", _] | ["status", "--state-dir", _, "--dry-run"],
-        ) => return crate::snapshot::dry_run(),
-        ("machine", ["--state-dir", dir, "status"]) => {
-            return crate::diagnostics::status_at(root, Some(PathBuf::from(dir)))
-        }
-        ("machine", ["--state-dir", _, "capabilities"]) => {
-            return output::write_stdout(&crate::capabilities::capabilities_json("linux"))
-        }
-        ("machine", []) => {
-            return invalid("machine", "the following arguments are required: action")
-        }
-        ("monitor", []) => {
-            eprintln!("usage: nmd monitor [-h] {{run,status,config-check}} ...");
-            eprintln!("nmd monitor: error: the following arguments are required: action");
-            return 2;
-        }
-        ("gui" | "monitor" | "machine", _) => {
-            let option = tail
-                .iter()
-                .find(|arg| arg.starts_with('-'))
-                .copied()
-                .unwrap_or("");
-            eprintln!("usage: nmd [-h] {{monitor,gui,machine}} ...\nnmd: error: unrecognized arguments: {option}");
-            return 2;
-        }
+        ("monitor" | "gui" | "machine", _) => return crate::usage::diagnostic(root, cmd, tail),
         ("bootstrap" | "adopt" | "update", _) => return invalid(cmd, "invalid arguments"),
         ("channel" | "source", _) => return crate::egress::cli::run(root, &args[1..]),
         ("demo", _) => Err(Fail::Message(

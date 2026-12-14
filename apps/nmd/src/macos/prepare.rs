@@ -16,7 +16,7 @@ use super::rollback::Host;
 use super::routes::{parse_ipv4_routes, Ipv4Routes};
 use super::trust::{assert_private_ancestors, default_aliases, RealFs};
 
-const PLACEHOLDER: &str = "203.0.113.20";
+pub(super) const PLACEHOLDER: &str = "203.0.113.20";
 const TAILNET4: &str = "100.64.0.0/10";
 const TAILNET6: &str = "fd7a:115c:a1e0::/48";
 const DIRECT: &str = "Tailscale-Direct";
@@ -26,6 +26,16 @@ pub(crate) struct Inputs<'a> {
     pub(crate) server: &'a str,
     pub(crate) port: i64,
     pub(crate) name: &'a str,
+}
+
+impl Inputs<'_> {
+    pub(super) fn normalized(&self) -> Json {
+        Json::object([
+            ("proxy_name", str_value(self.name)),
+            ("server", str_value(self.server)),
+            ("port", Json::Int(self.port)),
+        ])
+    }
 }
 
 pub(super) fn rollback_window(request: &Json) -> Result<Option<i64>, &'static str> {
@@ -207,6 +217,10 @@ fn render(
 }
 
 pub(super) fn load_config(path: &Path) -> Result<Json, &'static str> {
+    load_config_for_uid(path, None)
+}
+
+pub(super) fn load_config_for_uid(path: &Path, owner: Option<u32>) -> Result<Json, &'static str> {
     assert_private_ancestors(path, &RealFs, default_aliases()).map_err(|_| "config_untrusted")?;
     let fd = OpenOptions::new()
         .read(true)
@@ -216,6 +230,9 @@ pub(super) fn load_config(path: &Path) -> Result<Json, &'static str> {
     let meta = fd.metadata().map_err(|_| "config_unreadable")?;
     if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o022 != 0 {
         return Err("config_untrusted");
+    }
+    if owner.is_some_and(|uid| meta.uid() != uid) {
+        return Err("config_owner_changed");
     }
     let mut text = String::new();
     fd.take(LIMIT + 1)
@@ -237,7 +254,7 @@ fn in_range(value: &Json, key: &str, min: i64, max: i64) -> bool {
     matches!(object_get(value, key), Some(Json::Int(number)) if (min..=max).contains(number))
 }
 
-fn takeover_config(doc: &Json) -> Result<&Json, &'static str> {
+pub(super) fn takeover_config(doc: &Json) -> Result<&Json, &'static str> {
     if !exact_keys(doc, &["schema_version", "dashboard", "takeover"]) {
         return Err("invalid_daemon_config");
     }
@@ -365,6 +382,15 @@ pub(super) fn preflight(
         &["/bin/ps", "-axo", "pid=,comm="],
         "preflight_processes_unavailable",
     )?;
+    check_processes(&ps)?;
+    let snapshot = super::preflight_snapshot::collect(host, tailscale, routes, dns)?;
+    Ok(Prepared {
+        config: rendered,
+        snapshot,
+    })
+}
+
+pub(super) fn check_processes(ps: &str) -> Result<(), &'static str> {
     let mut count = 0;
     for line in ps.lines().filter(|line| !line.trim().is_empty()) {
         let Some((pid, command)) = line.trim().split_once(char::is_whitespace) else {
@@ -386,11 +412,7 @@ pub(super) fn preflight(
     if count == 0 {
         return Err("preflight_processes_unavailable");
     }
-    let snapshot = super::preflight_snapshot::collect(host, tailscale, routes, dns)?;
-    Ok(Prepared {
-        config: rendered,
-        snapshot,
-    })
+    Ok(())
 }
 
 #[cfg(test)]

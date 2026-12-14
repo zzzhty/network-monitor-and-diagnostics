@@ -1,0 +1,41 @@
+usage: nmd macos daemon install|uninstall|start|stop|restart|status|takeover-start [--rollback-after DURATION]|takeover-stop
+       nmd macos daemon init --inputs INPUTS.json [--mihomo PATH]
+       nmd macos daemon on-boot [on|off|status]
+
+init writes a private daemon.json from a tailnet inputs file. on_boot is
+JSON false. It does not install, load, or start launchd, and it does not
+change routes, DNS, proxy, or Tailscale. The placeholder 203.0.113.20 is
+refused, and an existing daemon.json is left untouched.
+
+on-boot reads or writes takeover.on_boot in the existing daemon.json. on
+stores JSON true, off stores JSON false, and a bare on-boot or status
+prints the current boolean. It does not start, stop, install, sudo, or
+load the LaunchDaemon, and it does not begin a takeover. A later
+`nmd macos daemon start` or `nmd apply` can start a takeover only when
+the supervisor treats that start as a new boot. install, start, restart,
+and apply do not change this field.
+
+Do not run init or on-boot as root. A missing or invalid daemon.json is
+an error: on-boot does not create one.
+
+stop and takeover-stop succeed only when rollback finished
+(rollback_restored) or no takeover was in progress (not_active, or stopped
+before the exit node was cleared). An incomplete rollback, a resolver that
+still has 198.18, or a wait that times out is a failed command. That
+failure does not bootout a supervisor that is still restoring. A later
+stop while the phase is needs_rollback retries the restore once and
+succeeds only if that retry is rollback_restored. A missing socket is
+not a stop failure: there is no supervisor left to wait for.
+
+takeover-start --rollback-after DURATION rolls that one takeover back after
+the duration, on the same restore path as a stop. The recorded reason is
+rollback_after, not manual_stop. DURATION is 5m, 90s, 1h, 1h30m, 5m30s, or
+a bare number of seconds, from 60 through 28800. Omitting the flag leaves
+this start, and every later start, without a deadline. The flag is not
+written to daemon.json and does not change on_boot.
+
+A new install writes ProgramArguments that start with the root-owned
+/Library/Application Support/nmd/nmd. It does not point at a checkout
+target/debug or target/release binary. The Python implementation stays.
+If that installed binary cannot restore the network, run:
+sudo nmd macos rollback

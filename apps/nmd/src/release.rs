@@ -10,10 +10,14 @@ fn failure(reason: impl std::fmt::Display) -> Fail {
     Fail::Message(format!("无法安装 Rust 产物: {reason}"))
 }
 
+pub(super) fn validated_build() -> bool {
+    option_env!("NMD_VALIDATED_REVISION") == Some(env!("NMD_BUILD_REVISION"))
+}
+
 pub(super) fn validate(root: &Path, revision: &str) -> Result<(), Fail> {
     if root.join("apps/nmd/Cargo.toml").is_file()
         && revision == env!("NMD_BUILD_REVISION")
-        && Some(revision) == option_env!("NMD_VALIDATED_REVISION")
+        && validated_build()
     {
         return Ok(());
     }
@@ -61,11 +65,24 @@ impl Publication {
             Err(e) => return Err(failure(e)),
         };
         let mut next = NamedTempFile::new_in(dir).map_err(failure)?;
-        std::io::copy(
-            &mut File::open("/proc/self/exe").map_err(failure)?,
-            &mut next,
-        )
-        .map_err(failure)?;
+        #[cfg(target_os = "linux")]
+        let mut source = File::open("/proc/self/exe").map_err(failure)?;
+        #[cfg(target_os = "macos")]
+        let mut source = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let exe = std::env::current_exe().map_err(failure)?;
+            let file = File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(exe)
+                .map_err(failure)?;
+            let meta = file.metadata().map_err(failure)?;
+            if !meta.is_file() || meta.mode() & 0o022 != 0 || meta.mode() & 0o111 == 0 {
+                return Err(failure("源入口类型或权限不安全"));
+            }
+            file
+        };
+        std::io::copy(&mut source, &mut next).map_err(failure)?;
         next.as_file()
             .set_permissions(Permissions::from_mode(if uid == 0 { 0o755 } else { 0o700 }))
             .map_err(failure)?;

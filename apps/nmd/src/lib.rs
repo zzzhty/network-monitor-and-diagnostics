@@ -6,28 +6,19 @@
 //! Phase 4 answers the Linux install scope, `update`, and `apply` / `refresh`.
 //! `local-setup.sh` is still executed for apply. Phase 5 runs the macOS
 //! daemon only when this process is the root-owned installed binary.
-//! Linux handles the remaining CLI in linux/. Other platforms still delegate.
+//! Linux and macOS handle normal CLI commands and argument errors natively.
 //! Phase 6 points source `nmd.ps1` at `nmd.exe` when that file is acceptable.
 //! The Unix shell still does not exec a checkout binary as root.
 //! `native_desktop` stays false. See `docs/rust-single-binary.md`.
 
-#[cfg(any(not(target_os = "linux"), test))]
-mod bridge;
-#[cfg(all(target_os = "linux", not(test)))]
-mod bridge {
-    use crate::jsonutil::Json;
-    pub enum BridgeError {
-        Source(String),
-        Unavailable,
-    }
-    pub fn call(_: &std::path::Path, _: &str, _: &Json) -> Result<Json, BridgeError> {
-        Err(BridgeError::Unavailable)
-    }
-}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod bootstrap_dns;
 mod capabilities;
 mod checkout;
 mod collect;
 mod configcheck;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod desktop;
 mod diagnostics;
 mod dispatch;
 mod egress;
@@ -42,7 +33,7 @@ mod macos;
 mod managed;
 mod output;
 mod panel;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod release;
 mod runner;
 #[cfg(unix)]
@@ -51,8 +42,10 @@ mod service;
 mod sha256;
 mod snapshot;
 mod socket_probe;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tailscale;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod usage;
 
 pub use dispatch::execute;
 

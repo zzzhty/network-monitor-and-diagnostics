@@ -1,0 +1,16 @@
+usage: nmd macos geodata ensure [--geodata-dir DIR] [--inputs FILE] [--profile FILE]
+
+Download geodata required by the generated rules when a valid file is not
+already in the destination. GEOSITE uses geosite.dat. GEOIP uses the MMDB
+file geoip.metadb; an existing Country.mmdb or geoip.db counts, and
+geoip.dat is not downloaded. Rules come from --inputs, or from the installed
+daemon.json when --inputs is omitted. --geodata-dir is the destination
+either way; otherwise the destination is ~/.config/mihomo for this account.
+
+Does not sudo, stop, start, or change routes, DNS, proxy, or Tailscale.
+nmd macos preflight, help, daemon status, and the read-only panel do not download.
+nmd status does not download.
+Run this, or accept / takeover / daemon start, as the account that owns the
+files. Do not use sudo for this command.
+
+Exit 0 when every needed file is present, 1 on failure, 2 on a usage error.

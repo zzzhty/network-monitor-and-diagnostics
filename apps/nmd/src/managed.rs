@@ -92,7 +92,44 @@ pub fn prepare_state_dir(root: &Path) -> Result<PathBuf, Fail> {
         let state = git_config_get(&root, "stateDir", Channel::Diag)?;
         return Ok(PathBuf::from(state));
     }
+    #[cfg(target_os = "macos")]
+    return Ok(macos_state_dir(&root, home_matches(&root)?));
+    #[cfg(not(target_os = "macos"))]
     Ok(default_state_dir())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_state_dir(root: &Path, installed: bool) -> PathBuf {
+    let preferred = if installed {
+        let setting = |key| {
+            read_setting(root, key)
+                .ok()
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        };
+        setting("configDir")
+            .and_then(|dir| crate::macos::settings::load(&dir.join("daemon.json")).ok())
+            .and_then(|doc| {
+                use crate::jsonutil::{object_get, Json};
+                object_get(object_get(&doc, "takeover")?, "state_dir")
+                    .and_then(Json::as_str)
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+            })
+            .or_else(|| setting("stateDir"))
+            .unwrap_or_else(default_state_dir)
+    } else {
+        default_state_dir()
+    };
+    // Do not mask an unsafe path or missing user database with an empty snapshot.
+    if fs::symlink_metadata(&preferred).is_ok_and(|m| m.is_dir()) {
+        if let Ok(user) = crate::macos::collector_state_dir(&preferred) {
+            if user != preferred && user.join("monitor.sqlite3").is_file() {
+                return user;
+            }
+        }
+    }
+    preferred
 }
 
 fn ensure_managed(root: &Path, platform: &str) -> Result<(), Fail> {

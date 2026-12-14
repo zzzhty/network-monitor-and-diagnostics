@@ -1,8 +1,7 @@
 //! `nmd gui` and `nmd monitor run`.
 //!
-//! Well-formed invocations run in this process. Help, unknown flags, argparse
-//! errors, and root stay on the Python manager so its usage text and exec
-//! behavior do not change. Install resolution follows `_dispatch_diagnostics`:
+//! Parsed services run in this process. The command dispatcher handles
+//! help and argument errors. For managed installations,
 //! a GUI is parsed before that resolution, and `monitor run` resolves first.
 
 use crate::capabilities::host_platform;
@@ -181,11 +180,14 @@ struct Resolved {
 
 fn resolve(root: &Path, gui: bool, help: bool) -> Result<Resolved, Fail> {
     let platform = host_platform();
+    #[cfg(not(target_os = "macos"))]
     let mut state_dir = managed::default_state_dir();
     let mut config_file = None;
     let mut sources_dir = None;
     let mut deploy = false;
     let installed = managed::home_matches(root)?;
+    #[cfg(target_os = "macos")]
+    let mut state_dir = managed::macos_state_dir(root, installed);
     if platform == "linux" {
         sources_dir = Some(user_config_dir().join("egress"));
         if installed {

@@ -32,6 +32,13 @@ def _routes(tables):
     return sorted(rows)
 
 
+def _verdict_fields(probe):
+    # Per-request timings are evidence, not part of the network baseline.
+    if isinstance(probe, dict) and "https6_failure" in probe:
+        return {k: v for k, v in probe.items() if k != "https6_failure"}
+    return probe
+
+
 def _verified_ipv6_gain(before, after):
     old, new = before.get("dual_stack"), after.get("dual_stack")
     if not isinstance(old, dict) or not isinstance(new, dict):
@@ -43,8 +50,8 @@ def _verified_ipv6_gain(before, after):
             and old.get("system_families") in ([4], [4, 6])
             and old.get("https6") in ("unreachable", "mapped_or_ipv4")
             and old.get("real_ipv6_path_verified") is False
-            and new == dict(old, system_families=[4, 6], aaaa_present=True,
-                           https6="ipv6", real_ipv6_path_verified=True))
+            and new == dict(_verdict_fields(old), system_families=[4, 6], aaaa_present=True,
+                            https6="ipv6", real_ipv6_path_verified=True))
 
 
 def differences(before, after, *, cross_boot=False):
@@ -58,6 +65,9 @@ def differences(before, after, *, cross_boot=False):
     changed = {k for k in before.keys() | after.keys()
                if k not in before or k not in after or before[k] != after[k]}
     changed.discard("boot_session")
+    if ("dual_stack" in before and "dual_stack" in after
+            and _verdict_fields(before["dual_stack"]) == _verdict_fields(after["dual_stack"])):
+        changed.discard("dual_stack")
     if cross_boot and _verified_ipv6_gain(before, after):
         changed.discard("dual_stack")
         if before.get("ordinary_family") == [4] and after.get("ordinary_family") == [4, 6]:
@@ -100,16 +110,51 @@ def _records(run, kind):
     return False
 
 
-def _https6(run):
+_TIMINGS = ("namelookup", "connect", "appconnect", "starttransfer", "total")
+
+
+def _failure_detail(code, fields):
+    # Keep only numeric write-out fields, never the peer or curl stderr.
+    stage = {6: "dns", 7: "connect", 35: "tls", 60: "tls", 18: "transfer"}.get(code, "unknown")
+    detail = {"curl_rc": code, "stage": stage}
+    if len(fields) != 2 + len(_TIMINGS):
+        return detail
+    if re.fullmatch(r"[1-5][0-9]{2}", fields[1]):
+        detail["http_status"] = int(fields[1])
+    if not all(re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,9})?", v) for v in fields[2:]):
+        return detail
+    seconds = dict(zip(_TIMINGS, map(float, fields[2:])))
+    detail["seconds"] = seconds
+    if code == 28:
+        if seconds["starttransfer"] or "http_status" in detail:
+            detail["stage"] = "transfer"
+        elif seconds["appconnect"]:
+            detail["stage"] = "first_byte"
+        elif seconds["connect"]:
+            detail["stage"] = "tls"
+        elif seconds["namelookup"]:
+            detail["stage"] = "connect"
+        else:
+            detail["stage"] = "dns_or_startup"
+    return detail
+
+
+def _https6(run, diagnostics):
+    write_out = "%{remote_ip} %{http_code} " + " ".join(
+        "%{time_" + name + "}" for name in _TIMINGS)
     result = _command(run, ["/usr/bin/curl", "-q", "-6", "--noproxy", "*", "-sS",
                             "--max-time", "3", "-o", "/dev/null", "-w",
-                            "%{remote_ip} %{http_code}", "https://" + HOST + "/"])
+                            write_out, "https://" + HOST + "/"])
     if result is None:
+        diagnostics["https6_failure"] = {"curl_rc": None, "stage": "probe_unavailable"}
         return None
+    # A failed lookup leaves the first field empty.
+    fields = result.stdout.rstrip().split(" ")
     if result.returncode:
+        diagnostics["https6_failure"] = _failure_detail(result.returncode, fields)
         return "unreachable" if result.returncode in (6, 7, 28) else None
     try:
-        addr, status = result.stdout.split()
+        addr, status = fields[:2]
         peer = ipaddress.ip_address(addr)
     except ValueError:
         return None
@@ -138,14 +183,15 @@ def _system_families(run):
 
 def dual_stack(run=subprocess.run):
     """Separate DNS evidence from actual HTTPS peer family. Never print peers."""
+    diagnostics = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         a, aaaa = [pool.submit(_records, run, kind) for kind in ("A", "AAAA")]
         system = pool.submit(_system_families, run)
-        https6 = _https6(run)
+        https6 = _https6(run, diagnostics)
         v4, v6, families = a.result(), aaaa.result(), system.result()
     return {"system_families": families, "a_present": v4, "aaaa_present": v6, "https6": https6,
             "real_ipv6_path_verified": v6 is True and https6 == "ipv6",
-            "complete": None not in (families, v4, v6, https6)}
+            "complete": None not in (families, v4, v6, https6), **diagnostics}
 
 
 def rechecks(rollback_at, probe, *, clock=time.monotonic, sleep=time.sleep):
@@ -163,9 +209,11 @@ def outcome(baseline, samples):
             or any(not row["probe"].get("complete") or abs(row["elapsed"] - row["offset"]) > 1
                    for row in samples)):
         return "incomplete"
-    if samples[-1]["probe"] != baseline:
-        return "persistent" if all(row["probe"] != baseline for row in samples) else "unstable"
-    if any(row["probe"] != baseline for row in samples):
+    expected = _verdict_fields(baseline)
+    mismatches = [_verdict_fields(row["probe"]) != expected for row in samples]
+    if mismatches[-1]:
+        return "persistent" if all(mismatches) else "unstable"
+    if any(mismatches):
         return "transient"
     return "matched"
 

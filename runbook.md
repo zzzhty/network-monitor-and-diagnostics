@@ -277,8 +277,10 @@ Ubuntu 的 NetworkManager 使用 `connectivity-check.ubuntu.com` 检测互联网
 `nmcli -t -f STATE,CONNECTIVITY general` 和 `ip -4 route show default` 查看状态。
 
 VPS 不可用时，海外代理流量会失败；国内直连及 Tailscale 的基础连接应独立工作。
-mihomo 正常停止或崩溃时，内核会移除其非持久 TUN 设备及设备路由；resolved
-随设备移除丢弃该链路 DNS，服务退出钩子清理缓存。策略规则可能残留，不能仅凭
+mihomo 正常停止或崩溃时，内核会移除其非持久 TUN 设备及设备路由，resolved
+随设备移除丢弃该链路 DNS。[systemd 退出钩子](systemd/mihomo-override.conf)执行
+`/usr/bin/resolvectl flush-caches`。`nmd stop` 在停止服务后也会显式清理缓存，失败时返回非零。
+这能清除本机旧记录，不能防止上游再次返回错误答案。策略规则可能残留，不能仅凭
 规则列表判断黑洞，应检查实际 `ip route get` 和联网探测。不要清空整个路由表或防火墙。
 
 ```bash
@@ -326,10 +328,10 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 ```bash
 bash local-setup.sh check
-python3 tests/live_proxy_failure.py
+cargo run --locked --manifest-path apps/nmd/Cargo.toml --example live_proxy_failure
 ```
 
-最后一项启动临时 mihomo 实例，关闭 TUN、更换端口，模拟一个无法连接的 VPS。
+最后一项在 Linux 上需要 Rust 工具链、ip、dig、timeout、curl 和 /usr/bin/mihomo。可追加 `-- 配置路径` 复验旧配置。它启动临时 mihomo 实例，关闭 TUN、更换端口，模拟一个无法连接的 VPS。
 它验证四个 Tailscale 域名返回真实 IP、登录与控制服务 HTTPS 可达，并确认普通海外
 请求确实失败；同时检查 NetworkManager 检测域名返回真实 IP，绑定物理网卡及通过
 故障代理实例请求均能得到联网成功响应。需要物理网络能直连官方服务；不覆盖系统

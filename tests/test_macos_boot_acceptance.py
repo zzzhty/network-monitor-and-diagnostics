@@ -113,6 +113,50 @@ class BootAcceptance(unittest.TestCase):
     def _timeout():
         raise subprocess.TimeoutExpired("private data", 2)
 
+    def test_timeout_diagnostics_do_not_turn_partial_transfers_into_success(self):
+        peer = "2606:4700:4700::1111"
+        def probe(code, status, timings):
+            def run(argv, **kw):
+                if argv[0] == "/usr/bin/python3":
+                    return subprocess.CompletedProcess(argv, 0, "4 6")
+                if argv[0] == "/usr/bin/dig":
+                    kind = argv[-1]
+                    ip = peer if kind == "AAAA" else "192.0.2.1"
+                    return subprocess.CompletedProcess(argv, 0,
+                        ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+                        f"www.apple.com. 30 IN {kind} {ip}")
+                addr = peer if status else ""
+                return subprocess.CompletedProcess(argv, code,
+                    f"{addr} {status or '000'} {timings}", "private diagnostic")
+            return boot.dual_stack(run)
+
+        for code, timings, stage in [(6, "0 0 0 0 0.1", "dns"),
+                                     (7, "0.1 0 0 0 0.2", "connect"),
+                                     (28, "0.1 0.2 0 0 3", "tls"),
+                                     (28, "0.1 0.2 0.3 0 3", "first_byte"),
+                                     (28, "0.1 0.2 0.3 0.4 3", "transfer")]:
+            failed = probe(code, "200" if stage == "transfer" else None, timings)
+            self.assertFalse(failed["real_ipv6_path_verified"])
+            self.assertEqual(failed["https6"], "unreachable")
+            detail = failed["https6_failure"]
+            self.assertEqual((detail["curl_rc"], detail["stage"]), (code, stage))
+            self.assertNotIn(peer, json.dumps(failed))
+            self.assertNotIn("private", json.dumps(failed))
+        self.assertEqual(detail["http_status"], 200)
+        self.assertEqual(detail["seconds"]["total"], 3)
+        slower = probe(28, "200", "0.2 0.3 0.4 0.5 3")
+        self.assertEqual(boot.outcome(failed, [dict(offset=n, elapsed=n, probe=slower)
+                                               for n in boot.OFFSETS]), "matched")
+        success = probe(0, "200", "0.1 0.2 0.3 0.4 1")
+        self.assertTrue(success["real_ipv6_path_verified"])
+        before = dict(sample(OLD, 21), dual_stack=failed)
+        after = dict(sample(NEW, 15), dual_stack=success)
+        self.assertEqual(boot.differences(before, after, cross_boot=True), [])
+        self.assertEqual(boot.differences(before, dict(before, dual_stack=success)), ["dual_stack"])
+        rows = [dict(offset=n, elapsed=n, probe=success) for n in boot.OFFSETS]
+        rows[1]["probe"] = failed
+        self.assertEqual(boot.outcome(success, rows), "transient")
+
     def test_timed_rechecks_preserve_first_failure_and_use_absolute_offsets(self):
         now = [100]
         calls = []

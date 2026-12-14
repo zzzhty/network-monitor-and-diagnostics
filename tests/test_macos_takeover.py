@@ -196,6 +196,8 @@ def run_takeover(table, **overrides):
 class AllowlistTests(unittest.TestCase):
     def test_the_closed_mutation_set(self):
         allowed = (
+            ["/usr/bin/dscacheutil", "-flushcache"],
+            ["/usr/bin/killall", "-HUP", "mDNSResponder"],
             [TS, "set", "--exit-node="],
             [TS, "set", "--exit-node=" + EXIT_IP],
             [TS, "set", "--exit-node=pinned-exit"],
@@ -217,6 +219,10 @@ class AllowlistTests(unittest.TestCase):
 
     def test_everything_else_is_rejected_before_a_spawn(self):
         rejected = (
+            ["/usr/bin/killall", "-TERM", "mDNSResponder"],
+            ["/usr/bin/killall", "-HUP", "other"],
+            ["/usr/bin/killall", "-HUP", "mDNSResponder", "other"],
+            ["/usr/bin/dscacheutil", "-flushcache", "extra"],
             ["/usr/sbin/networksetup", "-setwebproxy", "Wi-Fi", "127.0.0.1", "7897"],
             ["/usr/sbin/networksetup", "-setwebproxystate", "Wi-Fi", "off"],
             ["/usr/sbin/networksetup", "-setproxybypassdomains", "Wi-Fi", "x"],
@@ -543,6 +549,9 @@ class RollbackTests(unittest.TestCase):
             self.assertIn([TS, "set", "--exit-node=" + EXIT_IP], table.mutations)
             self.assertIn(["/usr/sbin/networksetup", "-setdnsservers", "Wi-Fi", "192.0.2.53"],
                           table.mutations)
+            self.assertEqual(table.mutations[-2:], [
+                ["/usr/bin/dscacheutil", "-flushcache"],
+                ["/usr/bin/killall", "-HUP", "mDNSResponder"]])
             after_first = len(table.mutations)
             again = mod.rollback(state, runner=table.runner, mutator=table.mutator,
                                  sleep=table.sleep, now=lambda: table.clock,
@@ -551,6 +560,21 @@ class RollbackTests(unittest.TestCase):
             self.assertEqual(len(table.mutations), after_first)  # 同秒重复回退幂等
             self.assertIn("exit_node_already_set", again["steps"])
             self.assertIn("Wi-Fi:unchanged", again["steps"])
+
+    def test_pinned_cache_failure_is_retried_even_when_settings_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            mod.write_pin(state, self.write_snapshot(state, services=()).name)
+            table = Table(fail_mutations=(((0, "/usr/bin/dscacheutil"),),))
+            failed = self._rollback(state, table)
+            self.assertEqual(failed["result"], "rollback_incomplete")
+            self.assertEqual(failed["failures"][0]["step"], "dns_cache_flush:failed")
+            self.assertEqual(table.mutations, [])
+            table.fail_mutations = ()
+            self.assertEqual(self._rollback(state, table)["result"], "rollback_restored")
+            self.assertEqual(table.mutations, [
+                ["/usr/bin/dscacheutil", "-flushcache"],
+                ["/usr/bin/killall", "-HUP", "mDNSResponder"]])
 
     def test_unavailable_snapshot_prefs_restore_nothing_destructive(self):
         with tempfile.TemporaryDirectory() as tmp:

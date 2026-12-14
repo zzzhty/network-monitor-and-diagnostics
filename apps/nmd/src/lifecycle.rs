@@ -1,8 +1,7 @@
-//! Linux install scope, update, and apply.
+//! Linux lifecycle and macOS manager-only installation and release updates.
 //!
 //! Personal and system directories stay where `install_scope.py` put them.
-//! `local-setup.sh` is still executed for apply and verify. macOS daemon
-//! reload and Windows install stay on Python.
+//! Linux apply and verify call `local-setup.sh`. macOS reload uses macos/control.rs.
 
 use crate::output::{display_path, errno_text, shlex_quote, spawn_error, Channel, Fail};
 use crate::scope_install::{self, paths};
@@ -116,6 +115,11 @@ pub fn adopt_cli(root: &Path, system: bool) -> i32 {
 }
 
 pub fn bootstrap_cli(source: &Path, options: &BootstrapOptions) -> i32 {
+    #[cfg(target_os = "macos")]
+    if options.system || !options.manager_only {
+        return msg("macOS 仅支持个人范围 --manager-only 安装；网络部署与采集服务仍仅限 Linux。")
+            .render();
+    }
     let home = crate::managed::home_dir();
     finish(bootstrap_at(
         source,
@@ -164,7 +168,7 @@ fn py_os(err: &io::Error, path: &Path) -> Fail {
 }
 
 fn apply_body(root: &Path) -> Result<(), Fail> {
-    let root = python_resolve(root);
+    let root = resolve_path(root);
     crate::managed::require_managed(&root, "linux")?;
     let _lock = lock(&root.join(".git/nmd.lock"))?;
     apply_locked(&root, || {
@@ -174,7 +178,10 @@ fn apply_body(root: &Path) -> Result<(), Fail> {
     })
 }
 
-fn apply_locked(root: &Path, activate: impl FnOnce() -> Result<(), Fail>) -> Result<(), Fail> {
+pub(crate) fn apply_locked(
+    root: &Path,
+    activate: impl FnOnce() -> Result<(), Fail>,
+) -> Result<(), Fail> {
     setting_set(root, "pendingApply", "true")?;
     activate()?;
     let head = git(root, &["rev-parse", "HEAD"])?;
@@ -293,7 +300,7 @@ fn install_body(
     euid: u32,
     external: &dyn Fn(&[String]) -> Result<(), Fail>,
 ) -> Result<(), Fail> {
-    let root = python_resolve(root);
+    let root = resolve_path(root);
     crate::managed::require_managed(&root, "linux")?;
     let _lock = lock(&root.join(".git/nmd.lock"))?;
     monitor_install_locked(&root, euid, external)
@@ -319,8 +326,9 @@ fn monitor_install_locked(
 }
 
 fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<(), Fail> {
-    let root = python_resolve(root);
-    crate::managed::require_managed(&root, "linux")?;
+    let root = resolve_path(root);
+    let platform = crate::capabilities::host_platform();
+    crate::managed::require_managed(&root, platform)?;
     let _lock = lock(&root.join(".git/nmd.lock"))?;
     clean(&root)?;
     git(
@@ -348,9 +356,11 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
         };
         print(&format!("{label}\n"));
         if setting_get(&root, "pendingApply")? == "true" {
-            print(
-                "当前安装仍待系统部署；运行 nmd apply 部署配置。它不升级已有的 /usr/bin/mihomo。\n",
-            );
+            if platform == "macos" {
+                print("当前安装仍待应用；运行 nmd apply。已安装常驻守护时，会先做只读预检，通过后才执行 daemon restart。\n");
+            } else {
+                print("当前安装仍待系统部署；运行 nmd apply 部署配置。它不升级已有的 /usr/bin/mihomo。\n");
+            }
         }
         return Ok(());
     }
@@ -368,7 +378,7 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
             ],
         )?;
         let checked = validate_candidate(&root, &candidate);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let native = candidate.join("apps/nmd/Cargo.toml").is_file();
         git(
             &root,
@@ -381,7 +391,7 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
         }
         let previous_pending = setting_get(&root, "pendingApply")?;
         setting_set(&root, "pendingApply", "true")?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let publication = if native {
             match crate::release::Publication::publish(&root) {
                 Ok(change) => Some(change),
@@ -394,7 +404,7 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
             None
         };
         if let Err(err) = git(&root, &["merge", "--ff-only", &target]) {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(change) = publication {
                 change.restore()?;
             }
@@ -402,7 +412,7 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
             return Err(err);
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if previous == target
         && root.join("apps/nmd/Cargo.toml").is_file()
         && crate::release::can_repair(&root, &target)
@@ -412,6 +422,16 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
         print("已从同版本发布产物修复安装入口。\n");
     }
     print("代码更新完成。没有部署网络配置，没有更换 mihomo，也没有重启服务。\n");
+    #[cfg(target_os = "macos")]
+    {
+        if setting_get(&root, "desktopInstalled")? == "true" {
+            print("桌面壳仍是已安装的那一份；这次更新没有重装 ~/Applications 里的应用，菜单名和目录大小写也不会变。需要时运行 nmd desktop install（无 sudo，会构建）。\n");
+        }
+        if matches!(crate::macos::cli::receipt(&root), Ok(Some(_))) {
+            print("常驻守护仍在运行旧代码；执行 nmd apply 会先做只读预检，通过后才重载（即 nmd macos daemon restart，先 stop 再 start）。若当时有接管，stop 会回退网络；on_boot 为 true 时，新的一次开机可能开始接管。\n");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     print(
         "要部署当前配置，运行 nmd apply。要升级本机核心和地理数据，运行 nmd mihomo-update。要只升级地理数据，运行 nmd geo-update。\n",
     );
@@ -420,14 +440,14 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
 
 fn validate_candidate(root: &Path, candidate: &Path) -> Result<(), Fail> {
     validate_code(candidate)?;
-    if crate::managed::scope_name(root, "linux")? == "system" {
+    if crate::managed::scope_name(root, crate::capabilities::host_platform())? == "system" {
         crate::managed::trusted_system_tree(candidate, false)?;
     }
     Ok(())
 }
 
 fn adopt_body(root: &Path, system: bool, euid: u32, print: &dyn Fn(&str)) -> Result<(), Fail> {
-    let root = python_resolve(root);
+    let root = resolve_path(root);
     let scope = if system { "system" } else { "user" };
     if !crate::managed::recorded_home(&root)? {
         return Err(msg(
@@ -497,20 +517,21 @@ fn bootstrap_at(source: &Path, options: &BootstrapOptions, call: &Call<'_>) -> R
             display_path(&home_arg)
         )));
     }
-    let root = python_resolve(&home_arg);
-    let source = python_resolve(source);
+    let root = resolve_path(&home_arg);
+    let source = resolve_path(source);
     if root == source || root.starts_with(&source) {
         return Err(msg("安装目录必须独立于当前源码仓库。"));
     }
-    let bindir = python_resolve(&expand_user(&bin_dir));
+    let bindir = resolve_path(&expand_user(&bin_dir));
     if scope == "system" {
         reject_system_parents(&root, &bindir)?;
     }
     preflight_links(&root, &bindir)?;
     let _outer = lock(&install_lock(&root)?)?;
     if path_exists(&root) {
-        crate::managed::require_managed(&root, "linux")?;
-        if crate::managed::scope_name(&root, "linux")? != scope {
+        let platform = crate::capabilities::host_platform();
+        crate::managed::require_managed(&root, platform)?;
+        if crate::managed::scope_name(&root, platform)? != scope {
             return Err(msg(
                 "不能原地切换 scope；先卸载旧 monitor，再显式迁移到新安装。",
             ));
@@ -530,7 +551,7 @@ fn bootstrap_at(source: &Path, options: &BootstrapOptions, call: &Call<'_>) -> R
         let cloned = clone_repository(&repository_url(options), &stage);
         let validated = cloned.and_then(|()| {
             validate_code(&stage)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if stage.join("apps/nmd/Cargo.toml").is_file() {
                 crate::release::Publication::publish(&stage)?;
             }
@@ -558,6 +579,9 @@ fn bootstrap_at(source: &Path, options: &BootstrapOptions, call: &Call<'_>) -> R
         call.print,
     )?;
     if options.manager_only {
+        #[cfg(target_os = "macos")]
+        (call.print)("管理安装已就绪。常驻守护要先写入真实地址的 daemon.json，顺序见 docs/macos.md。可选：nmd desktop install 安装桌面壳。不部署网络。\n");
+        #[cfg(not(target_os = "macos"))]
         (call.print)(
             "管理安装已就绪；运行 nmd monitor install 安装采集服务。网络配置仅由 nmd apply 显式应用。\n",
         );
@@ -668,8 +692,11 @@ fn validate_code(root: &Path) -> Result<(), Fail> {
             false,
         )?;
     }
-    #[cfg(target_os = "linux")]
-    if root.join("apps/nmd/Cargo.toml").is_file() || !python_files(root)?.is_empty() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if root.join("apps/nmd/Cargo.toml").is_file()
+        || !python_files(root)?.is_empty()
+        || cfg!(target_os = "macos") && crate::release::validated_build()
+    {
         if root.join("scripts/nmd-admin.sh").is_file() {
             run_argv(
                 &[
@@ -685,13 +712,10 @@ fn validate_code(root: &Path) -> Result<(), Fail> {
         }
         crate::release::validate(root, &git(root, &["rev-parse", "HEAD"])?)?;
     }
-    #[cfg(not(target_os = "linux"))]
-    for path in python_files(root)? {
-        compile_py(&path)?;
-    }
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn python_files(root: &Path) -> Result<Vec<PathBuf>, Fail> {
     let dir = root.join("scripts");
     if !dir.exists() {
@@ -705,33 +729,6 @@ fn python_files(root: &Path) -> Result<Vec<PathBuf>, Fail> {
         }
     }
     Ok(files)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn compile_py(path: &Path) -> Result<(), Fail> {
-    let script = r#"import pathlib, sys
-path = sys.argv[1]
-try:
-    compile(pathlib.Path(path).read_text(), path, "exec")
-except Exception as exc:
-    sys.stdout.write(type(exc).__name__ + "\n" + str(exc))
-    raise SystemExit(1)
-"#;
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(script)
-        .arg(path)
-        .output()
-        .map_err(|err| spawn_error("python3", &err, Channel::Version))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let message = text
-        .split_once('\n')
-        .map(|(_, rest)| rest.to_string())
-        .unwrap_or_default();
-    Err(msg(message))
 }
 
 fn preflight_links(root: &Path, bindir: &Path) -> Result<(), Fail> {
@@ -782,7 +779,7 @@ fn install_links(
     let is_file = fs::metadata(&path)
         .map(|meta| meta.is_file())
         .unwrap_or(false);
-    if !is_file || !executable || python_resolve(&path) != target {
+    if !is_file || !executable || resolve_path(&path) != target {
         return Err(msg(format!(
             "新命令入口校验失败，未清理旧命令: {}",
             display_path(&path)
@@ -1123,7 +1120,7 @@ fn named_home(name: &[u8]) -> Option<PathBuf> {
     Some(PathBuf::from(OsStr::from_bytes(dir.to_bytes())))
 }
 
-fn python_resolve(path: &Path) -> PathBuf {
+fn resolve_path(path: &Path) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     // Same order as pathlib.Path.expanduser().resolve(): follow each symlink
     // before applying `..`, and keep a missing tail. Lexical collapse first
@@ -1572,7 +1569,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_matches_python_through_symlinks_before_dotdot() {
+    fn resolve_follows_symlinks_before_dotdot_even_with_missing_components() {
         use std::os::unix::fs::symlink;
         let temp = Temp::new();
         let child = temp.0.join("store/child");
@@ -1587,42 +1584,30 @@ mod tests {
         symlink("store/child/../../store", temp.0.join("weird")).unwrap();
         symlink(temp.0.join("alias"), temp.0.join("mid")).unwrap();
         symlink(temp.0.join("nope"), temp.0.join("broken")).unwrap();
-        let cases = [
-            temp.0.join("no-such/child"),
-            temp.0.join("alias/../nmd"),
-            temp.0.join("alias/no-such/../kept"),
-            temp.0.join("alias/../no-such"),
-            temp.0.join("alias/./../nmd"),
-            temp.0.join("rel/../nmd"),
-            temp.0.join("absdot/z"),
-            temp.0.join("weird/child"),
-            temp.0.join("mid/../nmd"),
-            temp.0.join("broken"),
-            temp.0.join("broken/child"),
-            temp.0.join("."),
-            PathBuf::from(".."),
-        ];
-        for case in cases {
-            let output = Command::new("python3")
-                .arg("-c")
-                .arg("import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())")
-                .arg(&case)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}: {}",
-                display_path(&case),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let expected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        for (path, expected) in [
+            ("no-such/child", "no-such/child"),
+            ("alias/../nmd", "store/nmd"),
+            ("alias/no-such/../kept", "store/child/kept"),
+            ("alias/../no-such", "store/no-such"),
+            ("alias/./../nmd", "store/nmd"),
+            ("rel/../nmd", "store/nmd"),
+            ("absdot/z", "child/z"),
+            ("weird/child", "store/child"),
+            ("mid/../nmd", "store/nmd"),
+            ("broken", "nope"),
+            ("broken/child", "nope/child"),
+            (".", ""),
+        ] {
             assert_eq!(
-                display_path(&python_resolve(&case)),
-                expected,
-                "{}",
-                display_path(&case)
+                resolve_path(&temp.0.join(path)),
+                temp.0.join(expected),
+                "{path}"
             );
         }
+        assert_eq!(
+            resolve_path(Path::new("..")),
+            fs::canonicalize("..").unwrap()
+        );
     }
 
     #[test]
@@ -1809,6 +1794,27 @@ exec "$@"
         assert_eq!(fix.events(), "assets\napply\nverify\napply\nverify\n");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_with_daemon_receipt_leaves_activation_to_restart() {
+        let fix = Fix::new();
+        fix.bootstrap(true);
+        setting_set(&fix.install, "daemonReceipt", r#"{"version":1,"paths":{"root_plist":"/root","user_plist":"/user"},"files":{"root_plist":{},"user_plist":{}}}"#).unwrap();
+        let called = std::cell::Cell::new(false);
+        assert_eq!(
+            crate::macos::cli::apply_with(&fix.install, || {
+                called.set(true);
+                1
+            }),
+            1
+        );
+        assert!(called.get());
+        assert_eq!(fix.config("pendingApply"), "true");
+        assert!(setting_get(&fix.install, "appliedRevision")
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn manager_only_bootstrap_update_and_apply_use_recorded_commands() {
         let fix = Fix::new();
@@ -1873,8 +1879,15 @@ exec "$@"
         update_body(&fix.install, false, &print).unwrap();
         let updated = printed.lock().unwrap().clone();
         assert!(updated.contains("代码更新完成"), "{updated}");
-        assert!(updated.contains("nmd mihomo-update"), "{updated}");
-        assert!(updated.contains("nmd geo-update"), "{updated}");
+        if cfg!(target_os = "macos") {
+            assert!(
+                !updated.contains("nmd mihomo-update") && !updated.contains("nmd geo-update"),
+                "{updated}"
+            );
+        } else {
+            assert!(updated.contains("nmd mihomo-update"), "{updated}");
+            assert!(updated.contains("nmd geo-update"), "{updated}");
+        }
         assert_eq!(fix.head(&fix.install), target);
         assert_eq!(fix.config("pendingApply"), "true");
         assert_eq!(fix.config("appliedRevision"), old);
@@ -2039,36 +2052,46 @@ exec "$@"
 
     #[test]
     fn a_second_process_holding_the_lock_is_busy() {
+        if let Some(path) = std::env::var_os("NMD_TEST_HOLD_LOCK") {
+            let lock = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            assert_eq!(
+                unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            println!("lock acquired");
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            let mut byte = [0];
+            std::io::Read::read_exact(&mut std::io::stdin(), &mut byte).unwrap_err();
+            drop(lock);
+            return;
+        }
         let fix = Fix::new();
         fix.bootstrap(true);
         let lock_path = fix.install.join(".git/nmd.lock");
-        let mut child = Command::new("python3")
-            .arg("-c")
-            .arg(
-                "import fcntl,sys,time\nhandle=open(sys.argv[1],'a')\nfcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)\nsys.stdout.write('locked\\n')\nsys.stdout.flush()\ntime.sleep(30)\n",
-            )
-            .arg(&lock_path)
+        // Re-enter only this test in the second process. The pipe keeps the
+        // lock alive until the parent has observed the rejected update.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lifecycle::tests::a_second_process_holding_the_lock_is_busy",
+                "--nocapture",
+            ])
+            .env("NMD_TEST_HOLD_LOCK", &lock_path)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        let mut buf = String::new();
-        let mut byte = [0u8; 1];
-        while buf.len() < 64 {
-            let count = std::io::Read::read(&mut stdout, &mut byte).unwrap();
-            if count == 0 {
-                break;
-            }
-            buf.push(byte[0] as char);
-            if buf.contains("locked") {
-                break;
-            }
-        }
-        assert!(buf.contains("locked"), "{buf}");
-        let err = update_body(&fix.install, false, &|_| {}).unwrap_err();
-        let _ = child.kill();
-        let _ = child.wait();
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(child.stdout.as_mut().unwrap());
+        assert!(reader.lines().any(|line| line.unwrap() == "lock acquired"));
+        let err = update_body(&fix.install, false, &|_| {});
+        drop(child.stdin.take());
+        assert!(child.wait_with_output().unwrap().status.success());
+        let err = err.unwrap_err();
         match err {
             Fail::Message(message) => assert!(message.contains("另一个"), "{message}"),
             other => panic!("{other:?}"),

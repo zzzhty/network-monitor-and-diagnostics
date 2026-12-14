@@ -62,6 +62,35 @@ fn contains_static_utun(value: &str) -> bool {
 
 pub(super) fn load(profile: &Json, proxy: &str) -> Result<Profile, &'static str> {
     let builtin = parse_json(BUILTIN, true).map_err(|_| "invalid_builtin_profile")?;
+    validate(profile, proxy, builtin)
+}
+
+pub(super) fn disabled(profile: &Json) -> bool {
+    object_get(profile, "dns_mode")
+        .and_then(|v| object_get(v, "selected"))
+        .and_then(Json::as_str)
+        == Some("disabled")
+}
+
+/// User tools may edit a legacy disabled-DNS profile. Never use this
+/// relaxation for native resident readiness, rendering or takeover.
+pub(super) fn for_settings(profile: &Json, proxy: &str) -> Result<Profile, &'static str> {
+    if !disabled(profile) {
+        return load(profile, proxy);
+    }
+    let mut expected = parse_json(BUILTIN, true).map_err(|_| "invalid_builtin_profile")?;
+    let Json::Object(fields) = &mut expected else {
+        return Err("invalid_builtin_profile");
+    };
+    let Some((_, Json::Object(dns))) = fields.iter_mut().find(|(key, _)| key == "dns_mode") else {
+        return Err("invalid_builtin_profile");
+    };
+    upsert(dns, "selected", Json::String("disabled".into()));
+    upsert(dns, "system_dns", Json::Null);
+    validate(profile, proxy, expected)
+}
+
+fn validate(profile: &Json, proxy: &str, builtin: Json) -> Result<Profile, &'static str> {
     let actual = if profile == &Json::Null {
         &builtin
     } else {

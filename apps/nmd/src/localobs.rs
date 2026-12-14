@@ -1,15 +1,9 @@
-//! Passive local observation and the static macOS readonly report.
-//!
-//! Enabled macOS collection stays in `macos_readonly.py` behind the bridge.
-//! Linux and the disabled/non-macOS report are native so a default config
-//! never needs that module.
+//! Passive local observation and optional native macOS diagnostics.
 
-use crate::bridge::{self, BridgeError};
 use crate::capabilities::host_platform;
 use crate::jsonutil::{object_get, Json};
 use crate::runner;
 use crate::sha256::hex16;
-use std::path::Path;
 
 pub struct LocalObs {
     pub status: String,
@@ -475,32 +469,17 @@ fn prefix_ok(value: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.' | b'/'))
 }
 
-pub fn macos_report(platform: &str, settings: &Json, scripts: &Path) -> Result<Json, BridgeError> {
-    let enabled = matches!(object_get(settings, "enabled"), Some(Json::Bool(true)));
-    if platform != "macos" {
-        return Ok(static_report(
-            platform,
-            settings,
-            "not_applicable",
-            "not_applicable",
-        ));
+pub fn macos_report(platform: &str, settings: &Json) -> Json {
+    #[cfg(unix)]
+    if platform == "macos" && object_get(settings, "enabled") == Some(&Json::Bool(true)) {
+        return readonly::collect(settings);
     }
-    if !enabled {
-        return Ok(static_report(
-            platform,
-            settings,
-            "not_enabled",
-            "not_enabled",
-        ));
-    }
-    bridge::call(
-        scripts,
-        "macos_collect",
-        &Json::object([
-            ("platform", Json::String(platform.into())),
-            ("settings", settings.clone()),
-        ]),
-    )
+    let status = if platform == "macos" {
+        "not_enabled"
+    } else {
+        "not_applicable"
+    };
+    static_report(platform, settings, status, status)
 }
 
 fn static_report(platform: &str, settings: &Json, status: &str, reason: &str) -> Json {
@@ -661,3 +640,6 @@ fn blank_vps(status: &str, reason: &str) -> Json {
         ("means_app_ok", Json::Bool(false)),
     ])
 }
+
+#[cfg(unix)]
+pub(crate) mod readonly;

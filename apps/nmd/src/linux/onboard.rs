@@ -290,7 +290,7 @@ pub(super) fn run(root: &Path, args: &[&str]) -> i32 {
     match configure(root, args) {
         Ok(result) => output::print_line(&format!("{result:#}")),
         Err("invalid_arguments") => {
-            eprint!("{}", super::usage("onboard").unwrap());
+            eprint!("{}", crate::usage::usage("onboard").unwrap());
             2
         }
         Err(code) => {

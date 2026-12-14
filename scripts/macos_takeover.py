@@ -2,15 +2,15 @@
 
 This is the repository's first mutating macOS component, and every mutation
 is enumerated here: ``tailscale set`` limited to --exit-node* / --accept-dns
-/ --exit-node-allow-lan-access, ``networksetup -setdnsservers``, and starting
-(or ``-t`` validating) one mihomo process we own. System proxy and bypass
+/ --exit-node-allow-lan-access, ``networksetup -setdnsservers``, the two fixed
+cache commands, and starting (or validating) our mihomo. System proxy and bypass
 settings are never touched. mihomo is only allowed to read a config that
 lives inside the absolute ``-d`` work directory staged for that run.
 
 The controller runs in the foreground under an absolute deadline (default
 10 minutes, at most 8 hours, never renewed); STOP or the deadline rolls the
 machine back idempotently from the snapshot taken before the cutover. Only
-the mihomo process group this run recorded is ever signalled, and only after
+the recorded mihomo process group can be terminated, and only after
 its start time and command line still match that record. A standalone
 ``rollback`` uses the pinned snapshot too, so a second process can unwind a
 dead controller without scanning for arbitrary mihomo processes and without
@@ -20,7 +20,8 @@ The rollback contract implemented here is the one recorded in
 docs/macos-mihomo-tailscale.md: snapshot first, stop our process, confirm
 scutil has no 198.18 after the native DNS cleanup, then restore the Tailscale
 exit node, allow-lan, accept-dns, and per-service NIC DNS. The global
-nameserver set is then compared with the snapshot. Two restores
+nameserver set is then compared with the snapshot. A successful network
+restore flushes dscacheutil and sends HUP to mDNSResponder. Two restores
 racing in the same second serialize on a lock file; the second one sees the
 restored values and does not mutate again.
 
@@ -87,6 +88,8 @@ _LAN_FALSE = "--exit-node-allow-lan-access=false"
 _LAN_FLAGS = frozenset({_LAN_FLAG, _LAN_TRUE, _LAN_FALSE})
 _DNS_FLAGS = ("--accept-dns=true", "--accept-dns=false")
 _SETUP_SET = "-setdnsservers"
+_FLUSH_CACHE = ("/usr/bin/dscacheutil", "-flushcache")
+_RELOAD_MDNS = ("/usr/bin/killall", "-HUP", "mDNSResponder")
 _SERVICE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._/()\-]{0,63}$")
 # IPv4, IPv6, or IPv6 with a zone id (fe80::1%en0). The zone is a short
 # interface token; shell metacharacters stay rejected.
@@ -189,6 +192,8 @@ def mutating_allowlisted(argv, mihomo_path=None):
     """
     if not isinstance(argv, (list, tuple)) or not argv:
         return False
+    if argv[0] in (_FLUSH_CACHE[0], _RELOAD_MDNS[0]):
+        return tuple(argv) in (_FLUSH_CACHE, _RELOAD_MDNS)
     argv = list(argv)
     if argv[0] in macos_readonly.TAILSCALE_CANDIDATES and argv[1:2] == ["set"]:
         rest = argv[2:]
@@ -1595,13 +1600,42 @@ def _rollback_incomplete(steps):
     return any(step.endswith(":failed") for step in steps)
 
 
+def _restore_dns_cache(state, snapshot, pinned, mutator, steps, failures):
+    """Share the Rust completion marker under rollback.lock, including retries."""
+    name = "rollback-dns-cache"
+    pending = ("pending " + snapshot + "\n").encode("ascii")
+    done = (snapshot + "\n").encode("ascii")
+    previous = None
+    with contextlib.suppress(FileNotFoundError):
+        info = (state / name).lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o022):
+            raise TakeoverError("dns_cache_state_untrusted")
+        previous = _read_regular(state / name, 128)
+    if any(step in ("owner_signalled", "exit_node_restored", "accept_dns_restored")
+           or step.endswith(":restored") for step in steps):
+        macos_prepare._atomic_private_write(state, name, pending)
+    elif previous == done or (not pinned and previous != pending):
+        return
+    if _rollback_incomplete(steps):
+        return
+    for command, success, failure in (
+            (_FLUSH_CACHE, "dns_cache_flushed", "dns_cache_flush:failed"),
+            (_RELOAD_MDNS, "mdns_reloaded", "mdns_reload:failed")):
+        _apply_mutation(mutator or execute_mutating, list(command), steps, failures,
+                        success, failure)
+        if _rollback_incomplete(steps):
+            return
+    macos_prepare._atomic_private_write(state, name, done)
+
+
 def rollback(state_dir, *, runner=None, mutator=None, sleep=None, now=None,
              tailscale_path=None, snapshot_name=None):
     """Restore the machine from the pinned snapshot, or the newest regular one.
 
     The recorded mihomo is signalled first so native DNS can leave before
-    the exit node is put back. Idempotent: a second call that finds the
-    live values already match the snapshot does not mutate. Nothing in the
+    the exit node is put back. An unchanged, completed restore does not
+    repeat the cache flush. A failed cache flush is retried. Nothing in the
     state directory is deleted: the pinned snapshot, the pin, and any
     pre-existing file stay where they are.
     """
@@ -1643,6 +1677,12 @@ def rollback(state_dir, *, runner=None, mutator=None, sleep=None, now=None,
                 "expected": _publish_nameservers(expected),
                 "observed": None if observed is None else _publish_nameservers(observed),
             })
+        try:
+            _restore_dns_cache(state, chosen.name, snapshot_name is not None,
+                               mutator, steps, failures)
+        except (OSError, TakeoverError):
+            steps.append("dns_cache_state:failed")
+            failures.append({"step": "dns_cache_state", "error": "dns_cache_state_unavailable"})
     result = "rollback_incomplete" if _rollback_incomplete(steps) else "rollback_restored"
     payload = {"result": result, "steps": steps, "snapshot": chosen.name}
     if failures:

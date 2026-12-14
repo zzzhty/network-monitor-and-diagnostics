@@ -199,7 +199,7 @@ macOS 的诊断命令包括 `nmd monitor config-check`、`run`、`status`、`nmd
 | 代码更新后异常 | 无自动代码回滚；人工 Git 处理前保存改动和明确版本。回退代码不回退已部署网络配置；P02 索引可残留，旧读取器兼容 |
 | 卸载 monitor/desktop | 保留已有代码、配置、历史；只删除所属单元/链接或桌面产物，不撤销网络部署 |
 
-`nmd test-stop`、`vps-setup.sh` 和 `live_proxy_failure.py`
+`nmd test-stop`、`vps-setup.sh` 和 [Rust 故障演练](../apps/nmd/examples/live_proxy_failure.rs)
 需要真实主机条件与独立授权，不能作为普通文档检查执行。远程操作应先有备用连接。
 恢复验收依据应是实际状态、出口与所需探测结果，不仅是命令退出 0。
 

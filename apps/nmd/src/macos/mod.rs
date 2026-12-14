@@ -1,11 +1,22 @@
 //! macOS daemon, takeover checks, and rollback.
 //!
-//! The native path runs only when this process image is the root-owned
-//! file `/Library/Application Support/nmd/nmd`. A checkout build product
-//! still delegates to Python. Python `sudo nmd macos rollback` stays the
-//! operator step when this rollback cannot restore the network.
+//! The root-owned installed binary runs the supervisor and user agent.
+//! Unprivileged CLI commands use the socket or private configuration.
+//! Keep Python `sudo nmd macos rollback` for independent recovery.
 
 mod allow;
+#[cfg(target_os = "macos")]
+pub(crate) mod arguments;
+#[cfg(target_os = "macos")]
+pub(crate) mod cli;
+#[cfg(target_os = "macos")]
+mod control;
+#[cfg(target_os = "macos")]
+mod deploy;
+#[cfg(target_os = "macos")]
+mod desktop;
+#[cfg(target_os = "macos")]
+mod setup;
 
 /// A macOS path is absolute when it starts with `/`.
 ///
@@ -20,7 +31,17 @@ pub(crate) fn mac_absolute(path: &std::path::Path) -> bool {
 mod boot;
 mod dns;
 #[cfg(unix)]
+pub(crate) mod exits;
+#[cfg(unix)]
 mod installed;
+#[cfg(unix)]
+pub(crate) mod ipc;
+#[cfg(unix)]
+pub(crate) mod settings;
+#[cfg(unix)]
+pub(crate) use installed::bounded_output;
+#[cfg(target_os = "macos")]
+pub(crate) use installed::collector_state_dir;
 #[cfg(unix)]
 mod live;
 #[cfg(unix)]

@@ -305,9 +305,14 @@ fn loopback_panel_matches_capabilities_and_refuses_bad_requests() {
     let config = http(port, "POST", "/api/config", "127.0.0.1", &[]);
     assert_eq!(config.status, 405);
     assert_eq!(config.body, "{\"error\": \"read_only\"}");
-    let daemon = http(port, "POST", "/api/daemon/takeover/stop", "127.0.0.1", &[]);
-    assert_eq!(daemon.status, 405);
-    assert_eq!(daemon.body, "{\"error\": \"read_only\"}");
+    let exits = http(port, "GET", "/api/daemon/exits", "127.0.0.1", &[]);
+    assert_eq!(exits.status, 404);
+    assert_eq!(exits.body, r#"{"error": "not_found"}"#);
+    for path in ["/api/daemon/takeover/exit", "/api/daemon/takeover/stop"] {
+        let daemon = http(port, "POST", path, "127.0.0.1", &[]);
+        assert_eq!(daemon.status, 405);
+        assert_eq!(daemon.body, "{\"error\": \"read_only\"}");
+    }
     drop(running);
     let _ = std::fs::remove_dir_all(state.parent().unwrap());
 }

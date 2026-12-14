@@ -2,7 +2,7 @@
 
 `apps/desktop/src-tauri` 管理窗口、托盘、系统通知和自己启动的面板进程。
 桌面窗口与浏览器加载同一份 `web/` 页面，所有业务写操作都走回环 HTTP API。
-Linux 业务逻辑与桌面壳管理由 Rust 提供。图形部署使用 pkexec，特权检查需要[管理员程序](../runbook.md#linux-管理员程序)。macOS 守护操作仍有 Python 依赖。前端组件化与依赖升级见
+Linux 业务逻辑与桌面壳管理由 Rust 提供。图形部署使用 pkexec，特权检查需要[管理员程序](../runbook.md#linux-管理员程序)。macOS 管理安装中的 `nmd desktop` 全部子命令可由匹配当前提交的 Rust 产物执行。管理器的安装和跨版本更新可使用[已校验的发布版](macos.md#1-管理安装)。缺少匹配产物时的兼容入口仍需 Python。前端组件化与依赖升级见
 [桌面与面板目标架构](rust-single-binary.md#桌面与面板目标架构)。
 
 ## 壳做什么、不做什么
@@ -102,6 +102,7 @@ nmd desktop uninstall          # 预检通过后移除整个 NMD.app 与自启 p
   依赖。本机安装由 `cargo build` 生成产物并组装应用包，流程不调用签名、公证或 DMG 打包工具
 - `autostart` 是 LaunchAgents 登录条目（`RunAtLoad`）：launchd 在下次登录时装载，
   命令本身不立即启动壳、不执行 launchctl，关闭即删文件，语义与 XDG 自启一致
+- Rust 继续读写旧版的 `nmd.desktopReceipt` v1 收据。改写或删除前检查用户目录下的应用包和登录项路径，拒绝把其他位置的文件当作安装产物。
 - 三个安装路径之外，应用图标 `Contents/Resources/AppIcon.icns` 同样入凭据
   （共四个产物：应用内二进制、`Info.plist`、图标、自启 plist），规则与 Linux 一致；
   无归属记录的 `NMD.app` 目录、被修改的产物、符号链接及链接父目录均拒绝
@@ -118,9 +119,11 @@ nmd desktop uninstall          # 预检通过后移除整个 NMD.app 与自启 p
   和已归属的登录项里的程序路径。登录项按 plist 解析：家目录里的 `&`、`<`、`>` 和引号写在 XML 转义里，替换仍对准解析后的路径。只改等于旧程序路径的那一项参数，其他键保持原样，也不会因此新建登录项或把 `RunAtLoad` 打开。默认大小写不敏感的 APFS 上，`nmd.app` 和 `NMD.app` 是同一个 inode，
   不能用「`NMD.app` 已存在」判断已经改好，也不会把旧路径当成另一个应用删除。目录里凭据没有跟踪的文件留在原地。
   若目标名字已经是另一个 inode，安装停止，两份目录都不删
-- 图标：`icons/` 下的整套图标（`icon-1024.png` 源、`icon.icns` 32–1024px、
-  `icon.png` 32px、`icon.ico`）由 `scripts/build_icons.py` 从 1024px 源图
-  确定性生成（需要 Pillow，仅开发用）；重设计时用新源图重跑并整套提交
+- 重设计图标时，在仓库根目录执行 `cargo run --locked --manifest-path apps/nmd/Cargo.toml --example build_icons -- MASTER.png`。
+  [Rust 工具](../apps/nmd/examples/build_icons.rs)从近黑背景的 1024×1024 原图裁出图块，加圆角后写入
+  `apps/desktop/src-tauri/icons/` 下的 `icon-1024.png`、`icon.icns`（32–1024px）、
+  `icon.png`（32px）、`icon.ico`（16–256px）及 `web/logo.png`（96px）。检查后整套提交。
+  `cargo test --locked --manifest-path apps/nmd/Cargo.toml --example build_icons` 只用合成样本，不改图标。
 - 壳查找 CLI 的顺序不变（同目录 → PATH → `~/.local/bin/nmd`）；macOS 管理安装的
   默认 `binDir` 仍为 `~/.local/bin`
 

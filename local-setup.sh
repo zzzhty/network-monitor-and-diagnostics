@@ -30,26 +30,17 @@ native_backend() (
       return 0
     fi
   fi
+  echo '缺少安全的 Rust 入口。普通用户请重新构建，特权操作需要管理员部署 /usr/local/libexec/nmd。' >&2
   return 1
 )
 
-require_legacy_backend() {
-  if [[ $OSTYPE == linux* ]]; then
-    echo '缺少安全的 Rust 入口。普通用户请重新构建，特权操作需要管理员部署 /usr/local/libexec/nmd。' >&2
-    return 1
-  fi
-}
-
 source_backend() (
   local binary
-  if binary=$(native_backend); then
-    if (( EUID == 0 )); then
-      exec "$binary" --nmd-source-backend "$SETUP_DIR" "$@" --sources-dir "$NMD_SOURCES_DIR"
-    fi
-    exec "$binary" --nmd-source-backend "$@" --sources-dir "$NMD_SOURCES_DIR"
+  binary=$(native_backend) || return 1
+  if (( EUID == 0 )); then
+    exec "$binary" --nmd-source-backend "$SETUP_DIR" "$@" --sources-dir "$NMD_SOURCES_DIR"
   fi
-  require_legacy_backend || return 1
-  exec python3 "$SETUP_DIR/scripts/egress_sources.py" "$@" --sources-dir "$NMD_SOURCES_DIR"
+  exec "$binary" --nmd-source-backend "$@" --sources-dir "$NMD_SOURCES_DIR"
 )
 VPS_TS_DEFAULT=203.0.113.20
 # 仓库保持脱敏：203.0.113.10 是 RFC 5737 文档占位端点。真实 VPS 公网出口经
@@ -250,16 +241,8 @@ activate_dns() {
 ensure_no_exit_node() {
   # A selected exit node would retain a VPS dependency after stopping mihomo.
   local binary
-  if binary=$(native_backend); then
-    tailscale debug prefs | "$binary" --nmd-tailscale no-exit
-    return
-  fi
-  require_legacy_backend || return 1
-  tailscale debug prefs | python3 -c '
-import json,sys
-p=json.load(sys.stdin)
-if p.get("ExitNodeID") or p.get("ExitNodeIP"):
-    sys.exit("已选择 Tailscale exit node。请先在 Tailscale 中取消选择，再启动分流。")'
+  binary=$(native_backend) || return 1
+  tailscale debug prefs | "$binary" --nmd-tailscale no-exit
 }
 
 wait_running() {
@@ -320,24 +303,9 @@ status() {
   ip -br addr show mihomo 2>/dev/null || echo '(无 mihomo TUN)'
   echo '== Tailscale =='
   local binary
-  if binary=$(native_backend); then
-    tailscale status --json | "$binary" --nmd-tailscale status || failed=1
-    tailscale debug prefs | "$binary" --nmd-tailscale prefs || failed=1
-  else
-    require_legacy_backend || return 1
-    if ! tailscale status --json | python3 -c '
-import json,sys
-d=json.load(sys.stdin)
-print("state:",d.get("BackendState"),"online:",d.get("Self",{}).get("Online"))
-print("health:",d.get("Health") or [])
-sys.exit(0 if d.get("BackendState")=="Running" and d.get("Self",{}).get("Online") else 1)'; then
-      failed=1
-    fi
-    tailscale debug prefs | python3 -c '
-import json,sys
-p=json.load(sys.stdin)
-print("accept-dns:",p.get("CorpDNS"),"exit-node:",p.get("ExitNodeIP") or p.get("ExitNodeID") or "none")' || failed=1
-  fi
+  binary=$(native_backend) || return 1
+  tailscale status --json | "$binary" --nmd-tailscale status || failed=1
+  tailscale debug prefs | "$binary" --nmd-tailscale prefs || failed=1
   echo '== 路由 =='
   ip rule show
   if source_mode; then
@@ -380,12 +348,8 @@ tailscale_checks() {
   local failed=0 route destination
   ensure_no_exit_node || failed=1
   local binary
-  if binary=$(native_backend); then
-    probe 'Tailscale 域名返回真实 IP' timeout 20 "$binary" --nmd-tailscale dns || failed=1
-  else
-    require_legacy_backend || return 1
-    probe 'Tailscale 域名返回真实 IP' timeout 20 python3 "$SETUP_DIR/scripts/check-tailscale-dns.py" || failed=1
-  fi
+  binary=$(native_backend) || return 1
+  probe 'Tailscale 域名返回真实 IP' timeout 20 "$binary" --nmd-tailscale dns || failed=1
   probe 'Tailscale 登录 HTTPS' curl --noproxy '*' --connect-timeout 4 --max-time 10 \
     -fsS -o /dev/null https://login.tailscale.com/ || failed=1
   probe 'Tailscale 控制服务 HTTPS' curl --noproxy '*' --connect-timeout 4 --max-time 10 \

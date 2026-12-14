@@ -63,14 +63,15 @@ pub(crate) fn evaluate(directory: &Path, scripts: &Path, previous: &Json) -> Eva
     result
 }
 
+pub(crate) enum ActionError {
+    #[cfg(target_os = "linux")]
+    Source(String),
+    Unavailable,
+}
+
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn action(
-    _: &Path,
-    _: &Path,
-    _: &str,
-    _: &Json,
-) -> Result<Json, crate::bridge::BridgeError> {
-    Err(crate::bridge::BridgeError::Unavailable)
+pub(crate) fn action(_: &Path, _: &Path, _: &str, _: &Json) -> Result<Json, ActionError> {
+    Err(ActionError::Unavailable)
 }
 
 #[cfg(target_os = "linux")]
@@ -79,13 +80,10 @@ pub(crate) fn action(
     scripts: &Path,
     op: &str,
     body: &Json,
-) -> Result<Json, crate::bridge::BridgeError> {
-    use crate::{
-        bridge::BridgeError,
-        jsonutil::{dumps, parse_json},
-    };
-    let body = serde_json::from_str(&dumps(body, None).map_err(|_| BridgeError::Unavailable)?)
-        .map_err(|_| BridgeError::Unavailable)?;
+) -> Result<Json, ActionError> {
+    use crate::jsonutil::{dumps, parse_json};
+    let body = serde_json::from_str(&dumps(body, None).map_err(|_| ActionError::Unavailable)?)
+        .map_err(|_| ActionError::Unavailable)?;
     let write = !matches!(
         op,
         "/api/sources" | "/api/egress/delay" | "/api/egress/diagnose"
@@ -93,9 +91,9 @@ pub(crate) fn action(
     let result = registry::Registry::open(dir, scripts, write)
         .and_then(|store| actions::execute(&store, op, &body));
     match result {
-        Ok(value) => parse_json(&value.to_string(), false).map_err(|_| BridgeError::Unavailable),
-        Err(registry::FAILED) => Err(BridgeError::Unavailable),
-        Err(code) => Err(BridgeError::Source(code.into())),
+        Ok(value) => parse_json(&value.to_string(), false).map_err(|_| ActionError::Unavailable),
+        Err(registry::FAILED) => Err(ActionError::Unavailable),
+        Err(code) => Err(ActionError::Source(code.into())),
     }
 }
 

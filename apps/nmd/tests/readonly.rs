@@ -447,7 +447,7 @@ fn native_commands_do_not_invoke_python() {
         .env("NMD_TEST_CAPTURE", &capture)
         .output()
         .unwrap();
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert_eq!(output.status.code(), Some(1));
         assert!(!capture.exists());
         return;

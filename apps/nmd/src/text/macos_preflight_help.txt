@@ -1,0 +1,22 @@
+usage: nmd macos preflight [--tier readonly|daemon|takeover] [--json | --summary]
+
+Read-only checks. The default tier is readonly. Nothing is installed,
+downloaded, stopped, started, or changed. Missing geodata is reported
+with the command `nmd macos geodata ensure`; this command does not run it.
+Exit 0 is pass, 1 is fail, 3 is unknown, 2 is a usage error.
+unknown blocks the same way fail does.
+
+  readonly   panel and diagnostics. Does not require mihomo or Tailscale.
+  daemon     before daemon start/restart and before nmd apply reloads one.
+             Also requires the takeover tier when on_boot is true, or when
+             the running daemon's status cannot be read.
+  takeover   before accept, takeover, or daemon takeover-start.
+
+A terminal shows each finished check, then a short Chinese summary.
+Other outputs stay one JSON document, so scripts can keep parsing stdout.
+--json always prints that JSON and no progress.
+--summary prints the summary even when stdout is not a terminal.
+Progress is stderr. A terminal may redraw that line; otherwise each check
+is one plain line with no ANSI control sequences.
+--json and --summary cannot be combined.
+A failed check leaves the running service and the network as they are.

@@ -1,11 +1,11 @@
 //! Loopback dashboard from `observability.py`.
 //!
 //! The binary serves `web/` from the checkout. It does not embed those files.
-//! Egress mutations and apply still call the Python modules for one request.
+//! Linux egress and macOS daemon controls have separate native handlers.
 
-use crate::bridge::{self, BridgeError};
 use crate::capabilities::{capabilities_json, host_platform};
 use crate::configcheck;
+use crate::egress::ActionError;
 use crate::jsonutil::{dumps, object_get, parse_json, upsert, Json};
 use crate::output::Fail;
 use crate::snapshot::{self, now_unix};
@@ -35,6 +35,7 @@ pub struct Panel {
 
 struct DaemonLink {
     socket: PathBuf,
+    #[cfg(unix)]
     config: PathBuf,
     status_cache: Mutex<Option<(std::time::Instant, Json)>>,
 }
@@ -639,20 +640,16 @@ fn daemon_exits_get(stream: &mut TcpStream, panel: &Panel) -> std::io::Result<()
             &obj(&[("error", Json::String("not_found".into()))]),
         );
     };
-    match bridge::call(
-        &panel.scripts,
-        "daemon_exits",
-        &obj(&[("config", Json::String(link.config.display().to_string()))]),
-    ) {
-        Ok(value) => write_json(stream, 200, &value),
-        Err(_) => write_json(
+    #[cfg(unix)]
+    return write_json(stream, 200, &crate::macos::exits::listing(&link.config));
+    #[cfg(not(unix))]
+    {
+        let _ = link;
+        write_json(
             stream,
-            503,
-            &obj(&[
-                ("schema_version", Json::Int(1)),
-                ("error", Json::String("daemon_unavailable".into())),
-            ]),
-        ),
+            404,
+            &obj(&[("error", Json::String("not_found".into()))]),
+        )
     }
 }
 
@@ -710,11 +707,12 @@ fn daemon_stop_post(stream: &mut TcpStream, panel: &Panel, body: &Json) {
     );
 }
 
-fn stop_finished(reply: &Json) -> bool {
-    matches!(
-        object_get(reply, "result").and_then(Json::as_str),
-        Some("rollback_restored" | "not_active" | "stopped")
-    )
+pub(crate) fn stop_finished(reply: &Json) -> bool {
+    object_get(reply, "error").is_none()
+        && matches!(
+            object_get(reply, "result").and_then(Json::as_str),
+            Some("rollback_restored" | "not_active" | "stopped")
+        )
 }
 
 fn daemon_exit_post(stream: &mut TcpStream, panel: &Panel, body: &Json) {
@@ -734,24 +732,13 @@ fn daemon_exit_post(stream: &mut TcpStream, panel: &Panel, body: &Json) {
         );
         return;
     }
-    let reply = bridge::call(
-        &panel.scripts,
-        "daemon_exit_save",
-        &obj(&[
-            ("config", Json::String(link.config.display().to_string())),
-            ("body", body.clone()),
-        ]),
-    );
-    let Ok(reply) = reply else {
-        let _ = write_json(
-            stream,
-            503,
-            &obj(&[
-                ("schema_version", Json::Int(1)),
-                ("error", Json::String("config_unavailable".into())),
-            ]),
-        );
-        return;
+    #[cfg(unix)]
+    let reply = crate::macos::exits::save(&link.config, body)
+        .unwrap_or_else(|e| obj(&[("error", Json::String(e.into()))]));
+    #[cfg(not(unix))]
+    let reply = {
+        let _ = link;
+        obj(&[("error", Json::String("config_unavailable".into()))])
     };
     if let Some(Json::String(error)) = object_get(&reply, "error") {
         let status = if error == "config_unavailable" {
@@ -812,50 +799,12 @@ impl DaemonLink {
 
 fn daemon_rpc(socket: &Path, message: &Json, timeout: Duration) -> Json {
     #[cfg(unix)]
-    {
-        unix_daemon_rpc(socket, message, timeout)
+    if let Ok(reply) = crate::macos::ipc::call(socket, message, timeout) {
+        return reply;
     }
     #[cfg(not(unix))]
-    {
-        let _ = (socket, message, timeout);
-        obj(&[("error", Json::String("daemon_unavailable".into()))])
-    }
-}
-
-#[cfg(unix)]
-fn unix_daemon_rpc(socket: &Path, message: &Json, timeout: Duration) -> Json {
-    use std::os::unix::net::UnixStream;
-    let unavailable = obj(&[("error", Json::String("daemon_unavailable".into()))]);
-    let Ok(text) = dumps(message, None) else {
-        return unavailable;
-    };
-    let mut stream = match UnixStream::connect(socket) {
-        Ok(stream) => stream,
-        Err(_) => return unavailable,
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    if stream.write_all(text.as_bytes()).is_err() || stream.write_all(b"\n").is_err() {
-        return unavailable;
-    }
-    let _ = stream.shutdown(std::net::Shutdown::Write);
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 1024];
-    while buf.len() <= 4096 {
-        match stream.read(&mut tmp) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if buf.contains(&b'\n') || buf.len() > 4096 {
-                    break;
-                }
-            }
-            Err(_) => return unavailable,
-        }
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let line = text.split('\n').next().unwrap_or("").trim();
-    parse_json(line, false).unwrap_or(unavailable)
+    let _ = (socket, message, timeout);
+    obj(&[("error", Json::String("daemon_unavailable".into()))])
 }
 
 fn read_json(
@@ -1033,7 +982,8 @@ fn egress_post(stream: &mut TcpStream, panel: &Panel, path: &str, body: &Json) {
         Ok(value) => {
             let _ = write_json(stream, 200, &value);
         }
-        Err(BridgeError::Source(error)) => {
+        #[cfg(target_os = "linux")]
+        Err(ActionError::Source(error)) => {
             let _ = write_json(
                 stream,
                 409,
@@ -1043,7 +993,7 @@ fn egress_post(stream: &mut TcpStream, panel: &Panel, path: &str, body: &Json) {
                 ]),
             );
         }
-        Err(BridgeError::Unavailable) => {
+        Err(ActionError::Unavailable) => {
             let _ = write_json(
                 stream,
                 503,
@@ -1436,6 +1386,32 @@ fn bind_loopback(port: u16) -> Result<TcpListener, Fail> {
 fn set_cloexec(fd: libc::c_int) -> bool {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } != -1
+}
+
+#[cfg(unix)]
+#[test]
+fn an_oversized_stop_reply_cannot_claim_rollback_success() {
+    use std::os::unix::net::UnixListener;
+    let socket = std::env::temp_dir().join(format!("nmd-over-{}.sock", std::process::id()));
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        peer.read_to_string(&mut request).unwrap();
+        let _ = writeln!(
+            peer,
+            "{{\"result\":\"rollback_restored\",\"note\":\"{}\"}}",
+            "x".repeat(4100)
+        );
+    });
+    let reply = daemon_rpc(
+        &socket,
+        &Json::object([("cmd", Json::String("takeover.stop".into()))]),
+        Duration::from_secs(1),
+    );
+    server.join().unwrap();
+    std::fs::remove_file(socket).unwrap();
+    assert!(!stop_finished(&reply) && object_get(&reply, "error").is_some());
 }
 
 #[cfg(test)]
