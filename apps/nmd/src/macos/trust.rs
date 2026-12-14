@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 pub const INTERPRETER_LINK_HOPS: usize = 8;
 
 const SYSTEM_ALIAS: &[(&str, &str)] = &[
@@ -55,6 +56,7 @@ pub trait MetaFs {
     fn readlink(&self, path: &Path) -> Result<String, MetaError>;
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub struct TrustEnv {
     pub euid: u32,
@@ -104,6 +106,7 @@ impl MetaFs for RealFs {
     }
 }
 
+#[cfg(test)]
 fn owner_allowed(uid: u32, env: &TrustEnv) -> bool {
     uid == 0 || uid == env.euid || env.sudo_uid == Some(uid)
 }
@@ -184,6 +187,7 @@ fn lexical_join(base: &Path, raw: &str) -> Result<PathBuf, TakeoverError> {
     Ok(current)
 }
 
+#[cfg(test)]
 fn append_lexical(base: &Path, names: &[&str]) -> Result<PathBuf, TakeoverError> {
     let mut current = base.to_path_buf();
     for name in names {
@@ -229,6 +233,7 @@ fn trusted_system_alias(
     norm_alias(&raw) == expected
 }
 
+#[cfg(test)]
 fn expand(
     path: &Path,
     fs: &dyn MetaFs,
@@ -367,6 +372,7 @@ pub fn assert_private_ancestors(
     Ok(path)
 }
 
+#[cfg(test)]
 fn trusted_regular(
     path: &Path,
     fs: &dyn MetaFs,
@@ -394,6 +400,7 @@ fn trusted_regular(
     Ok(path)
 }
 
+#[cfg(test)]
 pub fn trusted_interpreter(
     start: &Path,
     fs: &dyn MetaFs,
@@ -419,6 +426,7 @@ pub fn trusted_interpreter(
     }
 }
 
+#[cfg(test)]
 pub fn reexec_argv(
     interpreter: &Path,
     script: &Path,

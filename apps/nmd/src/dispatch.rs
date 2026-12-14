@@ -230,11 +230,7 @@ pub fn execute(args: &[OsString]) -> i32 {
     #[cfg(target_os = "macos")]
     if uid.is_some_and(|id| id != 0) {
         if matches!(args, [cmd] if cmd == "apply" || cmd == "refresh") {
-            return with_checkout(|root| match crate::macos::cli::apply_without_daemon(root) {
-                Ok(Some(body)) => crate::output::print_line(body),
-                Ok(None) => delegate(args),
-                Err(err) => err.render(),
-            });
+            return with_checkout(crate::macos::cli::apply);
         }
         if crate::macos::cli::handles(args) {
             return with_checkout(|root| crate::macos::cli::run(root, args));
@@ -608,13 +604,13 @@ fn line_is_uv_marker(line: &str) -> bool {
 }
 
 // Only a validated release can carry the CLI into another checkout.
-// In-place upgrades and unvalidated builds retain the compatibility manager.
+// A newer remote revision must be published from its matching release.
 #[cfg(target_os = "macos")]
 fn macos_lifecycle(args: &[OsString], validated: bool) -> Option<Route> {
     let (cmd, rest) = args.split_first()?;
     if cmd == "update" {
         return parse_update(rest).filter(|route| match route {
-            Route::Update { check, home } => *check || (validated && home.is_some()),
+            Route::Update { check, .. } => *check || validated,
             _ => false,
         });
     }
@@ -1065,7 +1061,8 @@ mod tests {
             assert_eq!(route(&args, Some(0)), Route::Delegate);
             assert_eq!(route(&args, None), Route::Delegate);
         }
-        assert!(super::macos_lifecycle(&owned(&["update"]), true).is_none());
+        assert!(super::macos_lifecycle(&owned(&["update"]), true).is_some());
+        assert!(super::macos_lifecycle(&owned(&["update"]), false).is_none());
     }
 
     #[cfg(unix)]
@@ -1085,10 +1082,15 @@ mod tests {
         ];
         if host_platform() != "linux" {
             for argv in commands {
-                let expected = if host_platform() == "macos" && argv == ["update", "--check"] {
+                let expected = if host_platform() == "macos"
+                    && (argv == ["update", "--check"]
+                        || (argv == ["update"]
+                            && option_env!("NMD_VALIDATED_REVISION")
+                                == Some(env!("NMD_BUILD_REVISION"))))
+                {
                     Route::Update {
                         home: None,
-                        check: true,
+                        check: argv.len() == 2,
                     }
                 } else if host_platform() == "macos" && argv == ["bootstrap"] {
                     Route::Bootstrap {

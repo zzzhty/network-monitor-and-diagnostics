@@ -8,6 +8,10 @@ mod allow;
 #[cfg(target_os = "macos")]
 pub(crate) mod cli;
 #[cfg(target_os = "macos")]
+mod control;
+#[cfg(target_os = "macos")]
+mod deploy;
+#[cfg(target_os = "macos")]
 mod desktop;
 #[cfg(target_os = "macos")]
 mod setup;

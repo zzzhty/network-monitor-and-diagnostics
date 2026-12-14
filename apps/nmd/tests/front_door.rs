@@ -347,6 +347,21 @@ fn macos_preparation_rejects_invalid_inputs_without_an_interpreter_or_side_effec
             "placeholder_inputs",
         ),
         (&["macos", "geodata", "ensure"], 1, "daemon_config_missing"),
+        (
+            &[
+                "macos",
+                "daemon",
+                "takeover-start",
+                "--rollback-after",
+                "59s",
+            ],
+            1,
+            "invalid_rollback_after",
+        ),
+        (&["macos", "daemon", "restart", "extra"], 2, "usage:"),
+        (&["macos", "daemon", "stop", "--force"], 2, "usage:"),
+        (&["macos", "daemon", "install", "--force"], 2, "usage:"),
+        (&["macos", "daemon", "uninstall", "--force"], 2, "usage:"),
         (&["macos", "preflight", "--json", "--summary"], 2, "usage:"),
     ] {
         let output = Command::new(bin())

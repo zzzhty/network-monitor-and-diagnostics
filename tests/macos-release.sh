@@ -42,11 +42,21 @@ expect_error() {
 expect_error 'macOS 仅支持个人范围' ./install.sh "${options[@]}"
 expect_error 'macOS 仅支持个人范围' ./install.sh --system --manager-only "${options[@]}"
 [[ ! -e $root && ! -e $cli ]]
+NMD_MACOS_BINARY="$PWD/apps/nmd/target/release/nmd" /bin/bash -s -- --manager-only --no-path --home "$HOME/stream" --bin-dir "$HOME/stream-bin" < install.sh
+[[ $("$HOME/stream-bin/nmd" version --build) == "NMD_BUILD_REVISION=$revision;" ]]
 umask 0002
 ./install.sh --manager-only "${options[@]}"
 [[ $("$cli" version --build) == "NMD_BUILD_REVISION=$revision;" ]]
 [[ $(git -C "$root" config nmd.pendingApply) == true ]]
+"$cli" update
 "$cli" apply
+expect_error daemon_config_missing "$cli" macos daemon install
+printf '%s\n' '{"server":"100.64.1.5","port":1080}' > "$HOME/inputs.json"
+chmod 600 "$HOME/inputs.json"
+"$cli" macos daemon init --inputs "$HOME/inputs.json" >/dev/null
+"$cli" macos daemon on-boot on >/dev/null
+expect_error rust_daemon_on_boot_unsupported "$cli" macos daemon install
+[[ ! -e "$HOME/Library/LaunchAgents/io.github.zzzhty.nmd-daemon.plist" ]]
 [[ $(git -C "$root" config nmd.appliedRevision) == "$revision" ]]
 [[ $(git -C "$root" config nmd.pendingApply) == false ]]
 git -C "$root" config nmd.daemonReceipt '{}'

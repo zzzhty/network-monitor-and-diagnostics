@@ -260,6 +260,9 @@ fn activity(report: &mut Report, boot: Option<&Json>, reply: std::result::Result
     ))
 }
 fn checks(root: &Path, tier: &str, report: &mut Report) {
+    checks_for_action(root, tier, report, || {})
+}
+fn checks_for_action(root: &Path, tier: &str, report: &mut Report, prepare: impl FnOnce()) {
     if tier == "readonly" {
         return dashboard::checks(root, report);
     }
@@ -284,6 +287,9 @@ fn checks(root: &Path, tier: &str, report: &mut Report) {
     if tier == "daemon" {
         activity(report, get(takeover, "on_boot"), cli::rpc("status", 1500))
     }
+    if doc.is_ok() && (tier == "takeover" || report.expanded()) {
+        prepare();
+    }
     let mihomo = dependencies::mihomo(get(takeover, "mihomo_path").and_then(Json::as_str));
     let path = mihomo["path"]
         .as_str()
@@ -301,6 +307,38 @@ fn checks(root: &Path, tier: &str, report: &mut Report) {
     if tier == "takeover" || report.expanded() {
         dependencies::takeover(report, takeover, path.as_deref(), available)
     }
+}
+pub(super) fn gate(root: &Path, action: &str) -> Option<i32> {
+    let tier = if action == "takeover-start" {
+        "takeover"
+    } else {
+        "daemon"
+    };
+    let mut report = Report::default();
+    let mut prepared = None;
+    checks_for_action(root, tier, &mut report, || {
+        prepared = Some(geodata::prepare_daemon(root))
+    });
+    let (mut body, mut code) = report.finish(tier);
+    if code == 0 {
+        let failed = prepared.filter(|p| p["ok"] != true)?;
+        let reason = failed["reason"].as_str().unwrap_or("geodata_failed");
+        let fix = "运行 nmd macos geodata ensure 校验并补齐地理数据。";
+        body["checks"] = json!([item(
+            "geodata",
+            "fail",
+            reason,
+            "地理数据没有通过下载或格式校验，已有文件保持原样。",
+            fix
+        )]);
+        body["reason"] = json!(reason);
+        body["remediation"] = json!([fix]);
+        body["result"] = json!("fail");
+        body["blocking"] = json!(true);
+        code = 1;
+    }
+    body["refused_action"] = json!(action);
+    Some(emit(body, code, false))
 }
 fn options(mut args: &[&str]) -> Option<(&'static str, bool)> {
     let (mut tier, mut human) = (None, None);

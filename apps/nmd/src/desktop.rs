@@ -29,7 +29,7 @@ pub(crate) struct Receipt<'a> {
     pub(crate) recorded: bool,
 }
 
-fn fingerprint(bytes: &[u8]) -> Value {
+pub(crate) fn fingerprint(bytes: &[u8]) -> Value {
     use std::fmt::Write;
     let mut digest = String::with_capacity(64);
     for byte in sha256(bytes) {

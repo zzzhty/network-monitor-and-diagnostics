@@ -332,6 +332,9 @@ fn ensure(
     }
     body
 }
+pub(super) fn prepare_daemon(root: &Path) -> Value {
+    ensure(&default_dir(), installed(root), download::fetch)
+}
 fn installed(root: &Path) -> Result<Needs> {
     let doc = super::config(root)?;
     let takeover = prepare::takeover_config(&doc)?;

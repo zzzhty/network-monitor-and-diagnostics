@@ -150,3 +150,7 @@ fn config(root: &Path) -> Result<Json> {
     }
     settings::load(&path)
 }
+
+pub(super) fn mutation_gate(root: &Path, action: &str) -> Option<i32> {
+    preflight::gate(root, action)
+}

@@ -17,7 +17,7 @@ const HELP: &str = include_str!("../text/macos_daemon_help.txt");
 fn text(s: &str) -> Json {
     Json::String(s.to_owned())
 }
-fn json(j: &Json, failed: bool) -> i32 {
+pub(super) fn json(j: &Json, failed: bool) -> i32 {
     let Ok(body) = dumps(j, Some(2)) else {
         return 1;
     };
@@ -28,7 +28,7 @@ fn json(j: &Json, failed: bool) -> i32 {
         print_line(&body)
     }
 }
-fn usage() -> i32 {
+pub(super) fn usage() -> i32 {
     write_stderr(HELP);
     2
 }
@@ -40,19 +40,23 @@ pub(crate) fn handles(args: &[OsString]) -> bool {
     match args {
         [single] if single == "status" => true,
         [a, ..] if a == "desktop" => true,
-        [a, b, rest @ ..] if a == "macos" && b == "daemon" => {
-            rest.is_empty()
-                || rest.iter().any(|s| s == "-h" || s == "--help")
-                || matches!(
-                    rest[0].to_str(),
-                    Some("init" | "on-boot" | "status" | "takeover-stop")
-                )
-        }
+        [a, b, ..] if a == "macos" && (b == "daemon" || b == "rollback") => true,
         _ => false,
     }
 }
 
 pub(crate) fn run(root: &Path, args: &[OsString]) -> i32 {
+    if matches!(args,[a,b,..] if a=="macos" && b=="rollback") {
+        let state = match &args[2..] {
+            [] => crate::managed::default_state_dir(),
+            [flag, path] if flag == "--state-dir" => PathBuf::from(path),
+            _ => {
+                write_stderr("用法: nmd macos rollback [--state-dir DIR]\n");
+                return 2;
+            }
+        };
+        return super::installed::rollback_command(&state, root);
+    }
     if args[0] == "desktop" {
         return super::desktop::run(root, &args[1..]);
     }
@@ -68,6 +72,16 @@ pub(crate) fn run(root: &Path, args: &[OsString]) -> i32 {
     let Some((action, rest)) = args[2..].split_first() else {
         return usage();
     };
+    match action.to_str() {
+        Some("install" | "uninstall") if rest.is_empty() => {
+            return super::deploy::run(root, action == "uninstall")
+        }
+        Some(name @ ("start" | "stop" | "restart" | "takeover-start")) => {
+            return super::control::run(root, name, rest)
+        }
+        Some("init" | "on-boot" | "status" | "takeover-stop") => {}
+        _ => return usage(),
+    }
     if action == "status" || action == "takeover-stop" {
         if !rest.is_empty() {
             return usage();
@@ -280,26 +294,40 @@ fn ipc_error(error: Failure, stop: bool) -> Json {
     Json::object([("error", text(code))])
 }
 
-// A valid daemon receipt keeps the existing privileged restart path. Never
-// record success for an unreadable receipt or while another writer holds the lock.
-pub(crate) fn apply_without_daemon(
-    root: &Path,
-) -> Result<Option<&'static str>, crate::output::Fail> {
+pub(crate) fn apply(root: &Path) -> i32 {
+    apply_with(root, || super::control::run(root, "restart", &[]))
+}
+pub(crate) fn apply_with(root: &Path, restart: impl FnOnce() -> i32) -> i32 {
     use crate::{lifecycle, output::Fail};
-    crate::managed::require_managed(root, "macos")?;
-    let _guard = lifecycle::lock(&root.join(".git/nmd.lock"))?;
-    let installed = receipt(root);
-    if matches!(installed, Ok(Some(_))) {
-        return Ok(None);
-    }
-    lifecycle::apply_locked(root, || {
-        installed.map(|_| ()).map_err(|_| {
-            Fail::Message("常驻守护收据无法读取；待应用状态保留。再次运行 nmd apply 重试。".into())
+    let apply = || {
+        crate::managed::require_managed(root, "macos")?;
+        let _guard = lifecycle::lock(&root.join(".git/nmd.lock"))?;
+        let mut installed = false;
+        lifecycle::apply_locked(root, || {
+            installed = receipt(root)
+                .map_err(|_| {
+                    Fail::Message(
+                        "常驻守护收据无法读取；待应用状态保留。再次运行 nmd apply 重试。".into(),
+                    )
+                })?
+                .is_some();
+            if installed && restart() != 0 {
+                return Err(Fail::Message(
+                    "常驻守护重载失败；待应用状态保留。再次运行 nmd apply 重试。".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        Ok::<_, Fail>(if installed {
+            "常驻守护已重载（先 stop 再 start）。用户 LaunchAgent 未重载。"
+        } else {
+            "未安装常驻守护，没有执行 sudo，也没有重载进程。\n没有改路由、DNS、系统代理或 Tailscale。"
         })
-    })?;
-    Ok(Some(
-        "未安装常驻守护，没有执行 sudo，也没有重载进程。\n没有改路由、DNS、系统代理或 Tailscale。",
-    ))
+    };
+    match apply() {
+        Ok(body) => print_line(body),
+        Err(e) => e.render(),
+    }
 }
 
 pub(crate) fn receipt(root: &Path) -> Result<Option<Json>, &'static str> {

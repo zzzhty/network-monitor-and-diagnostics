@@ -1,10 +1,7 @@
 //! Native entry for the root-owned installed binary only.
 //!
-//! A checkout `target/debug` or `target/release` path returns `None` so
-//! `dispatch` still execs Python. Root never execs that checkout binary.
-//! `supervise` and `run-user` stay in this process, so launchd's argv
-//! stays the plist. A non-root elevation `exec`s `sudo -- <python>`,
-//! and does not leave this process as a parent.
+//! launchd and sudo both enter through the fixed trusted install path.
+//! Never promote a checkout executable or a manager script through sudo.
 
 use std::ffi::OsString;
 use std::fs;
@@ -29,7 +26,6 @@ use super::plist::{
     is_checkout_build, is_installed_daemon_path, launch_verdict, BinaryMeta, DirMeta, SOCKET_PATH,
 };
 use super::rollback::{rollback, rollback_snapshot, Host, RollbackReport};
-use super::trust::{reexec_argv, RealFs, TrustEnv};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -52,6 +48,12 @@ pub fn dispatch_installed(exe: &Path, args: &[OsString]) -> Option<i32> {
 fn run_installed(exe: &Path, args: &[OsString]) -> i32 {
     if let Err(message) = verify_installed(exe) {
         return error_line(message);
+    }
+    #[cfg(target_os = "macos")]
+    if let [platform, daemon, action, rest @ ..] = args {
+        if platform == "macos" && daemon == "daemon" && action == "takeover-start" {
+            return super::control::privileged_start(rest);
+        }
     }
     match parse_command(args) {
         Some(CommandKind::Supervise {
@@ -87,7 +89,7 @@ fn run_installed(exe: &Path, args: &[OsString]) -> i32 {
     }
 }
 
-fn verify_installed(exe: &Path) -> Result<(), &'static str> {
+pub(super) fn verify_installed(exe: &Path) -> Result<(), &'static str> {
     let meta = fs::symlink_metadata(exe).map_err(|_| "installed_binary_untrusted")?;
     let file_type = meta.file_type();
     launch_verdict(
@@ -103,7 +105,7 @@ fn verify_installed(exe: &Path) -> Result<(), &'static str> {
     )
 }
 
-fn ancestor_metas(path: &Path) -> Result<Vec<DirMeta>, &'static str> {
+pub(super) fn ancestor_metas(path: &Path) -> Result<Vec<DirMeta>, &'static str> {
     let mut current = path
         .parent()
         .ok_or("installed_binary_untrusted")?
@@ -214,53 +216,32 @@ fn operator_step() -> i32 {
     2
 }
 
-fn sudo_uid() -> Option<u32> {
-    std::env::var("SUDO_UID")
-        .ok()
-        .and_then(|text| text.parse().ok())
-}
-
-fn reexec_python(home: &Path, script_name: &str, script_argv: &[String]) -> i32 {
-    if is_checkout_build(home) || !home.is_absolute() {
-        return operator_step();
+pub(super) fn elevate(args: &[&std::ffi::OsStr]) -> i32 {
+    let binary = super::plist::installed_daemon_path();
+    if verify_installed(binary).is_err() || args.iter().any(|a| is_checkout_build(Path::new(a))) {
+        return error_line("installed_binary_untrusted");
     }
-    let interpreter = match crate::managed::read_setting(home, "python") {
-        Ok(value) => PathBuf::from(value.trim()),
-        Err(_) => return operator_step(),
-    };
-    if is_checkout_build(&interpreter) {
-        return operator_step();
-    }
-    let script = home.join("scripts").join(script_name);
-    let env = TrustEnv {
-        euid: current_euid().unwrap_or(0),
-        sudo_uid: sudo_uid(),
-    };
-    let argv = match reexec_argv(&interpreter, &script, script_argv, &RealFs, &env) {
-        Ok(argv) => argv,
-        Err(_) => return operator_step(),
-    };
-    if argv.iter().any(|item| is_checkout_build(Path::new(item))) {
-        return operator_step();
-    }
-    let error = Command::new(&argv[0]).args(&argv[1..]).exec();
-    let _ = error;
-    operator_step()
+    let _ = Command::new("/usr/bin/sudo")
+        .arg("--")
+        .arg(binary)
+        .args(args)
+        .exec();
+    error_line("sudo_failed")
 }
 
 fn supervise(config: &Path, state: &Path, home: &Path) -> i32 {
     if current_euid() != Some(0) {
-        return reexec_python(
-            home,
-            "nmd_daemon.py",
-            &[
-                "supervise".into(),
-                "--config".into(),
-                config.display().to_string(),
-                "--state-dir".into(),
-                state.display().to_string(),
-            ],
-        );
+        return elevate(&[
+            "macos".as_ref(),
+            "daemon".as_ref(),
+            "supervise".as_ref(),
+            "--config".as_ref(),
+            config.as_os_str(),
+            "--state-dir".as_ref(),
+            state.as_os_str(),
+            "--home".as_ref(),
+            home.as_os_str(),
+        ]);
     }
     if is_checkout_build(home) {
         return error_line("checkout_binary_refused");
@@ -1057,17 +1038,17 @@ pub(super) fn terminate_command(mut child: std::process::Child) {
     });
 }
 
-fn rollback_command(state: &Path, home: &Path) -> i32 {
+pub(super) fn rollback_command(state: &Path, home: &Path) -> i32 {
+    if !state.is_absolute() || is_checkout_build(state) || is_checkout_build(home) {
+        return error_line("unsafe_path_component");
+    }
     if current_euid() != Some(0) {
-        return reexec_python(
-            home,
-            "macos_takeover.py",
-            &[
-                "rollback".into(),
-                "--state-dir".into(),
-                state.display().to_string(),
-            ],
-        );
+        return elevate(&[
+            "macos".as_ref(),
+            "rollback".as_ref(),
+            "--state-dir".as_ref(),
+            state.as_os_str(),
+        ]);
     }
     let mut host = ShellHost::new();
     match rollback(state, &mut host, &first_tailscale()) {

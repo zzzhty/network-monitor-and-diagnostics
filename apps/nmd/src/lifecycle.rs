@@ -1843,9 +1843,15 @@ exec "$@"
         let fix = Fix::new();
         fix.bootstrap(true);
         setting_set(&fix.install, "daemonReceipt", r#"{"version":1,"paths":{"root_plist":"/root","user_plist":"/user"},"files":{"root_plist":{},"user_plist":{}}}"#).unwrap();
-        assert!(crate::macos::cli::apply_without_daemon(&fix.install)
-            .unwrap()
-            .is_none());
+        let called = std::cell::Cell::new(false);
+        assert_eq!(
+            crate::macos::cli::apply_with(&fix.install, || {
+                called.set(true);
+                1
+            }),
+            1
+        );
+        assert!(called.get());
         assert_eq!(fix.config("pendingApply"), "true");
         assert!(setting_get(&fix.install, "appliedRevision")
             .unwrap()

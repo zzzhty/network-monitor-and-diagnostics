@@ -8,11 +8,13 @@ source ./nmd
 
 profile=release
 flags=(--release)
-if [[ ( $OSTYPE != linux* && $OSTYPE != darwin* ) || $# -gt 1 || ($# == 1 && $1 != --debug) ]]; then
-  echo '用法（Linux/macOS）: ./scripts/build-nmd.sh [--debug]' >&2
+if [[ ( $OSTYPE != linux* && $OSTYPE != darwin* ) || $# -gt 1 || ($# == 1 && $1 != --debug && ( $OSTYPE != darwin* || $1 != --macos-resident )) ]]; then
+  echo '用法（Linux/macOS）: ./scripts/build-nmd.sh [--debug]，macOS 也可单独指定 --macos-resident' >&2
   exit 2
 fi
-if [[ $# == 1 ]]; then
+if [[ ${1-} == --macos-resident ]]; then
+  flags+=(--features macos-resident)
+elif [[ $# == 1 ]]; then
   profile=debug
   flags=()
 fi
