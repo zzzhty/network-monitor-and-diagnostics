@@ -1,4 +1,4 @@
-//! Linux install scope, update, and apply.
+//! Linux install scope, update, and apply, plus macOS update checks.
 //!
 //! Personal and system directories stay where `install_scope.py` put them.
 //! `local-setup.sh` is still executed for apply and verify. macOS daemon
@@ -320,7 +320,8 @@ fn monitor_install_locked(
 
 fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<(), Fail> {
     let root = python_resolve(root);
-    crate::managed::require_managed(&root, "linux")?;
+    let platform = crate::capabilities::host_platform();
+    crate::managed::require_managed(&root, platform)?;
     let _lock = lock(&root.join(".git/nmd.lock"))?;
     clean(&root)?;
     git(
@@ -348,9 +349,11 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
         };
         print(&format!("{label}\n"));
         if setting_get(&root, "pendingApply")? == "true" {
-            print(
-                "当前安装仍待系统部署；运行 nmd apply 部署配置。它不升级已有的 /usr/bin/mihomo。\n",
-            );
+            if platform == "macos" {
+                print("当前安装仍待应用；运行 nmd apply。已安装常驻守护时，会先做只读预检，通过后才执行 daemon restart。\n");
+            } else {
+                print("当前安装仍待系统部署；运行 nmd apply 部署配置。它不升级已有的 /usr/bin/mihomo。\n");
+            }
         }
         return Ok(());
     }

@@ -25,6 +25,8 @@ mod capabilities;
 mod checkout;
 mod collect;
 mod configcheck;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod desktop;
 mod diagnostics;
 mod dispatch;
 mod egress;

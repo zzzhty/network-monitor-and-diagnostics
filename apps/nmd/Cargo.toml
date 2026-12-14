@@ -44,3 +44,4 @@ tempfile = "3"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
 unicode-width = "0.2"
 flate2 = "1"
+plist = { version = "1.10.2", default-features = false }

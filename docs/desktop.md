@@ -2,7 +2,7 @@
 
 `apps/desktop/src-tauri` 管理窗口、托盘、系统通知和自己启动的面板进程。
 桌面窗口与浏览器加载同一份 `web/` 页面，所有业务写操作都走回环 HTTP API。
-Linux 业务逻辑与桌面壳管理由 Rust 提供。图形部署使用 pkexec，特权检查需要[管理员程序](../runbook.md#linux-管理员程序)。macOS 管理安装里的 `desktop status` 和桌面命令帮助已支持匹配的 Rust 产物，安装、卸载、自启管理和部分守护操作仍需 Python。前端组件化与依赖升级见
+Linux 业务逻辑与桌面壳管理由 Rust 提供。图形部署使用 pkexec，特权检查需要[管理员程序](../runbook.md#linux-管理员程序)。macOS 管理安装中的 `nmd desktop` 全部子命令可由匹配当前提交的 Rust 产物执行。首次安装管理器、升级代码、部分守护操作和缺少匹配产物时的兼容入口仍需 Python。前端组件化与依赖升级见
 [桌面与面板目标架构](rust-single-binary.md#桌面与面板目标架构)。
 
 ## 壳做什么、不做什么
@@ -102,6 +102,7 @@ nmd desktop uninstall          # 预检通过后移除整个 NMD.app 与自启 p
   依赖。本机安装由 `cargo build` 生成产物并组装应用包，流程不调用签名、公证或 DMG 打包工具
 - `autostart` 是 LaunchAgents 登录条目（`RunAtLoad`）：launchd 在下次登录时装载，
   命令本身不立即启动壳、不执行 launchctl，关闭即删文件，语义与 XDG 自启一致
+- Rust 继续读写旧版的 `nmd.desktopReceipt` v1 收据。改写或删除前检查用户目录下的应用包和登录项路径，拒绝把其他位置的文件当作安装产物。
 - 三个安装路径之外，应用图标 `Contents/Resources/AppIcon.icns` 同样入凭据
   （共四个产物：应用内二进制、`Info.plist`、图标、自启 plist），规则与 Linux 一致；
   无归属记录的 `NMD.app` 目录、被修改的产物、符号链接及链接父目录均拒绝

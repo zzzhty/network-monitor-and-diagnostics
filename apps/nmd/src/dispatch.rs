@@ -85,6 +85,12 @@ pub fn route(args: &[OsString], euid: Option<u32>) -> Route {
     if euid == Some(0) {
         return Route::Delegate;
     }
+    #[cfg(target_os = "macos")]
+    if euid.is_some() && args.first().is_some_and(|a| a == "update") {
+        if let Some(check @ Route::Update { check: true, .. }) = parse_update(&args[1..]) {
+            return check;
+        }
+    }
     #[cfg(target_os = "linux")]
     if args.len() == 2 && args[0] == "--nmd-tailscale" {
         return Route::Tailscale;
@@ -1030,7 +1036,15 @@ mod tests {
         ];
         if host_platform() != "linux" {
             for argv in commands {
-                assert_eq!(route(&owned(argv), Some(1000)), Route::Delegate, "{argv:?}");
+                let expected = if host_platform() == "macos" && argv == ["update", "--check"] {
+                    Route::Update {
+                        home: None,
+                        check: true,
+                    }
+                } else {
+                    Route::Delegate
+                };
+                assert_eq!(route(&owned(argv), Some(1000)), expected, "{argv:?}");
                 assert_eq!(route(&owned(argv), Some(0)), Route::Delegate, "{argv:?}");
             }
             return;

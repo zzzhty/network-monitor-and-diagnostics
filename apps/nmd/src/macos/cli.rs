@@ -38,10 +38,8 @@ pub(crate) fn handles(args: &[OsString]) -> bool {
         return true;
     }
     match args {
-        [single] => single == "status" || single == "desktop",
-        [a, b, ..] if a == "desktop" => {
-            matches!(b.to_str(), Some("status" | "help" | "--help" | "-h"))
-        }
+        [single] if single == "status" => true,
+        [a, ..] if a == "desktop" => true,
         [a, b, rest @ ..] if a == "macos" && b == "daemon" => {
             rest.is_empty()
                 || rest.iter().any(|s| s == "-h" || s == "--help")

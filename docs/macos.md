@@ -8,7 +8,8 @@ macOS 是桌面机。NMD 在这里的定位是监控（monitor）和诊断（dia
 Bash 入口按 Git 提交和文件权限选择 Rust 产物。源码检出可用 `cargo build --locked --manifest-path apps/nmd/Cargo.toml` 构建，再运行 `./nmd version --build` 核对。工作树有未提交改动时要重新构建，提交号本身不能证明改动已编入。
 匹配的 Rust 产物支持采集、SQLite 快照、面板、顶层 `status` 和 `macos daemon` 的 `init`、`on-boot`、`status`、`takeover-stop`。停止接管会请求守护恢复网络，不能作为只读检查。
 普通用户直接执行 `onboard`、`macos preflight` 和 `macos geodata ensure` 也走 Rust。预检只读。引导和补齐地理数据会按需下载，均不启动接管。用户工具保留旧配置的 `dns-mode=disabled`，Rust 常驻接管仍要求 native DNS。
-管理安装的 `desktop status` 由 Rust 读取应用包、旧收据和自启文件。安装、更新、`apply`、`refresh`、守护启停、启动接管、桌面安装卸载、自启变更和人工恢复等仍需 Python 3.9+。这些流程内部仍使用原来的预检和地理数据准备逻辑。没有匹配产物时也会使用 Python 兼容入口。日常使用无需 Node 或 PyYAML。详见[阶段 12 执行顺序](rust-single-binary.md#阶段-12-macos-执行顺序)。
+管理安装中，匹配的 Rust 产物可执行 `desktop install|uninstall|status`、`desktop autostart on|off` 和 `update --check`。检查更新支持 `--home` 选择已有安装，只获取并比较版本，不切换检出、不改待应用状态。
+首次安装管理器、实际更新代码、`apply`、`refresh`、守护启停、启动接管和人工恢复等仍需 Python 3.9+。这些流程内部仍使用原来的预检和地理数据准备逻辑。没有匹配产物时也会使用 Python 兼容入口。日常使用无需 Node 或 PyYAML。详见[阶段 12 执行顺序](rust-single-binary.md#阶段-12-macos-执行顺序)。
 当前界面是浏览器面板；可选的用户级 Tauri 桌面壳（需 Rust 工具链）提供
 `~/Applications/NMD.app` 包装，见 [desktop.md](desktop.md)。
 
