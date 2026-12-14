@@ -280,7 +280,29 @@ fn ipc_error(error: Failure, stop: bool) -> Json {
     Json::object([("error", text(code))])
 }
 
-fn receipt(root: &Path) -> Result<Option<Json>, &'static str> {
+// A valid daemon receipt keeps the existing privileged restart path. Never
+// record success for an unreadable receipt or while another writer holds the lock.
+pub(crate) fn apply_without_daemon(
+    root: &Path,
+) -> Result<Option<&'static str>, crate::output::Fail> {
+    use crate::{lifecycle, output::Fail};
+    crate::managed::require_managed(root, "macos")?;
+    let _guard = lifecycle::lock(&root.join(".git/nmd.lock"))?;
+    let installed = receipt(root);
+    if matches!(installed, Ok(Some(_))) {
+        return Ok(None);
+    }
+    lifecycle::apply_locked(root, || {
+        installed.map(|_| ()).map_err(|_| {
+            Fail::Message("常驻守护收据无法读取；待应用状态保留。再次运行 nmd apply 重试。".into())
+        })
+    })?;
+    Ok(Some(
+        "未安装常驻守护，没有执行 sudo，也没有重载进程。\n没有改路由、DNS、系统代理或 Tailscale。",
+    ))
+}
+
+pub(crate) fn receipt(root: &Path) -> Result<Option<Json>, &'static str> {
     let raw = read_setting(root, "daemonReceipt").map_err(|_| "daemon_invalid_receipt")?;
     if raw.is_empty() {
         return Ok(None);

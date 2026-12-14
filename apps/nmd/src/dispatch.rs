@@ -86,9 +86,9 @@ pub fn route(args: &[OsString], euid: Option<u32>) -> Route {
         return Route::Delegate;
     }
     #[cfg(target_os = "macos")]
-    if euid.is_some() && args.first().is_some_and(|a| a == "update") {
-        if let Some(check @ Route::Update { check: true, .. }) = parse_update(&args[1..]) {
-            return check;
+    if euid.is_some() {
+        if let Some(command) = macos_lifecycle(args, crate::release::validated_build()) {
+            return command;
         }
     }
     #[cfg(target_os = "linux")]
@@ -228,8 +228,17 @@ pub fn execute(args: &[OsString]) -> i32 {
     }
     let uid = current_euid();
     #[cfg(target_os = "macos")]
-    if uid.is_some_and(|id| id != 0) && crate::macos::cli::handles(args) {
-        return with_checkout(|root| crate::macos::cli::run(root, args));
+    if uid.is_some_and(|id| id != 0) {
+        if matches!(args, [cmd] if cmd == "apply" || cmd == "refresh") {
+            return with_checkout(|root| match crate::macos::cli::apply_without_daemon(root) {
+                Ok(Some(body)) => crate::output::print_line(body),
+                Ok(None) => delegate(args),
+                Err(err) => err.render(),
+            });
+        }
+        if crate::macos::cli::handles(args) {
+            return with_checkout(|root| crate::macos::cli::run(root, args));
+        }
     }
     #[cfg(target_os = "linux")]
     let uid = if admin { None } else { uid };
@@ -596,6 +605,30 @@ fn line_is_uv_marker(line: &str) -> bool {
         return false;
     }
     line[2..].trim_start().starts_with('=')
+}
+
+// Only a validated release can carry the CLI into another checkout.
+// In-place upgrades and unvalidated builds retain the compatibility manager.
+#[cfg(target_os = "macos")]
+fn macos_lifecycle(args: &[OsString], validated: bool) -> Option<Route> {
+    let (cmd, rest) = args.split_first()?;
+    if cmd == "update" {
+        return parse_update(rest).filter(|route| match route {
+            Route::Update { check, home } => *check || (validated && home.is_some()),
+            _ => false,
+        });
+    }
+    if cmd == "bootstrap" {
+        return parse_bootstrap(rest).filter(|route| match route {
+            Route::Bootstrap {
+                system,
+                manager_only,
+                ..
+            } => validated || *system || !manager_only,
+            _ => false,
+        });
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -1019,6 +1052,22 @@ mod tests {
         assert_eq!(shell_trampoline("echo hi\n"), None);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_validated_macos_release_can_install_or_update_another_checkout() {
+        for args in [
+            &["bootstrap", "--manager-only"][..],
+            &["update", "--home", "/tmp/install"],
+        ] {
+            let args = owned(args);
+            assert!(super::macos_lifecycle(&args, true).is_some());
+            assert!(super::macos_lifecycle(&args, false).is_none());
+            assert_eq!(route(&args, Some(0)), Route::Delegate);
+            assert_eq!(route(&args, None), Route::Delegate);
+        }
+        assert!(super::macos_lifecycle(&owned(&["update"]), true).is_none());
+    }
+
     #[cfg(unix)]
     #[test]
     fn linux_lifecycle_is_native_including_root() {
@@ -1040,6 +1089,15 @@ mod tests {
                     Route::Update {
                         home: None,
                         check: true,
+                    }
+                } else if host_platform() == "macos" && argv == ["bootstrap"] {
+                    Route::Bootstrap {
+                        system: false,
+                        home: None,
+                        repository: None,
+                        bin_dir: None,
+                        manager_only: false,
+                        no_path: false,
                     }
                 } else {
                     Route::Delegate

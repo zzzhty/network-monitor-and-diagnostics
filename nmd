@@ -168,7 +168,9 @@ nmd_main() {
   fi
   uid=$(/usr/bin/id -u 2>/dev/null || true)
   if nmd_may_exec_checkout_binary "$root" "$uid" "$choice"; then
-    if [[ $OSTYPE == linux* ]]; then umask go-w; fi
+    if [[ $OSTYPE == linux* || ( $OSTYPE == darwin* && ${1-} == bootstrap ) ]]; then
+      umask go-w
+    fi
     exec "$choice" "$@"
   fi
   if [[ $OSTYPE == linux* && ( -f "$root/apps/nmd/Cargo.toml" || -f "$root/scripts/nmd-admin.sh" ) ]]; then

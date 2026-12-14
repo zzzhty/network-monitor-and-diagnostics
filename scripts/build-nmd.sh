@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Linux checkout CLI without changing the caller's permissions.
+# Build the Linux or macOS checkout CLI without changing the caller's permissions.
 set -euo pipefail
 umask go-w
 root=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -8,8 +8,8 @@ source ./nmd
 
 profile=release
 flags=(--release)
-if [[ $OSTYPE != linux* || $# -gt 1 || ($# == 1 && $1 != --debug) ]]; then
-  echo '用法（Linux）: ./scripts/build-nmd.sh [--debug]' >&2
+if [[ ( $OSTYPE != linux* && $OSTYPE != darwin* ) || $# -gt 1 || ($# == 1 && $1 != --debug) ]]; then
+  echo '用法（Linux/macOS）: ./scripts/build-nmd.sh [--debug]' >&2
   exit 2
 fi
 if [[ $# == 1 ]]; then
@@ -46,7 +46,7 @@ for path in Path("scripts").glob("*.py"):
     echo '未运行过渡期脚本语法检查。本次仅构建本地 CLI，安装和更新请使用已验证的发布产物。' >&2
   fi
 fi
-cargo build --manifest-path apps/nmd/Cargo.toml --locked "${flags[@]}" --target-dir "$stage"
+cargo build --manifest-path apps/nmd/Cargo.toml --locked ${flags[@]+"${flags[@]}"} --target-dir "$stage"
 binary="$stage/$profile/nmd"
 revision=$(nmd_checkout_revision "$root" || true)
 if ! nmd_acceptable_front_door "$binary" || ! nmd_binary_matches_revision "$binary" "$revision"; then
@@ -58,5 +58,14 @@ if [[ -n ${NMD_VALIDATED_REVISION:-} ]] &&
   echo 'ERROR: 构建期间检出发生变化，未发布。' >&2
   exit 1
 fi
-mv -fT -- "$binary" "$dest/nmd"
+if [[ $OSTYPE == darwin* ]]; then
+  # BSD mv has no -T. Do not descend into a directory or a link to one.
+  if [[ -d $dest/nmd ]]; then
+    echo 'ERROR: 目标入口是目录，未发布。' >&2
+    exit 1
+  fi
+  mv -fh "$binary" "$dest/nmd"
+else
+  mv -fT -- "$binary" "$dest/nmd"
+fi
 printf '%s\n' "已构建 $dest/nmd ($revision)"

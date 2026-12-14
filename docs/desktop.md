@@ -2,7 +2,7 @@
 
 `apps/desktop/src-tauri` 管理窗口、托盘、系统通知和自己启动的面板进程。
 桌面窗口与浏览器加载同一份 `web/` 页面，所有业务写操作都走回环 HTTP API。
-Linux 业务逻辑与桌面壳管理由 Rust 提供。图形部署使用 pkexec，特权检查需要[管理员程序](../runbook.md#linux-管理员程序)。macOS 管理安装中的 `nmd desktop` 全部子命令可由匹配当前提交的 Rust 产物执行。首次安装管理器、升级代码、部分守护操作和缺少匹配产物时的兼容入口仍需 Python。前端组件化与依赖升级见
+Linux 业务逻辑与桌面壳管理由 Rust 提供。图形部署使用 pkexec，特权检查需要[管理员程序](../runbook.md#linux-管理员程序)。macOS 管理安装中的 `nmd desktop` 全部子命令可由匹配当前提交的 Rust 产物执行。管理器的安装和跨版本更新可使用[已校验的发布版](macos.md#1-管理安装)。部分守护操作和缺少匹配产物时的兼容入口仍需 Python。前端组件化与依赖升级见
 [桌面与面板目标架构](rust-single-binary.md#桌面与面板目标架构)。
 
 ## 壳做什么、不做什么

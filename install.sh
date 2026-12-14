@@ -16,6 +16,9 @@ if [[ $OSTYPE == linux* && -n $script_dir && -f $script_dir/apps/nmd/Cargo.toml 
   fi
   exec "$script_dir/nmd" bootstrap "$@"
 fi
+if [[ $OSTYPE == darwin* && $EUID != 0 && -n $script_dir && -f $script_dir/apps/nmd/Cargo.toml ]]; then
+  exec "$script_dir/nmd" bootstrap "$@"
+fi
 if [[ -n $script_dir && -f $script_dir/scripts/manager.py ]]; then
   exec python3 "$script_dir/scripts/manager.py" bootstrap "$@"
 fi

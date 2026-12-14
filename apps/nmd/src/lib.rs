@@ -41,7 +41,7 @@ mod macos;
 mod managed;
 mod output;
 mod panel;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod release;
 mod runner;
 #[cfg(unix)]

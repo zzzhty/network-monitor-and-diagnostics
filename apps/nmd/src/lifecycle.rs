@@ -1,4 +1,4 @@
-//! Linux install scope, update, and apply, plus macOS update checks.
+//! Linux lifecycle and macOS manager-only installation and release updates.
 //!
 //! Personal and system directories stay where `install_scope.py` put them.
 //! `local-setup.sh` is still executed for apply and verify. macOS daemon
@@ -116,6 +116,11 @@ pub fn adopt_cli(root: &Path, system: bool) -> i32 {
 }
 
 pub fn bootstrap_cli(source: &Path, options: &BootstrapOptions) -> i32 {
+    #[cfg(target_os = "macos")]
+    if options.system || !options.manager_only {
+        return msg("macOS 仅支持个人范围 --manager-only 安装；网络部署与采集服务仍仅限 Linux。")
+            .render();
+    }
     let home = crate::managed::home_dir();
     finish(bootstrap_at(
         source,
@@ -174,7 +179,10 @@ fn apply_body(root: &Path) -> Result<(), Fail> {
     })
 }
 
-fn apply_locked(root: &Path, activate: impl FnOnce() -> Result<(), Fail>) -> Result<(), Fail> {
+pub(crate) fn apply_locked(
+    root: &Path,
+    activate: impl FnOnce() -> Result<(), Fail>,
+) -> Result<(), Fail> {
     setting_set(root, "pendingApply", "true")?;
     activate()?;
     let head = git(root, &["rev-parse", "HEAD"])?;
@@ -371,7 +379,7 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
             ],
         )?;
         let checked = validate_candidate(&root, &candidate);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let native = candidate.join("apps/nmd/Cargo.toml").is_file();
         git(
             &root,
@@ -384,7 +392,7 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
         }
         let previous_pending = setting_get(&root, "pendingApply")?;
         setting_set(&root, "pendingApply", "true")?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let publication = if native {
             match crate::release::Publication::publish(&root) {
                 Ok(change) => Some(change),
@@ -397,7 +405,7 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
             None
         };
         if let Err(err) = git(&root, &["merge", "--ff-only", &target]) {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Some(change) = publication {
                 change.restore()?;
             }
@@ -405,7 +413,7 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
             return Err(err);
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if previous == target
         && root.join("apps/nmd/Cargo.toml").is_file()
         && crate::release::can_repair(&root, &target)
@@ -415,6 +423,16 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
         print("已从同版本发布产物修复安装入口。\n");
     }
     print("代码更新完成。没有部署网络配置，没有更换 mihomo，也没有重启服务。\n");
+    #[cfg(target_os = "macos")]
+    {
+        if setting_get(&root, "desktopInstalled")? == "true" {
+            print("桌面壳仍是已安装的那一份；这次更新没有重装 ~/Applications 里的应用，菜单名和目录大小写也不会变。需要时运行 nmd desktop install（无 sudo，会构建）。\n");
+        }
+        if matches!(crate::macos::cli::receipt(&root), Ok(Some(_))) {
+            print("常驻守护仍在运行旧代码；执行 nmd apply 会先做只读预检，通过后才重载（即 nmd macos daemon restart，先 stop 再 start）。若当时有接管，stop 会回退网络；on_boot 为 true 时，新的一次开机可能开始接管。\n");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     print(
         "要部署当前配置，运行 nmd apply。要升级本机核心和地理数据，运行 nmd mihomo-update。要只升级地理数据，运行 nmd geo-update。\n",
     );
@@ -423,7 +441,7 @@ fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<()
 
 fn validate_candidate(root: &Path, candidate: &Path) -> Result<(), Fail> {
     validate_code(candidate)?;
-    if crate::managed::scope_name(root, "linux")? == "system" {
+    if crate::managed::scope_name(root, crate::capabilities::host_platform())? == "system" {
         crate::managed::trusted_system_tree(candidate, false)?;
     }
     Ok(())
@@ -512,8 +530,9 @@ fn bootstrap_at(source: &Path, options: &BootstrapOptions, call: &Call<'_>) -> R
     preflight_links(&root, &bindir)?;
     let _outer = lock(&install_lock(&root)?)?;
     if path_exists(&root) {
-        crate::managed::require_managed(&root, "linux")?;
-        if crate::managed::scope_name(&root, "linux")? != scope {
+        let platform = crate::capabilities::host_platform();
+        crate::managed::require_managed(&root, platform)?;
+        if crate::managed::scope_name(&root, platform)? != scope {
             return Err(msg(
                 "不能原地切换 scope；先卸载旧 monitor，再显式迁移到新安装。",
             ));
@@ -533,7 +552,7 @@ fn bootstrap_at(source: &Path, options: &BootstrapOptions, call: &Call<'_>) -> R
         let cloned = clone_repository(&repository_url(options), &stage);
         let validated = cloned.and_then(|()| {
             validate_code(&stage)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             if stage.join("apps/nmd/Cargo.toml").is_file() {
                 crate::release::Publication::publish(&stage)?;
             }
@@ -561,6 +580,9 @@ fn bootstrap_at(source: &Path, options: &BootstrapOptions, call: &Call<'_>) -> R
         call.print,
     )?;
     if options.manager_only {
+        #[cfg(target_os = "macos")]
+        (call.print)("管理安装已就绪。常驻守护要先写入真实地址的 daemon.json，顺序见 docs/macos.md。可选：nmd desktop install 安装桌面壳。不部署网络。\n");
+        #[cfg(not(target_os = "macos"))]
         (call.print)(
             "管理安装已就绪；运行 nmd monitor install 安装采集服务。网络配置仅由 nmd apply 显式应用。\n",
         );
@@ -671,8 +693,11 @@ fn validate_code(root: &Path) -> Result<(), Fail> {
             false,
         )?;
     }
-    #[cfg(target_os = "linux")]
-    if root.join("apps/nmd/Cargo.toml").is_file() || !python_files(root)?.is_empty() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if root.join("apps/nmd/Cargo.toml").is_file()
+        || !python_files(root)?.is_empty()
+        || cfg!(target_os = "macos") && crate::release::validated_build()
+    {
         if root.join("scripts/nmd-admin.sh").is_file() {
             run_argv(
                 &[
@@ -688,7 +713,7 @@ fn validate_code(root: &Path) -> Result<(), Fail> {
         }
         crate::release::validate(root, &git(root, &["rev-parse", "HEAD"])?)?;
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     for path in python_files(root)? {
         compile_py(&path)?;
     }
@@ -710,7 +735,7 @@ fn python_files(root: &Path) -> Result<Vec<PathBuf>, Fail> {
     Ok(files)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn compile_py(path: &Path) -> Result<(), Fail> {
     let script = r#"import pathlib, sys
 path = sys.argv[1]
@@ -1812,6 +1837,21 @@ exec "$@"
         assert_eq!(fix.events(), "assets\napply\nverify\napply\nverify\n");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_with_daemon_receipt_leaves_activation_to_restart() {
+        let fix = Fix::new();
+        fix.bootstrap(true);
+        setting_set(&fix.install, "daemonReceipt", r#"{"version":1,"paths":{"root_plist":"/root","user_plist":"/user"},"files":{"root_plist":{},"user_plist":{}}}"#).unwrap();
+        assert!(crate::macos::cli::apply_without_daemon(&fix.install)
+            .unwrap()
+            .is_none());
+        assert_eq!(fix.config("pendingApply"), "true");
+        assert!(setting_get(&fix.install, "appliedRevision")
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn manager_only_bootstrap_update_and_apply_use_recorded_commands() {
         let fix = Fix::new();
@@ -1876,8 +1916,15 @@ exec "$@"
         update_body(&fix.install, false, &print).unwrap();
         let updated = printed.lock().unwrap().clone();
         assert!(updated.contains("代码更新完成"), "{updated}");
-        assert!(updated.contains("nmd mihomo-update"), "{updated}");
-        assert!(updated.contains("nmd geo-update"), "{updated}");
+        if cfg!(target_os = "macos") {
+            assert!(
+                !updated.contains("nmd mihomo-update") && !updated.contains("nmd geo-update"),
+                "{updated}"
+            );
+        } else {
+            assert!(updated.contains("nmd mihomo-update"), "{updated}");
+            assert!(updated.contains("nmd geo-update"), "{updated}");
+        }
         assert_eq!(fix.head(&fix.install), target);
         assert_eq!(fix.config("pendingApply"), "true");
         assert_eq!(fix.config("appliedRevision"), old);

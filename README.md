@@ -13,7 +13,7 @@ Linux 可显式添加 Tailnet SOCKS5、普通路径 SOCKS5 或订阅通道。通
 
 ## macOS 实验性只读诊断
 
-Bash 入口优先使用匹配当前提交的 Rust 产物。用 `cargo build --locked --manifest-path apps/nmd/Cargo.toml` 构建后，采集、快照和浏览器面板可独立运行。普通用户也可直接运行 Rust 版 `onboard`、`macos preflight` 和 `macos geodata ensure`。管理安装中的桌面壳管理命令和 `nmd update --check` 也已迁到 Rust。首次安装管理器、实际升级和人工恢复等路径仍需 Python 3.9+，详见 [macOS 迁移进度](docs/rust-single-binary.md#阶段-12-macos-执行顺序)。下面仅查看合成数据，采集和实验性接管都需要另行启动。可选的用户级桌面壳安装为 `~/Applications/NMD.app`。
+Bash 入口优先使用匹配当前提交的 Rust 产物。用 `cargo build --locked --manifest-path apps/nmd/Cargo.toml` 构建后，采集、快照和浏览器面板可独立运行。普通用户也可直接运行 Rust 版 `onboard`、`macos preflight` 和 `macos geodata ensure`。管理安装中的桌面壳管理命令和 `nmd update --check` 也已迁到 Rust。从[已校验的 macOS 发布版](docs/macos.md#1-管理安装)可直接安装个人管理器和更新指定检出。发布构建、原地更新、守护重载和人工恢复等路径仍需 Python 3.9+，详见 [macOS 迁移进度](docs/rust-single-binary.md#阶段-12-macos-执行顺序)。下面仅查看合成数据，采集和实验性接管都需要另行启动。可选的用户级桌面壳安装为 `~/Applications/NMD.app`。
 
 ```bash
 cd ~/Projects/network-monitor-and-diagnostics
