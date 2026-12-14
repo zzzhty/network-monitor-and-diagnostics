@@ -222,7 +222,7 @@ fn resolve(root: &Path, gui: bool, help: bool) -> Result<Resolved, Fail> {
     })
 }
 
-fn user_config_dir() -> PathBuf {
+pub(crate) fn user_config_dir() -> PathBuf {
     if let Some(value) = std::env::var_os("XDG_CONFIG_HOME") {
         let path = PathBuf::from(&value);
         if path.is_absolute() {

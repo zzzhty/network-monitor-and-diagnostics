@@ -3,7 +3,7 @@
 //! An already-running dashboard is reused and never killed; the shell exits the
 //! child it started when the application quits. The shell performs no other
 //! writes: every dashboard mutation stays on the loopback HTTP path owned by
-//! the Python backend.
+//! the dashboard backend.
 
 use crate::http_probe;
 use serde_json::Value;

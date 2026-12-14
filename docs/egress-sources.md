@@ -45,9 +45,10 @@ macOS、Windows 和 `--dry-run` 均不读取这份私有来源注册表，也不
 不注册此选项，分隔与等号形式均拒绝。所有来源参数要求完整拼写，不接受缩写。
 路径不得含符号链接或 `..`；macOS 的临时路径先通过 `pwd -P` 取得实际路径。
 
-订阅 YAML 解析及来源运行配置生成需要 **PyYAML 6.0.3**，声明在
-`requirements-sources.txt`。缺少时返回 `yaml_dependency_missing_PyYAML_6_0_3`；程序不会
-自动安装依赖。monitor 和没有来源注册表的旧配置流程继续仅使用标准库。
+Linux Rust 入口的订阅导入、面板和自动策略使用内置的受限 YAML 解析器及私有注册表。
+Linux 部署渲染也使用 Rust，提权时需要[管理员程序](../runbook.md#linux-管理员程序)。旧 Python 对照实现仍需 **PyYAML 6.0.3**，声明在
+`requirements-sources.txt`。缺少时返回 `yaml_dependency_missing_PyYAML_6_0_3`，程序不会自动安装依赖。
+`nmd version --build` 可核对入口，完整切换条件见[迁移检查点](rust-single-binary.md#全仓库移除-python-依赖)。
 
 来源目录为 0700，注册表、导入定义和节点缓存为 0600，拒绝不安全权限、符号链接、
 硬链接和不可信祖先。订阅 URL 仅在注册表内；命令只接受私有定义文件，不接受 URL

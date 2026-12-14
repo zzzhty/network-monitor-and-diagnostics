@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Phase 6 front door. See docs/rust-single-binary.md.
-# The default path is one exec of an acceptable checkout binary.
-# euid 0, an unknown uid, a symlink, a group- or other-writable file, and any
-# path outside apps/nmd/target/{release,debug}/{nmd,nmd.exe} stay on the
-# Python trampoline. sudo nmd never runs a checkout binary.
+# Linux requires a matching Rust artifact in the native layout. Other
+# platforms and historical layouts retain the compatibility trampoline.
+# Never execute a checkout binary as root.
 # BSD readlink has no portable -f. Preserve stdin and arguments as separate values.
 
 # Stop after this many symlink hops. A cycle must return, not spin.
@@ -170,7 +168,21 @@ nmd_main() {
   fi
   uid=$(/usr/bin/id -u 2>/dev/null || true)
   if nmd_may_exec_checkout_binary "$root" "$uid" "$choice"; then
+    if [[ $OSTYPE == linux* ]]; then umask go-w; fi
     exec "$choice" "$@"
+  fi
+  if [[ $OSTYPE == linux* && ( -f "$root/apps/nmd/Cargo.toml" || -f "$root/scripts/nmd-admin.sh" ) ]]; then
+    if [[ $uid == 0 && $root == /opt/nmd ]] && nmd_trusted_system_checkout; then
+      source /opt/nmd/scripts/nmd-admin.sh
+      if choice=$(nmd_admin_binary); then
+        umask go-w
+        exec "$choice" "$@"
+      fi
+      echo 'NMD: 需要管理员部署 /usr/local/libexec/nmd。' >&2
+      return 1
+    fi
+    echo 'NMD: 未找到安全且与 Git HEAD 匹配的 Rust 入口。普通用户请运行 ./scripts/build-nmd.sh。' >&2
+    return 1
   fi
   if [ -n "$root" ] && [ -n "$uid" ] && [ "$uid" != "0" ]; then
     if [ -n "$(nmd_choose_front_door "$root" "$uid")" ]; then

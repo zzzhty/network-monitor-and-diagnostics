@@ -12,7 +12,7 @@
 ## 管理安装与 monitor 范围
 
 源码仓库通常位于 `~/Projects/network-monitor-and-diagnostics`，日常管理使用安装器独立
-克隆的 checkout。唯一入口是 `nmd`；安装 scope 写入安装凭据，后续命令不会根据 sudo 猜测。
+克隆的 checkout。安装前按 [Linux Rust CLI](README.md#linux-rust-cli) 备好目标版本的产物。唯一入口是 `nmd`；安装 scope 写入安装凭据，后续命令不会根据 sudo 猜测。
 
 | 项目 | user（默认） | system（显式） |
 |---|---|---|
@@ -35,6 +35,18 @@
 Git 认证由执行安装/更新的账户现有配置负责，不把令牌写入仓库地址；系统安装需管理员
 上下文具备私有仓库访问权限。个人管理命令不加 sudo；系统管理使用绝对入口
 `sudo /opt/nmd/nmd ...`，避免 PATH 同时存在两个安装时选错范围。
+
+### Linux 管理员程序
+
+系统安装和提权后的部署渲染、Tailscale 检查只认 `/usr/local/libexec/nmd`。个人监控和只读源码诊断不需要它。管理员要通过受信渠道取得适配本机的发布文件，核对来源和版本，再用管理员控制的文件部署。不要以 root 运行用户仓库里的构建产物。示例假设管理员已把核验过的文件放入 `/root/releases/nmd`，目标目录由 root 独占写入。
+
+```bash
+sudo install -d -o root -g root -m 0755 /usr/local/libexec
+sudo install -o root -g root -m 0755 /root/releases/nmd /usr/local/libexec/nmd
+sudo /usr/local/libexec/nmd version --build
+```
+
+路径的每一层都必须由 root 拥有，不能包含符号链接，也不能对组或其他用户开放写权限。文件必须可执行且没有其他硬链接。系统升级前先准备目标提交的管理员程序。此路径不属于个人安装，卸载个人 monitor 不会删除它。
 
 ### monitor 生命周期
 
@@ -85,8 +97,8 @@ origin/main，再从已审阅的新版源码目录执行：
 原有安装凭据中的 home 必须与当前路径一致，操作账户必须是 checkout 的所有者。
 `--system` 仅接受 root 所有的 `/opt/nmd`，不能把家目录 checkout 直接改为系统模式。
 旧 `nmd update` 可能仍会隐式 apply，不要用它完成这一步升级。
-确实位于 `/opt/nmd` 的旧 root 安装需管理员从新版源码对应执行
-`sudo ./nmd adopt --home /opt/nmd --system`、`sudo ./nmd update --home /opt/nmd`，
+确实位于 `/opt/nmd` 的旧 root 安装需管理员用新版[管理员程序](#linux-管理员程序)执行
+`sudo /usr/local/libexec/nmd adopt --home /opt/nmd --system`、`sudo /usr/local/libexec/nmd update --home /opt/nmd`，
 然后 `sudo /opt/nmd/nmd monitor install`；这不是将旧个人目录转换为系统安装的办法。
 
 旧命名安装的 `--migrate-from` 选项已随 mh 一代彻底清理而退役。安装不再接管或删除
@@ -182,7 +194,9 @@ Git 是版本记录；安装 checkout 的 `.git/config` 中 `nmd` 段记录 home
 配置/状态目录，以及上次成功网络部署提交与 `pendingApply`。无需手改凭据。安装/更新
 操作有互斥锁，不并发切换 checkout 或部署配置；路径与所有权检查不是自动迁移工具。
 
-`nmd update` 只更新代码。候选语法校验失败时不切换版本；快进后标记待网络应用，但不会
+先运行 `nmd update --check` 查看目标提交。个人升级从带目标发布产物的独立检出执行 `./nmd update --home "$HOME/.nmd"`。确认安装路径与当前分支，保留原有配置、数据库和安装记录。候选代码、发布产物或目录权限检查失败时不切换版本。Git 合并失败会恢复原入口和原来的待应用标记。若进程异常中断导致入口版本不匹配，核对安装目录与目标提交后，重新从同一份已验证的目标产物执行上述命令。无法快进或工作树有改动时先调查，禁止自动重置。
+
+代码快进后标记待网络应用，但不会
 自动下载资产、执行网络校验或触碰任何服务。已有采集器需显式 `nmd monitor restart`
 才能加载新进程中的代码；需要刷新 monitor 单元时显式运行 `nmd monitor install`。
 安装和代码更新都不会自动启动或重启采集器。
@@ -304,6 +318,7 @@ sudo systemctl kill --kill-whom=main --signal=SIGCONT mihomo
 
 ```bash
 python3 scripts/check_architecture.py
+./scripts/build-nmd.sh      # Linux 回归前先构建
 (for script in install.sh fetch-assets.sh nmd local-setup.sh vps-setup.sh; do bash -n "$script" || exit; done)
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```

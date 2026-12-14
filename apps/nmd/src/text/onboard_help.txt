@@ -1,0 +1,32 @@
+usage: nmd onboard
+       nmd onboard --interactive
+       nmd onboard --server ADDR --port PORT [--proxy-name NAME]
+       nmd onboard --inputs INPUTS.json
+
+不带参数，或显式加上 --interactive，会在交互终端里逐项询问 Tailnet 地址、
+端口和代理名。校验通过后先展示摘要，输入“是”才继续。确认之前不检查组件、
+不下载、不写配置。直接回车、EOF 或 Ctrl-C 会退出，不留下半成品。
+Linux 上端口直接回车使用 1080。代理名直接回车使用 VPS。地址没有默认值。
+不是交互终端时，不带参数会立刻失败，不会等待输入。
+
+--server / --port / --proxy-name 和 --inputs 仍是非交互写法，有参数时不询问。
+--interactive 不能和这些参数一起用。
+
+检查 Tailscale 和 mihomo。缺了或不可用就停止，不写一半的网络配置，
+也不开始接管。通过之后才记录 Tailnet SOCKS 地址。
+
+macOS 不下载、不安装 Tailscale。mihomo 不在候选路径上时，只有存在当前用户
+可写的目录（优先 /opt/homebrew/bin，其次 /usr/local/bin，否则 ~/.local/bin）
+才会下载单独固定版本的官方 darwin 包。解压前按完整资产文件名核对整个 .gz 的
+SHA-256，相符才放入该目录。已有可执行文件不会被覆盖。
+下载失败、摘要缺失或不符、没有可写目录，或已有二进制不满足 native DNS
+版本要求时停止，不写 daemon.json。
+on_boot 保持 false，
+不加载 LaunchDaemon，不执行 nmd apply。
+
+Linux 上 Tailscale 缺失则停止：仓库没有 Tailscale 安装器。mihomo 缺失时
+只运行现有的 fetch-assets.sh 下载 deb；不执行 dpkg、setup 或 apply。
+/usr/bin/mihomo 仍然不可执行则停止，不写地址。端口必须是 1080。
+代理名只做核对，Linux 端点文件没有这个字段，不会把它写进去。
+
+不要用 root 运行。拒绝 203.0.113.20 和其他非 Tailnet 地址。Windows 不支持。

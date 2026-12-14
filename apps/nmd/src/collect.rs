@@ -1,13 +1,8 @@
-//! Collector loop from `nmd_monitor.py`.
-//!
-//! The store, probes, and cycle live here. Egress auto-evaluation and an
-//! enabled macOS readonly collect stay in Python, one short process per call.
-//! Socket probes spawn an absolute interpreter, then the probe runner replaces
-//! PATH. On Windows that interpreter is the same `NMD_PYTHON` choice as
-//! delegation, not the first `python` on PATH. HTTP probes still spawn curl.
-//! Those children are not the serving process.
+//! Rust collector and SQLite history. The probe runner confines DNS/TCP/TLS
+//! to a short-lived copy of nmd and HTTP to curl. Opt-in macOS diagnostics
+//! still use the Python bridge.
 
-use crate::bridge::{self, BridgeError};
+use crate::bridge::BridgeError;
 use crate::capabilities::host_platform;
 use crate::configcheck::{self, tcp_endpoint};
 use crate::jsonutil::{dumps, object_get, parse_json, sort_keys, Json};
@@ -17,9 +12,6 @@ use crate::runner;
 use crate::snapshot::{self, CollectorGuard};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
-use std::ffi::OsStr;
-#[cfg(any(windows, test))]
-use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -33,8 +25,6 @@ CREATE TABLE IF NOT EXISTS gaps(id INTEGER PRIMARY KEY,start REAL,end REAL,reaso
 CREATE TABLE IF NOT EXISTS auto_events(id INTEGER PRIMARY KEY,ts REAL,kind TEXT,detail TEXT);
 CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT);
 ";
-
-const SOCKET_CODE: &str = "import socket,ssl,sys,time,json\nkind,host,port,timeout=sys.argv[1:]\nstart=time.monotonic(); deadline=start+float(timeout); s=None\ndef remaining():\n budget=deadline-time.monotonic()\n if budget<=0: raise socket.timeout()\n return budget\ntry:\n # getaddrinfo itself is bounded by the parent process deadline.\n addresses=socket.getaddrinfo(host,int(port) if port else None,type=socket.SOCK_STREAM)\n timings={'dns':time.monotonic()-start}\n remaining()\n if kind=='dns': print(json.dumps(timings)); sys.exit(0)\n error=OSError('no_addresses')\n for family,socktype,proto,_,address in addresses:\n  remaining()\n  try:\n   s=socket.socket(family,socktype,proto)\n   s.settimeout(remaining()); s.connect(address)\n   remaining()\n   break\n  except OSError as exc:\n   if s is not None: s.close()\n   s=None; error=exc\n if s is None:\n  remaining()\n  raise error\n timings['connect']=time.monotonic()-start\n if kind=='tls':\n  context=ssl.create_default_context()\n  s.settimeout(remaining())\n  s=context.wrap_socket(s,server_hostname=host)\n  remaining()\n  timings['tls']=time.monotonic()-start\n timings['total']=time.monotonic()-start\n print(json.dumps(timings))\nexcept socket.gaierror: sys.exit(6)\nexcept (socket.timeout,TimeoutError): sys.exit(28)\nexcept ssl.SSLCertVerificationError: sys.exit(60)\nexcept ssl.SSLError: sys.exit(35)\nexcept (OSError,ValueError): sys.exit(7)\nfinally:\n if s is not None: s.close()\n";
 
 #[derive(Clone, Default)]
 struct ProbeState {
@@ -366,37 +356,18 @@ impl Store {
         let runtime = self
             .meta("auto_runtime")?
             .unwrap_or(Json::Object(Vec::new()));
-        let payload = Json::object([
-            ("dir", Json::String(sources_dir.display().to_string())),
-            ("runtime", runtime),
-        ]);
-        let value = match bridge::call(scripts, "auto_evaluate", &payload) {
-            Ok(value) => value,
-            Err(BridgeError::Unavailable) => return Ok(()),
-            Err(BridgeError::Source(_)) => return Ok(()),
-        };
-        let outcome = object_get(&value, "outcome")
-            .and_then(Json::as_str)
-            .unwrap_or("");
-        if outcome == "off" {
-            return Ok(());
+        let result = crate::egress::evaluate(sources_dir, scripts, &runtime);
+        for (kind, detail) in &result.events {
+            self.auto_event(kind, detail)?;
         }
-        self.replay(object_get(&value, "events").unwrap_or(&Json::Array(Vec::new())))?;
-        if outcome == "source" {
-            return Ok(());
-        }
-        if outcome == "error" {
-            self.auto_event(
-                "auto_error",
-                &Json::object([("error", Json::String("auto_cycle_failed".into()))]),
-            )?;
+        let Some(runtime) = result.runtime else {
             return self.commit();
-        }
-        let runtime = object_get(&value, "runtime")
-            .cloned()
-            .unwrap_or(Json::Object(Vec::new()));
-        let fault = events_fault(object_get(&value, "events"));
-        if !fault {
+        };
+        if !result
+            .events
+            .iter()
+            .any(|(kind, _)| matches!(*kind, "controller_unreachable" | "auto_error"))
+        {
             self.setmeta("auto_fault", &Json::Null)?;
         }
         self.setmeta("auto_runtime", &runtime)?;
@@ -414,20 +385,6 @@ impl Store {
             self.setmeta("expected_cycle_seconds", &py_max_float(&current, first))?;
         }
         self.commit()
-    }
-
-    fn replay(&mut self, events: &Json) -> Result<(), Fail> {
-        let Some(items) = events.as_array() else {
-            return Ok(());
-        };
-        for event in items {
-            let kind = object_get(event, "kind")
-                .and_then(Json::as_str)
-                .unwrap_or("");
-            let detail = object_get(event, "detail").cloned().unwrap_or(Json::Null);
-            self.auto_event(kind, &detail)?;
-        }
-        Ok(())
     }
 }
 
@@ -754,7 +711,7 @@ fn finite_number(value: &Json) -> bool {
     }
 }
 
-fn probe_error(code: i32) -> &'static str {
+pub(crate) fn probe_error(code: i32) -> &'static str {
     match code {
         6 => "dns_error",
         7 => "connect_error",
@@ -775,10 +732,11 @@ fn probe_argv(probe: &Json, kind: &str, timeout: &str) -> Result<Vec<String>, Fa
     let (host, port) = tcp_endpoint(target)?;
     let port = port.map(|value| value.to_string()).unwrap_or_default();
     Ok(vec![
-        probe_interpreter(),
-        "-I".into(),
-        "-c".into(),
-        SOCKET_CODE.into(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .unwrap_or_default(),
+        crate::socket_probe::WORKER.into(),
         kind.into(),
         host,
         port,
@@ -871,187 +829,6 @@ fn http_argv(probe: &Json, timeout: &str) -> Vec<String> {
         argv.extend(["--url".into(), target]);
         argv
     }
-}
-
-fn python_name() -> &'static str {
-    if cfg!(windows) {
-        "python"
-    } else {
-        "python3"
-    }
-}
-
-/// Absolute interpreter the socket probe will exec. `runner` then installs
-/// `/usr/bin:/bin` (or `System32` on Windows), so a bare `python3` would miss
-/// an interpreter that lives outside that replacement PATH. The Python
-/// collector passed `sys.executable`, which is already absolute.
-///
-/// On Windows the choice is `NMD_PYTHON` when that path is acceptable. Safe
-/// mode with no acceptable interpreter does not search PATH: the first hit
-/// can be a uv launcher, and `Find-NmdPython` may have found Python only
-/// outside PATH.
-fn probe_interpreter() -> String {
-    resolve_probe_interpreter(current_probe_choice(), std::env::var_os("PATH").as_deref())
-}
-
-enum ProbeChoice {
-    Path,
-    #[cfg(any(windows, test))]
-    Exact(OsString),
-    #[cfg(any(windows, test))]
-    Refuse,
-}
-
-fn current_probe_choice() -> ProbeChoice {
-    #[cfg(windows)]
-    {
-        probe_choice_from(crate::dispatch::current_windows_python_choice())
-    }
-    #[cfg(not(windows))]
-    {
-        ProbeChoice::Path
-    }
-}
-
-#[cfg(any(windows, test))]
-fn probe_choice_from(choice: crate::dispatch::WindowsPythonChoice) -> ProbeChoice {
-    match choice {
-        crate::dispatch::WindowsPythonChoice::Selected(path) => ProbeChoice::Exact(path),
-        crate::dispatch::WindowsPythonChoice::Refuse => ProbeChoice::Refuse,
-        crate::dispatch::WindowsPythonChoice::Default => ProbeChoice::Path,
-    }
-}
-
-fn resolve_probe_interpreter(choice: ProbeChoice, path: Option<&OsStr>) -> String {
-    match choice {
-        #[cfg(any(windows, test))]
-        ProbeChoice::Exact(program) => program.to_str().unwrap_or("").to_string(),
-        #[cfg(any(windows, test))]
-        ProbeChoice::Refuse => String::new(),
-        ProbeChoice::Path => {
-            let found = interpreter_from_path(python_name(), path)
-                .and_then(|found| found.to_str().map(str::to_string));
-            // A bare name would be resolved after the runner replaces PATH.
-            // On Windows that must not be the blocked shim the scan just skipped.
-            #[cfg(windows)]
-            {
-                found.unwrap_or_default()
-            }
-            #[cfg(not(windows))]
-            {
-                found.unwrap_or_else(|| python_name().to_string())
-            }
-        }
-    }
-}
-
-fn interpreter_from_path(name: &str, path: Option<&OsStr>) -> Option<std::path::PathBuf> {
-    #[cfg(windows)]
-    {
-        windows_interpreter_on_path(name, path)
-    }
-    #[cfg(not(windows))]
-    {
-        interpreter_from_path_filtered(name, path, false)
-    }
-}
-
-/// PATH lookup that skips Smart App Control launchers. Windows probe and
-/// bridge fallbacks both use this, including when safe mode is off.
-#[cfg(any(windows, test))]
-pub(crate) fn windows_interpreter_on_path(
-    name: &str,
-    path: Option<&OsStr>,
-) -> Option<std::path::PathBuf> {
-    interpreter_from_path_filtered(name, path, true)
-}
-
-fn interpreter_from_path_filtered(
-    name: &str,
-    path: Option<&OsStr>,
-    skip_blocked: bool,
-) -> Option<std::path::PathBuf> {
-    if name.is_empty() || name.contains('/') || name.contains('\\') {
-        return None;
-    }
-    let path = path?;
-    for dir in std::env::split_paths(path) {
-        let dir = if dir.as_os_str().is_empty() {
-            std::path::PathBuf::from(".")
-        } else {
-            dir
-        };
-        for candidate in interpreter_candidates(&dir, name) {
-            if is_runnable(&candidate) && candidate_allowed(&candidate, skip_blocked) {
-                return absolute_program(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn candidate_allowed(path: &Path, skip_blocked: bool) -> bool {
-    if !skip_blocked {
-        return true;
-    }
-    #[cfg(any(windows, test))]
-    {
-        crate::dispatch::blocked_python_reason(path.as_os_str()).is_none()
-    }
-    #[cfg(not(any(windows, test)))]
-    {
-        let _ = path;
-        true
-    }
-}
-
-fn interpreter_candidates(dir: &Path, name: &str) -> Vec<std::path::PathBuf> {
-    #[cfg(windows)]
-    {
-        let mut found = vec![dir.join(name)];
-        if !name.contains('.') {
-            let exts =
-                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
-            for ext in exts.split(';').filter(|ext| !ext.is_empty()) {
-                let ext = if ext.starts_with('.') {
-                    ext.to_string()
-                } else {
-                    format!(".{ext}")
-                };
-                found.push(dir.join(format!("{name}{ext}")));
-            }
-        }
-        found
-    }
-    #[cfg(not(windows))]
-    {
-        vec![dir.join(name)]
-    }
-}
-
-fn absolute_program(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
-    let path = if path.is_absolute() {
-        path
-    } else {
-        std::env::current_dir().ok()?.join(path)
-    };
-    path.is_absolute().then_some(path)
-}
-
-#[cfg(unix)]
-fn is_runnable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    meta.is_file() && meta.permissions().mode() & 0o111 != 0
-}
-
-#[cfg(not(unix))]
-fn is_runnable(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .map(|meta| meta.is_file())
-        .unwrap_or(false)
 }
 
 fn number_text(value: &Json) -> String {
@@ -1156,18 +933,6 @@ fn json_same(left: &Json, right: &Json) -> bool {
     }
 }
 
-fn events_fault(events: Option<&Json>) -> bool {
-    let Some(items) = events.and_then(Json::as_array) else {
-        return false;
-    };
-    items.iter().any(|event| {
-        matches!(
-            object_get(event, "kind").and_then(Json::as_str),
-            Some("controller_unreachable" | "auto_error")
-        )
-    })
-}
-
 fn fail_count(runtime: &Json) -> usize {
     match object_get(runtime, "fails") {
         Some(Json::Array(items)) if !items.is_empty() => items.len().max(2),
@@ -1188,236 +953,25 @@ fn sql_fail(err: rusqlite::Error) -> Fail {
 
 #[cfg(test)]
 mod tests {
-    use super::{interpreter_from_path, probe_argv, python_name};
-    use crate::jsonutil::Json;
-    use std::path::{Path, PathBuf};
-
-    fn scratch(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "nmd-py-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    fn place(dir: &Path, name: &str, runnable: bool) -> PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = if runnable { 0o755 } else { 0o644 };
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        }
-        let _ = runnable;
-        path
-    }
+    use super::*;
 
     #[test]
-    fn socket_probe_uses_an_interpreter_outside_the_scrubbed_path() {
-        let outside = scratch("outside");
-        let ignored = scratch("ignored");
-        let filename = if cfg!(windows) {
-            "python.exe"
-        } else {
-            "python3"
-        };
-        let program = place(&outside, filename, true);
-        let _ = place(&ignored, filename, true);
-        let path = std::env::join_paths([&outside, &ignored]).unwrap();
-        let found = interpreter_from_path(python_name(), Some(path.as_os_str()))
-            .expect("interpreter on the collector PATH");
-        assert!(found.is_absolute(), "{}", found.display());
+    fn stopping_precedes_probe_execution_and_never_records_a_target() {
+        let stop = AtomicBool::new(true);
+        let probe = Json::object([
+            ("id", Json::String("stopped".into())),
+            ("type", Json::String("tcp".into())),
+            ("target", Json::String("invalid-target".into())),
+        ]);
+        let result = one_probe(&Json::Null, &probe, &stop).unwrap();
         assert_eq!(
-            found.canonicalize().unwrap(),
-            program.canonicalize().unwrap()
+            object_get(&result, "status").and_then(Json::as_str),
+            Some("skipped")
         );
-        assert_ne!(
-            found.parent().and_then(|parent| parent.canonicalize().ok()),
-            ignored.canonicalize().ok()
-        );
-        let _ = std::fs::remove_dir_all(outside);
-        let _ = std::fs::remove_dir_all(ignored);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn socket_probe_skips_an_unexecutable_interpreter() {
-        let blocked = scratch("blocked");
-        let usable = scratch("usable");
-        let _ = place(&blocked, "python3", false);
-        let program = place(&usable, "python3", true);
-        let path = std::env::join_paths([&blocked, &usable]).unwrap();
-        let found = interpreter_from_path(python_name(), Some(path.as_os_str())).unwrap();
-        assert_eq!(found, program);
-        let _ = std::fs::remove_dir_all(blocked);
-        let _ = std::fs::remove_dir_all(usable);
-    }
-
-    #[test]
-    fn socket_probe_argv_is_absolute_when_python_is_on_path() {
-        let probe = Json::object([("target", Json::String("example.invalid:53".into()))]);
-        let argv = probe_argv(&probe, "dns", "1").unwrap();
-        let expected = interpreter_from_path(python_name(), std::env::var_os("PATH").as_deref())
-            .and_then(|path| path.to_str().map(str::to_string));
-        if let Some(expected) = expected {
-            assert_eq!(argv[0], expected);
-            assert!(Path::new(&argv[0]).is_absolute(), "{}", argv[0]);
-        }
-        assert_eq!(argv[1], "-I");
-        assert_eq!(argv[4], "dns");
-    }
-
-    #[test]
-    fn socket_probe_prefers_the_selected_interpreter_over_path() {
-        let outside = scratch("path-python");
-        let chosen = scratch("selected-python");
-        let filename = if cfg!(windows) {
-            "python.exe"
-        } else {
-            "python3"
-        };
-        let _ = place(&outside, filename, true);
-        let exact = place(&chosen, filename, true);
-        let path = std::env::join_paths([&outside]).unwrap();
-        let found = super::resolve_probe_interpreter(
-            super::ProbeChoice::Exact(exact.as_os_str().to_os_string()),
-            Some(path.as_os_str()),
-        );
-        assert_eq!(found, exact.to_str().unwrap());
-        let refused =
-            super::resolve_probe_interpreter(super::ProbeChoice::Refuse, Some(path.as_os_str()));
-        assert!(refused.is_empty(), "{refused}");
-        let _ = std::fs::remove_dir_all(outside);
-        let _ = std::fs::remove_dir_all(chosen);
-    }
-
-    #[test]
-    fn socket_probe_honors_nmd_python_and_refuses_an_unsafe_fallback() {
-        use std::ffi::OsStr;
-        let outside = scratch("nmd-python-path");
-        let filename = if cfg!(windows) {
-            "python.exe"
-        } else {
-            "python3"
-        };
-        let on_path = place(&outside, filename, true);
-        let path = std::env::join_paths([&outside]).unwrap();
-        let selected = super::probe_choice_from(crate::dispatch::windows_python_choice(
-            Some(OsStr::new(r"D:\Python\python.exe")),
-            true,
-        ));
         assert_eq!(
-            super::resolve_probe_interpreter(selected, Some(path.as_os_str())),
-            r"D:\Python\python.exe"
+            object_get(&result, "error").and_then(Json::as_str),
+            Some("collector_stopping")
         );
-        for (configured, require_safe) in [
-            (None, true),
-            (Some(OsStr::new(r"C:\Users\a\.local\bin\python.exe")), true),
-            (
-                Some(OsStr::new(
-                    r"C:\Users\a\AppData\Local\Microsoft\WindowsApps\python.exe",
-                )),
-                false,
-            ),
-            (Some(OsStr::new("python.exe")), false),
-        ] {
-            let choice = super::probe_choice_from(crate::dispatch::windows_python_choice(
-                configured,
-                require_safe,
-            ));
-            let found = super::resolve_probe_interpreter(choice, Some(path.as_os_str()));
-            assert!(found.is_empty(), "{found}");
-        }
-        let default = super::probe_choice_from(crate::dispatch::windows_python_choice(None, false));
-        let found = super::resolve_probe_interpreter(default, Some(path.as_os_str()));
-        assert_eq!(
-            Path::new(&found).canonicalize().unwrap(),
-            on_path.canonicalize().unwrap()
-        );
-        let _ = std::fs::remove_dir_all(outside);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn interpreter_from_path_skips_blocked_launchers() {
-        let blocked = scratch("win-blocked");
-        let local_bin = blocked.join(".local").join("bin");
-        std::fs::create_dir_all(&local_bin).unwrap();
-        let usable = scratch("win-usable");
-        let _ = place(&local_bin, "python.exe", true);
-        let program = place(&usable, "python.exe", true);
-        let path = std::env::join_paths([&local_bin, &usable]).unwrap();
-        let found = super::interpreter_from_path("python", Some(path.as_os_str()))
-            .expect("unblocked python");
-        assert_eq!(
-            found.canonicalize().unwrap(),
-            program.canonicalize().unwrap()
-        );
-        let _ = std::fs::remove_dir_all(blocked);
-        let _ = std::fs::remove_dir_all(usable);
-    }
-
-    #[test]
-    fn socket_probe_skips_a_blocked_launcher_ahead_of_a_usable_interpreter() {
-        let blocked = scratch("blocked-launch");
-        let local_bin = blocked.join(".local").join("bin");
-        let windows_apps = blocked.join("Microsoft").join("WindowsApps");
-        std::fs::create_dir_all(&local_bin).unwrap();
-        std::fs::create_dir_all(&windows_apps).unwrap();
-        let usable = scratch("usable-launch");
-        let filename = if cfg!(windows) {
-            "python.exe"
-        } else {
-            "python"
-        };
-        let _ = place(&windows_apps, filename, true);
-        let _ = place(&local_bin, filename, true);
-        let program = place(&usable, filename, true);
-        let path = std::env::join_paths([&windows_apps, &local_bin, &usable]).unwrap();
-        let found = super::windows_interpreter_on_path("python", Some(path.as_os_str()))
-            .expect("later interpreter");
-        assert_eq!(
-            found.canonicalize().unwrap(),
-            program.canonicalize().unwrap()
-        );
-        let unfiltered =
-            super::interpreter_from_path_filtered("python", Some(path.as_os_str()), false).unwrap();
-        assert_ne!(
-            unfiltered.canonicalize().unwrap(),
-            program.canonicalize().unwrap()
-        );
-        let _ = std::fs::remove_dir_all(blocked);
-        let _ = std::fs::remove_dir_all(usable);
-    }
-
-    #[test]
-    fn socket_probe_skips_a_uv_venv_scripts_interpreter() {
-        let root = scratch("uv-probe");
-        let scripts = root.join("Scripts");
-        std::fs::create_dir_all(&scripts).unwrap();
-        std::fs::write(root.join("pyvenv.cfg"), "uv = 1\n").unwrap();
-        let usable = scratch("uv-probe-usable");
-        let filename = if cfg!(windows) {
-            "python.exe"
-        } else {
-            "python"
-        };
-        let _ = place(&scripts, filename, true);
-        let program = place(&usable, filename, true);
-        let path = std::env::join_paths([&scripts, &usable]).unwrap();
-        let found = super::windows_interpreter_on_path("python", Some(path.as_os_str()))
-            .expect("interpreter after the uv venv");
-        assert_eq!(
-            found.canonicalize().unwrap(),
-            program.canonicalize().unwrap()
-        );
-        let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_dir_all(usable);
+        assert!(!dumps(&result, None).unwrap().contains("invalid-target"));
     }
 }

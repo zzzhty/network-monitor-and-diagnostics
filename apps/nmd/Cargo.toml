@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "NMD product binary. Phase 5 serves the installed macOS daemon; a checkout build still execs the Python manager."
+description = "NMD CLI, monitor, local dashboard and installed macOS daemon"
 
 [features]
 macos-resident = []
@@ -14,9 +14,21 @@ isolated-on-boot = ["isolated-cutover"]
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
 ryu = "1.0"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip"] }
+tempfile = "3"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider"] }
+yaml-rust2 = { version = "0.10", default-features = false }
+unicode-width = "0.2"
 
 [lib]
 name = "nmd"

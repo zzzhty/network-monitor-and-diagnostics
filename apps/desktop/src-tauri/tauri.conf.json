@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "io.github.zzzhty.nmd-desktop",
   "build": {
-    "frontendDist": "../../../web"
+    "frontendDist": ["../../../web/desktop-error.html"]
   },
   "app": {
     "windows": [],

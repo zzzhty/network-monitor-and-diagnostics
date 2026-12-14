@@ -1107,6 +1107,16 @@ check_installed
         self.populate()
         e.select(self.store, self.node("tail-a"), deferred=True)
         source = self.base / "fixture-code"
+        if sys.platform == "linux":
+            # Exercise the actual Rust renderer in the isolated deployment.
+            subprocess.run(["git", "clone", "-q", "--no-checkout", str(ROOT), str(source)], check=True)
+            shutil.copy2(ROOT / "nmd", source / "nmd")
+            for profile in ("release", "debug"):
+                relative = Path("apps/nmd/target") / profile / "nmd"
+                if (ROOT / relative).is_file():
+                    (source / relative).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(ROOT / relative, source / relative)
+            shutil.copy2(ROOT / "apps/nmd/Cargo.toml", source / "apps/nmd/Cargo.toml")
         (source / "scripts").mkdir(parents=True)
         (source / "systemd").mkdir()
         for name in ("config.yaml", "scripts/egress_sources.py", "systemd/mihomo-override.conf", "systemd/mihomo-tailscale.conf"):

@@ -68,11 +68,11 @@ GitHub 仓库为 `zzzhty/network-monitor-and-diagnostics`。
 
 ## 安装监控
 
-Linux 监控安装需要 Git、Python 3 和 systemd；个人服务还需要可用的 systemd 用户会话。
+Linux 监控使用 Bash、Git、systemd 和与目标提交匹配的 Rust 发布产物。目标机器无需 Python 或 Cargo。个人服务还需要可用的 systemd 用户会话。
 不要求先部署 mihomo、登录 Tailscale 或配置网络。私有仓库访问需要已有 Git 认证；
 个人安装使用 GitHub CLI 时可先完成 `gh auth login` 和 `gh auth setup-git`。
 
-在源码仓库选择一种范围：
+先在构建机的干净检出中[准备发布产物](#linux-rust-cli)，或将可信的同版本产物放到目标检出的 `apps/nmd/target/release/nmd`。个人安装与系统安装任选一种。系统安装还需由管理员单独部署[受信程序](runbook.md#linux-管理员程序)。
 
 ```bash
 ./install.sh                    # 默认个人安装，不加 sudo
@@ -85,10 +85,11 @@ mihomo、修改 DNS/路由/TUN/Tailscale 或执行网络验收。Git 克隆仍�
 已有配置与诊断历史保留。首次个人安装后，如当前终端未包含命令目录，按输出设置 PATH
 或打开新终端。系统安装的 Git 认证必须在管理员执行上下文可用，不要把访问令牌写入地址。
 
-个人安装也可通过已认证的 GitHub CLI 从任意目录运行：
+个人也可使用已认证的 GitHub CLI 流式安装。先准备可信、可执行且与远端 main 对应的发布文件，用绝对路径指定。
 
 ```bash
 set -o pipefail
+export NMD_LINUX_BINARY="$HOME/Downloads/nmd"
 gh api repos/zzzhty/network-monitor-and-diagnostics/contents/install.sh --jq .content | base64 --decode | bash
 ```
 
@@ -99,21 +100,19 @@ gh api repos/zzzhty/network-monitor-and-diagnostics/contents/install.sh --jq .co
 它们不改变已记录的配置与状态路径。系统安装不接受自定义代码或命令目录。
 运行 `./install.sh --help` 查看选项。已有安装不会被普通初始化调用自动拉取更新。
 
-### Linux 可选 Rust CLI
+### Linux Rust CLI
 
-个人安装可在安装目录内构建。需要 Rust 工具链和 C 编译器。开发仓库与安装目录各自选择产物。
+构建机需要 Rust 工具链、C 编译器和 CMake。迁移期间，制作可跨检出安装的 release 还要用 Python 3 检查仓库中保留的旧脚本。构建前确保源码检出干净且提交与安装目标的 `origin/main` 一致。日常开发可使用 `./scripts/build-nmd.sh --debug`。
 
 ```bash
-cd ~/.nmd                      # 自定义安装请换成实际路径
 ./scripts/build-nmd.sh
-./nmd version --build          # 应显示 NMD_BUILD_REVISION=<当前提交>;
+./nmd version --build
+git rev-parse HEAD
 ```
 
-`install.sh` 和 `nmd update` 不编译 Rust。更新到新提交后需重新构建。若输出
-`NMD_BUILD_REVISION=python;`，请检查入口提示。构建脚本可避免默认 `umask 0002`
-产生组可写的二进制。旧版 Python 服务单元需用 `nmd monitor install` 更新，
-已运行的采集器需另行执行 `nmd monitor restart`。部分功能仍需要 Python。
-详见 [Rust 入口与权限](docs/rust-single-binary.md#当前运行形态)。
+构建脚本校验权限、提交和语法，通过后才发布新文件。提交标记用于核对版本，不能验证来源。开发中的改动不会改变提交标记。缺失、过期或权限不安全的产物会使当前 Linux 入口停止，详见[运行形态](docs/rust-single-binary.md#当前运行形态)。
+
+有新提交时，从带有**目标版本发布产物**的源码检出运行 `./nmd update --home "$HOME/.nmd"`。自定义目录请替换路径。旧版本的 `nmd update` 无法为新提交提供产物时会拒绝快进。修复旧服务单元用 `nmd monitor install`，让运行中的采集器载入新代码用 `nmd monitor restart`。两步都不部署网络。
 
 ## 日常使用
 
@@ -123,7 +122,7 @@ cd ~/.nmd                      # 自定义安装请换成实际路径
 ```bash
 nmd version
 nmd update --check          # fetch main 并查看更新，不切换版本
-nmd update                  # 校验候选代码并快进，不下载资产、不 apply、不重启服务
+./nmd update --home "$HOME/.nmd"  # 从备好目标版本的源码检出执行，只更新代码
 nmd install                 # 安装/修复已记录 scope 的 monitor 单元，不启动
 nmd monitor start           # 只启动采集器
 nmd monitor stop
@@ -158,7 +157,7 @@ sudo -u nmd-monitor /opt/nmd/nmd gui
 
 下列示例适用于 Linux。顶层 `nmd start` 启动系统 mihomo，采集器由 `nmd monitor start` 启动。
 运行前需满足 Ubuntu/systemd-resolved、已登录的 Tailscale、curl、系统权限与 VPS 配置等
-原有条件，并理解这些命令会影响真实网络；安装 scope 不会把它们变成用户级网络服务。
+原有条件。涉及提权的渲染与 Tailscale 检查还依赖[管理员程序](runbook.md#linux-管理员程序)。这些命令会影响真实网络，安装 scope 不会把它们变成用户级网络服务。
 
 ```bash
 nmd onboard          # 交互终端逐项填写。端口直接回车是 1080。确认前不下载、不写配置。
@@ -247,6 +246,8 @@ HTTPS SOCKS5 就绪检查最多 10 次，每次总超时 5 秒（间隔 1 秒）
 
 ```bash
 python3 scripts/check_architecture.py
+./scripts/build-nmd.sh           # Linux，先构建 CLI
+./tests/linux-release.sh         # 在干净的 Linux 发布检出中执行
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 (for script in install.sh fetch-assets.sh nmd local-setup.sh vps-setup.sh; do bash -n "$script" || exit; done)
 ```

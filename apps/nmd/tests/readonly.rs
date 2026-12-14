@@ -434,6 +434,11 @@ fn native_commands_do_not_invoke_python() {
         .env("NMD_TEST_CAPTURE", &capture)
         .output()
         .unwrap();
+    if cfg!(target_os = "linux") {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!capture.exists());
+        return;
+    }
     assert_eq!(output.status.code(), Some(42), "{}", lossy(&output.stderr));
     assert_eq!(fs::read_to_string(&capture).unwrap().trim(), "called");
 }

@@ -3,6 +3,7 @@
 ## 实现方向
 
 - 在 `apps/nmd` 用 Rust 实现 CLI、采集、面板后端和平台管理逻辑。桌面壳在 `apps/desktop/src-tauri`，面板资源在 `web/`。新增测试跟随被测模块，Rust 行为优先用 Rust 测试覆盖。
+- 面板逻辑在 `web/src/`，`web/app.js` 是随仓库交付的构建产物。保留同源回环 API 和静态资源白名单。Tauri 只嵌入独立错误页，桌面壳不直接读取凭据或写入业务状态。
 - 按[全仓库移除 Python 依赖](docs/rust-single-binary.md#全仓库移除-python-依赖)推进。先迁移产品，再等价替换测试、CI 和工具。不要新增产品对 Python 的依赖，包括内嵌脚本、子进程和失败时的回退。
 - 迁移时保持 CLI、JSON、私有状态、权限和故障恢复行为兼容。替换调用方后，在无 Python 环境验证正常路径和失败路径，检查实际结果和子进程。采集器显示 `fresh` 不能证明探针成功。
 - 保留仍有调用方或承担回退职责的旧实现。root 不得执行用户检出目录里的构建产物。
@@ -13,6 +14,8 @@
 
 - 改完代码后，在仓库根目录运行 `python3 scripts/check_architecture.py`。Windows CI 使用 `python scripts/check_architecture.py`。有错误时退出码为 1，修复后再结束。
 - 改动 Rust 时，在受影响的 crate 目录运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 和 `cargo test --locked`。涉及 macOS 常驻接管时，核对 CI 的 `nmd-cli` 特性组合与授权边界测试。
+- 修改面板逻辑时，按[构建面板](docs/desktop.md#构建面板)从锁文件安装开发依赖，在 `web/` 执行 `npm run check`、`npm run build` 和 `npm test`，再用 Rust 服务验证实际产物。运行面板无需 Node.js。
+- Linux 回归前先构建当前检出的 CLI。更改启动、安装或升级流程时，在干净的目标提交执行 `./scripts/build-nmd.sh` 和 `./tests/linux-release.sh`。发布构建仍需校验保留的 Python 脚本，目标机器只消费同提交已验证的 Rust 产物。
 - 现行行为回归命令为 `python3 -m unittest discover -s tests -p 'test_*.py'`。实网故障演练与离线测试分开，离线测试使用隔离状态、回环服务或替身。
 
 ## 架构约束

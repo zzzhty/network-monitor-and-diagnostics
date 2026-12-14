@@ -351,8 +351,12 @@ cp "$CANDIDATE" "$2/release/nmd"
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertFalse(capture.exists(), args)
             result = _run([str(NMD), "version", "nope"], env=env)
-            self.assertEqual(result.returncode, 42, result.stderr)
-            self.assertEqual(capture.read_text(encoding="utf-8").strip(), "called")
+            if sys.platform == "linux":
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse(capture.exists())
+            else:
+                self.assertEqual(result.returncode, 42, result.stderr)
+                self.assertEqual(capture.read_text(encoding="utf-8").strip(), "called")
             real = _run([sys.executable, str(ROOT / "scripts/manager.py"), "version", "nope"])
             delegated = _run([str(NMD), "version", "nope"])
             self.assertEqual(delegated.returncode, real.returncode)

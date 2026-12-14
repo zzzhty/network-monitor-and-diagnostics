@@ -115,18 +115,22 @@ fn capabilities_does_not_need_python_on_path() {
 }
 
 #[test]
-fn missing_python_on_a_delegated_command_exits_127() {
+fn desktop_status_without_python() {
     let temp = Temp::new("no-python");
-    // `apply` is native on Linux. `status` still delegates on every platform,
-    // so a missing python3 is still exit 127.
+
     let output = Command::new(bin())
-        .args(["status"])
+        .args(["desktop", "status"])
         .env("PATH", temp.path())
         .env_remove("NMD_PYTHON")
         .env_remove("NMD_REQUIRE_SAFE_PYTHON")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(127), "{:?}", output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(if cfg!(target_os = "linux") { 1 } else { 127 }),
+        "{:?}",
+        output.stderr
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.starts_with("ERROR: "), "{stderr}");
     assert!(output.stdout.is_empty());
@@ -195,7 +199,7 @@ fn output_retrying_text_busy(command: &mut Command) -> std::process::Output {
 
 #[cfg(unix)]
 #[test]
-fn delegated_command_execs_the_python_trampoline() {
+fn foreign_platform_command_obeys_host_policy() {
     let temp = Temp::new("delegate");
     write_fake_python(temp.path());
     let capture = temp.path().join("argv");
@@ -207,6 +211,17 @@ fn delegated_command_execs_the_python_trampoline() {
         .env("NMD_TEST_CAPTURE", &capture)
         .env("NMD_TEST_PARENT", &parent);
     let output = output_retrying_text_busy(&mut command);
+    if cfg!(target_os = "linux") {
+        let help = command.get_args().next().unwrap() == "machine";
+        assert_eq!(
+            output.status.code(),
+            Some(if help { 0 } else { 2 }),
+            "{:?}",
+            output.stderr
+        );
+        assert!(!capture.exists());
+        return;
+    }
     assert_eq!(output.status.code(), Some(42), "{:?}", output.stderr);
     let args = split_args(&capture);
     assert_eq!(args[0], "-c");
@@ -228,7 +243,7 @@ fn delegated_command_execs_the_python_trampoline() {
 
 #[cfg(unix)]
 #[test]
-fn capabilities_with_extra_arguments_still_delegates() {
+fn capabilities_help_obeys_host_policy() {
     let temp = Temp::new("extra");
     write_fake_python(temp.path());
     let capture = temp.path().join("argv");
@@ -238,6 +253,17 @@ fn capabilities_with_extra_arguments_still_delegates() {
         .env("PATH", temp.path())
         .env("NMD_TEST_CAPTURE", &capture);
     let output = output_retrying_text_busy(&mut command);
+    if cfg!(target_os = "linux") {
+        let help = command.get_args().next().unwrap() == "machine";
+        assert_eq!(
+            output.status.code(),
+            Some(if help { 0 } else { 2 }),
+            "{:?}",
+            output.stderr
+        );
+        assert!(!capture.exists());
+        return;
+    }
     assert_eq!(output.status.code(), Some(42), "{:?}", output.stderr);
     let args = split_args(&capture);
     assert_eq!(&args[3..], ["machine", "capabilities", "--help"]);

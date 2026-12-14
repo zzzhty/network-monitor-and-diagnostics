@@ -1,8 +1,8 @@
-//! NMD desktop shell: a thin Tauri window over the local Python dashboard.
+//! NMD desktop shell: a thin Tauri window over the local NMD dashboard.
 //!
 //! The shell is a read-only consumer plus the lifecycle owner of the `nmd gui`
 //! child it started. All egress mutations stay on the loopback HTTP path owned
-//! by the Python backend; nothing here re-implements dashboard logic.
+//! by the dashboard backend; nothing here re-implements dashboard logic.
 
 mod child_start;
 mod http_probe;

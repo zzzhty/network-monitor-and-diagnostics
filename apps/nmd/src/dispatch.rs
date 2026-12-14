@@ -1,31 +1,26 @@
-//! Decide which commands this binary answers, and exec Python for the rest.
+//! Select the platform command handler.
 //!
-//! Native commands are exact argv only: `machine capabilities`, `version`,
-//! `help` / `--help` / `-h` / no args, `monitor status`, `monitor status --dry-run`,
-//! `monitor config-check --config FILE`, `machine status`, well-formed
-//! `monitor run` / `gui`, and on Linux the install-scope lifecycle
-//! (`apply`, `refresh`, `install`, `monitor install`, `update`, `adopt`,
-//! `bootstrap`). Anything else, including extra flags, stays on Python so
-//! argparse's error text is unchanged. Root still delegates every command
-//! except that Linux lifecycle, unless this process is the installed
-//! macOS daemon binary. `monitor run` and `gui` defer back here
-//! when argparse would. Unix delegation is the `python3 -c` trampoline.
+//! Linux handles monitor lifecycle, channel management and the network
+//! manager's local-setup invocation. All Linux commands and parse failures stay native. Root stays out of checkout binaries at the shell entry.
+//! The installed macOS daemon gates its own privileged actions.
 //! Windows delegation from `nmd.ps1` uses `NMD_PYTHON` when
 //! `NMD_REQUIRE_SAFE_PYTHON=1` and does not search `PATH`.
-//! Socket probes and the Python bridge use that same choice.
+//! The Python bridge uses that same choice. Socket probes run in Rust.
 
 use crate::capabilities::{capabilities_json, host_platform};
 use crate::checkout::{canonical, find_checkout};
 use crate::output::{current_euid, error_line, write_stdout};
 use std::ffi::{OsStr, OsString};
+#[cfg(not(target_os = "linux"))]
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "linux"))]
 use std::process::Command;
 
 /// The `python3 -c` program historically in the `nmd` shell wrapper.
 /// It realpaths the wrapper and re-execs `sys.executable`, so a trusted
 /// interpreter symlink is the process image `manager.py` sees.
-#[cfg_attr(all(not(unix), not(test)), allow(dead_code))]
+#[cfg(any(test, all(unix, not(target_os = "linux"))))]
 pub const PYTHON_TRAMPOLINE: &str = r#"import os, sys
 script = os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])), "scripts", "manager.py")
 os.execv(sys.executable, [sys.executable, script, *sys.argv[2:]])"#;
@@ -36,9 +31,21 @@ pub enum Route {
     Version,
     Help,
     MonitorStatus,
+    StatusAt(PathBuf),
+    MonitorHelp,
     MonitorDryRun,
     ConfigCheck(PathBuf),
     MachineStatus,
+    #[cfg(target_os = "linux")]
+    Source,
+    #[cfg(target_os = "linux")]
+    SourceBackend,
+    #[cfg(target_os = "linux")]
+    Tailscale,
+    #[cfg(target_os = "linux")]
+    Network,
+    #[cfg(target_os = "linux")]
+    MonitorAction,
     Service,
     Delegate,
     #[cfg(unix)]
@@ -78,6 +85,68 @@ pub fn route(args: &[OsString], euid: Option<u32>) -> Route {
     if euid == Some(0) {
         return Route::Delegate;
     }
+    #[cfg(target_os = "linux")]
+    if args.len() == 2 && args[0] == "--nmd-tailscale" {
+        return Route::Tailscale;
+    }
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|a| a == "--nmd-source-backend") {
+        return Route::SourceBackend;
+    }
+    #[cfg(target_os = "linux")]
+    if args.len() == 1
+        && matches_any(
+            &args[0],
+            &[
+                "status",
+                "check",
+                "verify",
+                "logs",
+                "diagnostics",
+                "start",
+                "stop",
+                "restart",
+                "enable",
+                "disable",
+                "setup",
+                "cutover",
+                "rollback",
+                "test-stop",
+                "mihomo-update",
+                "geo-update",
+            ],
+        )
+    {
+        return Route::Network;
+    }
+    #[cfg(target_os = "linux")]
+    if (args.len() == 1 && args[0] == "uninstall")
+        || (args.len() == 2
+            && args[0] == "monitor"
+            && matches_any(
+                &args[1],
+                &[
+                    "start",
+                    "stop",
+                    "restart",
+                    "enable",
+                    "disable",
+                    "logs",
+                    "service-status",
+                    "uninstall",
+                ],
+            ))
+    {
+        return Route::MonitorAction;
+    }
+    #[cfg(target_os = "linux")]
+    if args
+        .first()
+        .is_some_and(|a| a == "source" || a == "channel")
+        && !args.iter().any(|a| a == "-h" || a == "--help")
+    {
+        return Route::Source;
+    }
     if args.len() == 2 && args[0] == "machine" && args[1] == "capabilities" {
         return Route::Capabilities;
     }
@@ -86,6 +155,22 @@ pub fn route(args: &[OsString], euid: Option<u32>) -> Route {
     }
     if args.is_empty() || (args.len() == 1 && matches_any(&args[0], &["help", "--help", "-h"])) {
         return Route::Help;
+    }
+    if args.len() == 2 && args[0] == "monitor" && matches_any(&args[1], &["--help", "-h"]) {
+        return Route::MonitorHelp;
+    }
+    if args.len() >= 3 && matches_any(&args[0], &["monitor", "machine"]) && args[1] == "status" {
+        let path = match &args[2..] {
+            [key, value] if key == "--state-dir" => bare_config_path(value),
+            [arg] => arg
+                .to_str()
+                .and_then(|s| s.strip_prefix("--state-dir="))
+                .and_then(|s| bare_config_path(OsStr::new(s))),
+            _ => None,
+        };
+        if let Some(path) = path {
+            return Route::StatusAt(path);
+        }
     }
     if args.len() == 2 && args[0] == "monitor" && args[1] == "status" {
         return Route::MonitorStatus;
@@ -147,10 +232,27 @@ pub fn execute(args: &[OsString]) -> i32 {
     if let Some(code) = crate::macos::try_execute(args) {
         return code;
     }
-    match route(args, current_euid()) {
+    #[cfg(target_os = "linux")]
+    let admin = crate::linux::admin_binary();
+    #[cfg(target_os = "linux")]
+    if admin {
+        if let [op, checkout, rest @ ..] = args {
+            if op == "--nmd-source-backend" && Path::new(checkout).is_absolute() {
+                return crate::egress::deployment::run(Path::new(checkout), rest);
+            }
+        }
+    }
+    let uid = current_euid();
+    #[cfg(target_os = "linux")]
+    let uid = if admin { None } else { uid };
+    match route(args, uid) {
         Route::Capabilities => write_stdout(&capabilities_json(host_platform())),
         Route::Version => with_checkout(crate::managed::version_at),
         Route::Help => with_checkout(crate::helptext::help_at),
+        Route::MonitorHelp => write_stdout(crate::helptext::MONITOR_HELP),
+        Route::StatusAt(path) => {
+            with_checkout(|root| crate::diagnostics::status_at(root, Some(path)))
+        }
         Route::MonitorStatus => with_checkout(crate::diagnostics::status),
         Route::MachineStatus => with_checkout(crate::diagnostics::status),
         Route::MonitorDryRun => crate::snapshot::dry_run(),
@@ -158,6 +260,28 @@ pub fn execute(args: &[OsString]) -> i32 {
             with_checkout(|root| crate::diagnostics::config_check(root, &path))
         }
         Route::Service => service_or_delegate(args),
+        #[cfg(target_os = "linux")]
+        Route::Tailscale => crate::tailscale::run(args[1].to_str().unwrap_or("")),
+        #[cfg(target_os = "linux")]
+        Route::SourceBackend => {
+            with_checkout(|root| crate::egress::deployment::run(root, &args[1..]))
+        }
+        #[cfg(target_os = "linux")]
+        Route::Network => with_checkout(|root| {
+            crate::lifecycle::network_cli(root, args[0].to_str().expect("known network command"))
+        }),
+        #[cfg(target_os = "linux")]
+        Route::MonitorAction => with_checkout(|root| {
+            crate::lifecycle::monitor_cli(
+                root,
+                args.last()
+                    .and_then(|a| a.to_str())
+                    .expect("known monitor action"),
+                args.len() == 1,
+            )
+        }),
+        #[cfg(target_os = "linux")]
+        Route::Source => with_checkout(|root| crate::egress::cli::run(root, &args[1..])),
         Route::Delegate => delegate(args),
         #[cfg(unix)]
         Route::Apply | Route::Refresh => with_checkout(crate::lifecycle::apply_cli),
@@ -182,6 +306,12 @@ pub fn execute(args: &[OsString]) -> i32 {
             manager_only,
             no_path,
         } => with_checkout(|root| {
+            #[cfg(target_os = "linux")]
+            let root = if crate::linux::admin_binary() {
+                Path::new("/usr/local/libexec")
+            } else {
+                root
+            };
             crate::lifecycle::bootstrap_cli(
                 root,
                 &crate::lifecycle::BootstrapOptions {
@@ -200,10 +330,10 @@ pub fn execute(args: &[OsString]) -> i32 {
 fn service_or_delegate(args: &[OsString]) -> i32 {
     let executable = match std::env::current_exe() {
         Ok(path) => path,
-        Err(_) => return error_line("无法定位 nmd 二进制，不能把命令交给 Python。"),
+        Err(_) => return error_line("无法定位 nmd 二进制，无法执行命令。"),
     };
     let Some(checkout) = find_checkout(&executable) else {
-        return error_line("找不到这份检出，不能把命令交给 Python。");
+        return error_line("找不到这份检出，无法执行命令。");
     };
     match crate::service::run(&canonical(&checkout), args) {
         crate::service::ServiceResult::Exit(code) => code,
@@ -212,32 +342,42 @@ fn service_or_delegate(args: &[OsString]) -> i32 {
 }
 
 fn with_checkout(body: impl FnOnce(&Path) -> i32) -> i32 {
+    #[cfg(target_os = "linux")]
+    if crate::linux::admin_binary() {
+        return body(Path::new("/opt/nmd"));
+    }
     let executable = match std::env::current_exe() {
         Ok(path) => path,
-        Err(_) => return error_line("无法定位 nmd 二进制，不能把命令交给 Python。"),
+        Err(_) => return error_line("无法定位 nmd 二进制，无法执行命令。"),
     };
     let Some(checkout) = find_checkout(&executable) else {
-        return error_line("找不到这份检出，不能把命令交给 Python。");
+        return error_line("找不到这份检出，无法执行命令。");
     };
     body(&canonical(&checkout))
 }
 
+#[cfg(target_os = "linux")]
+fn delegate(args: &[OsString]) -> i32 {
+    with_checkout(|root| crate::linux::other(root, args))
+}
+
+#[cfg(not(target_os = "linux"))]
 fn delegate(args: &[OsString]) -> i32 {
     let executable = match std::env::current_exe() {
         Ok(path) => path,
         Err(_) => {
-            eprintln!("ERROR: 无法定位 nmd 二进制，不能把命令交给 Python。");
+            eprintln!("ERROR: 无法定位 nmd 二进制，无法执行命令。");
             return 1;
         }
     };
     let Some(checkout) = find_checkout(&executable) else {
-        eprintln!("ERROR: 找不到这份检出，不能把命令交给 Python。");
+        eprintln!("ERROR: 找不到这份检出，无法执行命令。");
         return 1;
     };
     exec_python(&checkout.join("nmd"), args)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn python_command(entry: &Path, args: &[OsString]) -> Command {
     let mut command = Command::new("python3");
     command.arg("-c").arg(PYTHON_TRAMPOLINE).arg(entry);
@@ -245,6 +385,7 @@ fn python_command(entry: &Path, args: &[OsString]) -> Command {
     command
 }
 
+#[cfg(not(target_os = "linux"))]
 fn python_launch_error(label: &str, error: &io::Error) -> i32 {
     eprintln!("ERROR: 无法执行 {label} ({error})。");
     if error.kind() == io::ErrorKind::NotFound {
@@ -254,7 +395,7 @@ fn python_launch_error(label: &str, error: &io::Error) -> i32 {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn exec_python(entry: &Path, args: &[OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
     let error = python_command(entry, args).exec();
@@ -270,7 +411,7 @@ fn exec_python(entry: &Path, args: &[OsString]) -> i32 {
     // `nmd.ps1` sets NMD_REQUIRE_SAFE_PYTHON so this path does not search
     // PATH for an interpreter Smart App Control would block.
     let Some(root) = entry.parent() else {
-        eprintln!("ERROR: 找不到这份检出，不能把命令交给 Python。");
+        eprintln!("ERROR: 找不到这份检出，无法执行命令。");
         return 1;
     };
     let require_safe =
@@ -279,7 +420,7 @@ fn exec_python(entry: &Path, args: &[OsString]) -> i32 {
     let program = match choose_windows_python(configured.as_deref(), require_safe) {
         WindowsPython::Program(program) => program,
         WindowsPython::Missing => {
-            eprintln!("ERROR: 没有可用的 Python 3.9+，不能把命令交给 Python。");
+            eprintln!("ERROR: 没有可用的 Python 3.9+，无法执行命令。");
             return 127;
         }
         WindowsPython::Blocked => {
@@ -777,6 +918,42 @@ mod tests {
     }
 
     #[test]
+    fn explicit_history_is_native_but_does_not_skip_the_root_gate() {
+        for command in ["monitor", "machine"] {
+            for args in [
+                owned(&[command, "status", "--state-dir", "/tmp/nmd-state"]),
+                owned(&[command, "status", "--state-dir=/tmp/nmd-state"]),
+            ] {
+                assert_eq!(
+                    route(&args, Some(1000)),
+                    Route::StatusAt("/tmp/nmd-state".into())
+                );
+                assert_eq!(route(&args, Some(0)), Route::Delegate);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_actions_keep_the_unit_and_top_level_commands_separate() {
+        for command in ["start", "stop", "restart", "enable", "disable", "logs"] {
+            assert_eq!(route(&owned(&[command]), Some(1000)), Route::Network);
+            assert_eq!(
+                route(&owned(&["monitor", command]), Some(1000)),
+                Route::MonitorAction
+            );
+            assert_eq!(
+                route(&owned(&["monitor", command]), Some(0)),
+                Route::Delegate
+            );
+        }
+        assert_eq!(
+            route(&owned(&["uninstall"]), Some(1000)),
+            Route::MonitorAction
+        );
+    }
+
+    #[test]
     fn root_and_every_other_command_delegate() {
         let delegated: &[&[&str]] = &[
             &["macos", "takeover"],
@@ -784,8 +961,8 @@ mod tests {
             &["macos", "accept"],
             &["macos", "daemon", "start"],
             &["macos", "daemon", "install"],
+            #[cfg(not(target_os = "linux"))]
             &["start"],
-            &["machine", "status", "--state-dir", "/tmp/nmd-state"],
             &["machine", "status", "--help"],
             &["machine", "status", "--dry-run"],
             &["machine", "capabilities", "--state-dir", "/tmp"],
@@ -794,7 +971,6 @@ mod tests {
             &["version", "extra"],
             &["help", "extra"],
             &["--help", "version"],
-            &["monitor", "status", "--state-dir", "/tmp/nmd-state"],
             &["monitor", "status", "--help"],
             &["monitor", "status", "--dry-run", "--help"],
             &["monitor", "status", "--bogus"],
@@ -805,7 +981,9 @@ mod tests {
             &["apply", "now"],
             &["refresh", "--check"],
             &["install", "extra"],
+            #[cfg(not(target_os = "linux"))]
             &["uninstall"],
+            #[cfg(not(target_os = "linux"))]
             &["monitor", "start"],
             &["update", "--help"],
             &["update", "--bogus"],

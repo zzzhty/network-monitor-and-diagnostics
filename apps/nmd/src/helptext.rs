@@ -2,8 +2,7 @@
 //!
 //! Linux prints the lifecycle preface, then runs `bash local-setup.sh help`
 //! with both streams inherited. macOS and Windows print fixed text. An empty
-//! argv is help. Extra words stay on Python so argparse and the manager keep
-//! their existing exit codes.
+//! argv is help. Linux subcommand usage and errors live in linux/.
 
 use crate::capabilities::host_platform;
 use crate::output::{command_failed, display_path, spawn_error, write_stdout, Channel};
@@ -51,6 +50,18 @@ fn linux_help(root: &Path) -> i32 {
         Err(err) => spawn_error("bash", &err, Channel::Version).render(),
     }
 }
+
+pub const MONITOR_HELP: &str = "usage: nmd monitor [-h] {run,status,config-check} ...
+
+positional arguments:
+  {run,status,config-check}
+    run                 foreground collector; stop with Ctrl-C
+    status              read recorded state without starting probes
+    config-check        validate configuration without sending probes
+
+options:
+  -h, --help            show this help message and exit
+";
 
 #[cfg(test)]
 mod tests {

@@ -34,7 +34,7 @@ mod power;
 #[cfg(unix)]
 mod preflight_snapshot;
 #[cfg(unix)]
-mod prepare;
+pub(crate) mod prepare;
 #[cfg(unix)]
 mod profile;
 #[cfg(unix)]
@@ -44,7 +44,7 @@ mod routes;
 #[cfg(unix)]
 mod session;
 #[cfg(unix)]
-mod trust;
+pub(crate) mod trust;
 #[cfg(unix)]
 mod watch;
 #[cfg(unix)]
