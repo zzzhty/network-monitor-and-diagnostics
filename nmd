@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Linux requires a matching Rust artifact in the native layout. Other
-# platforms and historical layouts retain the compatibility trampoline.
+# Current checkouts require a matching Rust artifact. Independent recovery
+# remains available even when that artifact is damaged.
 # Never execute a checkout binary as root.
 # BSD readlink has no portable -f. Preserve stdin and arguments as separate values.
 
@@ -20,7 +20,7 @@ nmd_resolve_dir() {
     if ! dir=$(cd -P "$(dirname "$source")" && pwd); then
       return 1
     fi
-    if ! source=$(readlink "$source"); then
+    if ! source=$(/usr/bin/readlink "$source"); then
       return 1
     fi
     case $source in
@@ -163,7 +163,6 @@ nmd_main() {
   choice=
   if [ -n "$root" ] && [ -n "$uid" ] && [ "$uid" != "0" ]; then
     revision=$(nmd_checkout_revision "$root" || true)
-    # A source export without Git keeps the historical fallback.
     choice=$(nmd_choose_front_door "$root" "$uid" "$revision")
   fi
   uid=$(/usr/bin/id -u 2>/dev/null || true)
@@ -173,30 +172,37 @@ nmd_main() {
     fi
     exec "$choice" "$@"
   fi
-  if [[ $OSTYPE == linux* && ( -f "$root/apps/nmd/Cargo.toml" || -f "$root/scripts/nmd-admin.sh" ) ]]; then
-    if [[ $uid == 0 && $root == /opt/nmd ]] && nmd_trusted_system_checkout; then
-      source /opt/nmd/scripts/nmd-admin.sh
-      if choice=$(nmd_admin_binary); then
-        umask go-w
-        exec "$choice" "$@"
-      fi
-      echo 'NMD: 需要管理员部署 /usr/local/libexec/nmd。' >&2
-      return 1
-    fi
-    echo 'NMD: 未找到安全且与 Git HEAD 匹配的 Rust 入口。普通用户请运行 ./scripts/build-nmd.sh。' >&2
+  if [[ -z $root || -z $uid ]]; then
+    echo 'NMD: 无法确认检出目录或运行身份，未启动。' >&2
     return 1
   fi
-  if [ -n "$root" ] && [ -n "$uid" ] && [ "$uid" != "0" ]; then
-    if [ -n "$(nmd_choose_front_door "$root" "$uid")" ]; then
-      if [ -z "$revision" ]; then
-        printf '%s\n' 'NMD: 无法读取 Git HEAD，回退到 Python。请检查检出目录的属主和读取权限。' >&2
-      else
-        printf '%s\n' 'NMD: Rust 构建产物与当前检出版本不匹配；回退到 Python。请重新构建 Rust。' >&2
-      fi
-    elif [[ $OSTYPE == linux* ]] && [[ -f "$root/apps/nmd/target/release/nmd" || -f "$root/apps/nmd/target/debug/nmd" ]]; then
-      printf '%s\n' 'NMD: Rust 产物的类型或权限不安全，回退到 Python。请在该检出中运行 ./scripts/build-nmd.sh 重新构建。' >&2
-    fi
+  if [[ $OSTYPE == darwin* && ${1-} == macos ]]; then
+    case ${2-} in
+      rollback|rollback-sentinel|rollback-watch|takeover|accept)
+        nmd_legacy_entry "$entry" "$@" ;;
+    esac
   fi
+  if [[ $OSTYPE == linux* && $uid == 0 && $root == /opt/nmd ]] && nmd_trusted_system_checkout; then
+    source /opt/nmd/scripts/nmd-admin.sh
+    if choice=$(nmd_admin_binary); then
+      umask go-w
+      exec "$choice" "$@"
+    fi
+    echo 'NMD: 需要管理员部署 /usr/local/libexec/nmd。' >&2
+    return 1
+  fi
+  # A pre-Rust installation can still run its own migration command.
+  if [[ $uid != 0 && ! -e "$root/apps/nmd" && ! -e "$root/scripts/nmd-admin.sh" && -f "$root/scripts/manager.py" ]]; then
+    nmd_legacy_entry "$entry" "$@"
+  fi
+  echo 'NMD: 未找到安全且与 Git HEAD 匹配的 Rust 入口。请以普通用户运行 ./scripts/build-nmd.sh 重新构建 Rust。' >&2
+  return 1
+}
+
+# Preserve sys.executable for the trusted sudo re-entry in the recovery tool.
+nmd_legacy_entry() {
+  local entry=$1
+  shift
   exec python3 -c 'import os, sys
 script = os.path.join(os.path.dirname(os.path.realpath(sys.argv[1])), "scripts", "manager.py")
 os.execv(sys.executable, [sys.executable, script, *sys.argv[2:]])' "$entry" "$@"

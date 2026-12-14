@@ -13,7 +13,7 @@ Linux 可显式添加 Tailnet SOCKS5、普通路径 SOCKS5 或订阅通道。通
 
 ## macOS 实验性只读诊断
 
-Bash 入口优先使用匹配当前提交的 Rust 产物。用 `cargo build --locked --manifest-path apps/nmd/Cargo.toml` 构建后，采集、快照和浏览器面板可独立运行。普通用户也可直接运行 Rust 版 `onboard`、`macos preflight` 和 `macos geodata ensure`。管理安装中的桌面壳管理命令和 `nmd update --check` 也已迁到 Rust。从[已校验的 macOS 发布版](docs/macos.md#1-管理安装)可直接安装个人管理器和更新指定检出。常驻守护管理和重载已接入 Rust。发布构建、旧版兼容和前台实验恢复工具仍需 Python 3.9+，详见 [macOS 迁移进度](docs/rust-single-binary.md#阶段-12-macos-执行顺序)。下面仅查看合成数据，采集和实验性接管都需要另行启动。可选的用户级桌面壳安装为 `~/Applications/NMD.app`。
+普通命令要求匹配当前提交的 Rust 产物。缺失、错版或权限不安全时，入口会提示重新构建。用 `cargo build --locked --manifest-path apps/nmd/Cargo.toml` 构建后，采集、快照和浏览器面板可独立运行。普通用户也可直接运行 Rust 版 `onboard`、`macos preflight` 和 `macos geodata ensure`。管理安装中的桌面壳管理命令和 `nmd update --check` 也已迁到 Rust。从[已校验的 macOS 发布版](docs/macos.md#1-管理安装)可直接安装个人管理器和更新指定检出。常驻守护管理和重载已接入 Rust。发布构建、历史布局、前台实验和独立恢复工具仍需 Python 3.9+，详见 [macOS 迁移进度](docs/rust-single-binary.md#阶段-12-macos-执行顺序)。下面仅查看合成数据，采集和实验性接管都需要另行启动。可选的用户级桌面壳安装为 `~/Applications/NMD.app`。
 
 ```bash
 cd ~/Projects/network-monitor-and-diagnostics
@@ -248,15 +248,16 @@ HTTPS SOCKS5 就绪检查最多 10 次，每次总超时 5 秒（间隔 1 秒）
 
 ```bash
 python3 scripts/check_architecture.py
-./scripts/build-nmd.sh           # Linux，先构建 CLI
+./scripts/build-nmd.sh           # Linux 或 macOS，先构建 CLI
+(cd apps/nmd && cargo test --locked && cargo test --locked --examples)
 ./tests/linux-release.sh         # 在干净的 Linux 发布检出中执行
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 (for script in install.sh fetch-assets.sh nmd local-setup.sh vps-setup.sh; do bash -n "$script" || exit; done)
 ```
 
 测试覆盖首次部署 DNS/就绪/enable/verify 失败后的重试、主动停机保留、可选诊断、
-VPS 校验失败不激活、探测失败恢复以及已运行服务重启。不自动运行 `tests/live_proxy_failure.py`，
-该脚本属于实际网络故障演练，需要单独授权和可恢复的真实主机环境。
+VPS 校验失败不激活、探测失败恢复以及已运行服务重启。[Rust 实网故障演练](apps/nmd/examples/live_proxy_failure.rs)单独运行，
+按[运维手册](runbook.md)操作前，需要单独授权和可恢复的真实主机环境。
 
 ## 诊断与 GUI
 

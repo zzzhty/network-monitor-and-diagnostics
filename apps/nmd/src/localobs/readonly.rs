@@ -302,3 +302,24 @@ fn vps(host: &dyn Host, target: Option<SocketAddr>) -> Json {
     }
     result
 }
+
+#[cfg(test)]
+#[test]
+fn collector_stdout_noise_stays_out_of_the_json() {
+    // The observer captures a command and its descendants through one pipe.
+    // A protocol consumer must never see unparsed command output.
+    let argv = [
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "echo PRIVATE_PARENT; /bin/sh -c 'echo PRIVATE_CHILD'".to_owned(),
+    ];
+    let (code, stdout) =
+        crate::macos::bounded_output(&argv, Duration::from_secs(3), 65536).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "PRIVATE_PARENT\nPRIVATE_CHILD");
+    let report = summary(Ok(stdout));
+    assert_eq!(field(&report, "reason"), Some("invalid_json"));
+    let json = crate::jsonutil::dumps(&report, None).unwrap();
+    assert!(!json.contains("PRIVATE_"));
+    assert!(parse_json(&json, false).is_ok());
+}

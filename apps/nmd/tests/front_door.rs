@@ -259,7 +259,7 @@ fn capabilities_help_obeys_host_policy() {
         .env("PATH", temp.path())
         .env("NMD_TEST_CAPTURE", &capture);
     let output = output_retrying_text_busy(&mut command);
-    if cfg!(target_os = "linux") {
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         let help = command.get_args().next().unwrap() == "machine";
         assert_eq!(
             output.status.code(),
@@ -432,4 +432,40 @@ fn macos_preparation_without_python_reuses_aliases_and_preserves_disabled_dns() 
     assert_eq!(result["preflight_geodata"], "pass");
     let loaded: serde_json::Value = serde_json::from_slice(&fs::read(cfg).unwrap()).unwrap();
     assert_eq!(loaded, config);
+}
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_rejects_unsafe_or_invalid_operations_without_delegating() {
+    let temp = Temp::new("native-gate");
+    write_fake_python(temp.path());
+    let capture = temp.path().join("argv");
+    for (args, expected, reason) in [
+        (&["macos"][..], 0, "nmd macos 子命令"),
+        (&["macos", "daemon", "--help"], 0, "takeover-start"),
+        (&["macos", "status"], 2, "nmd macos daemon status"),
+        (&["macos", "takeover-typo"], 2, "nmd macos 子命令"),
+        (&["daemon"], 1, "没有顶层 daemon"),
+        (&["restart"], 1, "stop 失败不 start"),
+        (&["monitor", "install"], 1, "仅支持 Linux"),
+        (&["gui", "--port", "oops"], 2, "invalid int value"),
+        (&["update", "--bad"], 2, "usage: nmd update"),
+        (&["bootstrap", "--manager-only"], 1, "build-nmd.sh"),
+        (&["update", "--home", "/unavailable"], 1, "build-nmd.sh"),
+    ] {
+        let out = Command::new(bin())
+            .args(args)
+            .env("HOME", temp.path())
+            .env("PATH", temp.path())
+            .env("NMD_TEST_CAPTURE", &capture)
+            .output()
+            .unwrap();
+        assert!(!capture.exists(), "{args:?} invoked an interpreter");
+        let text = String::from_utf8_lossy(if expected == 0 {
+            &out.stdout
+        } else {
+            &out.stderr
+        });
+        assert_eq!(out.status.code(), Some(expected), "{args:?} {text}");
+        assert!(text.contains(reason), "{args:?} {text}");
+    }
 }

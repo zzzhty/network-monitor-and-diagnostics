@@ -44,6 +44,14 @@ def _linux_source_cli(test):
             "Linux-only: macOS rejects nmd source and egress POST returns 405 read_only")
 
 
+# The Linux renderer pins directories through /proc/self/fd. Keep the
+# cross-platform reference renderer confined to the synthetic test environment.
+REFERENCE_RENDERER = "" if sys.platform == "linux" else (
+    'source_backend() ( exec ' + shlex.quote(sys.executable) +
+    ' "$SETUP_DIR/scripts/egress_sources.py" "$@" --sources-dir "$NMD_SOURCES_DIR"; )'
+)
+
+
 class SourceFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -511,6 +519,7 @@ class ControllerTests(LocalControllerFixture):
         calls_path = shlex.quote(str(calls))
         script = f'''
 source {shlex.quote(str(ROOT / 'local-setup.sh'))}
+{REFERENCE_RENDERER}
 systemctl() {{ return 0; }}
 tailscale_checks() {{ :; }}
 sleep() {{ :; }}
@@ -1133,6 +1142,7 @@ check_installed
         events = self.base / "events"
         script = f'''
 source {shlex.quote(str(ROOT / 'local-setup.sh'))}
+{REFERENCE_RENDERER}
 SETUP_DIR={shlex.quote(str(source))}
 MIHOMO={shlex.quote(str(core))}
 CONFIG_DIR={shlex.quote(str(config))}

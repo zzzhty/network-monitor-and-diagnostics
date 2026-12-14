@@ -119,9 +119,11 @@ nmd desktop uninstall          # 预检通过后移除整个 NMD.app 与自启 p
   和已归属的登录项里的程序路径。登录项按 plist 解析：家目录里的 `&`、`<`、`>` 和引号写在 XML 转义里，替换仍对准解析后的路径。只改等于旧程序路径的那一项参数，其他键保持原样，也不会因此新建登录项或把 `RunAtLoad` 打开。默认大小写不敏感的 APFS 上，`nmd.app` 和 `NMD.app` 是同一个 inode，
   不能用「`NMD.app` 已存在」判断已经改好，也不会把旧路径当成另一个应用删除。目录里凭据没有跟踪的文件留在原地。
   若目标名字已经是另一个 inode，安装停止，两份目录都不删
-- 图标：`icons/` 下的整套图标（`icon-1024.png` 源、`icon.icns` 32–1024px、
-  `icon.png` 32px、`icon.ico`）由 `scripts/build_icons.py` 从 1024px 源图
-  确定性生成（需要 Pillow，仅开发用）；重设计时用新源图重跑并整套提交
+- 重设计图标时，在仓库根目录执行 `cargo run --locked --manifest-path apps/nmd/Cargo.toml --example build_icons -- MASTER.png`。
+  [Rust 工具](../apps/nmd/examples/build_icons.rs)从近黑背景的 1024×1024 原图裁出图块，加圆角后写入
+  `apps/desktop/src-tauri/icons/` 下的 `icon-1024.png`、`icon.icns`（32–1024px）、
+  `icon.png`（32px）、`icon.ico`（16–256px）及 `web/logo.png`（96px）。检查后整套提交。
+  `cargo test --locked --manifest-path apps/nmd/Cargo.toml --example build_icons` 只用合成样本，不改图标。
 - 壳查找 CLI 的顺序不变（同目录 → PATH → `~/.local/bin/nmd`）；macOS 管理安装的
   默认 `binDir` 仍为 `~/.local/bin`
 

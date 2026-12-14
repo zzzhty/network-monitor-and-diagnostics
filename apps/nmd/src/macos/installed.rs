@@ -1296,9 +1296,8 @@ mod tests {
     #[test]
     fn a_large_stdout_is_read_while_the_child_is_still_running() {
         let (code, text) = bounded(&[
-            "/usr/bin/python3".into(),
-            "-c".into(),
-            "import sys; sys.stdout.write('a'*200000)".into(),
+            "/usr/bin/awk".into(),
+            "BEGIN { for (i=0;i<200000;i++) printf \"a\" }".into(),
         ])
         .unwrap();
         assert_eq!(code, 0);
@@ -1308,10 +1307,10 @@ mod tests {
     #[test]
     fn bounded_child_times_out_if_a_descendant_retains_stdout() {
         let before = Instant::now();
-        let result = bounded_until(&[
-            "/usr/bin/python3".into(), "-c".into(),
-            "import subprocess,sys; subprocess.Popen([sys.executable,'-c','import time;time.sleep(4)'])".into()
-        ], Duration::from_millis(500));
+        let result = bounded_until(
+            &["/bin/sh".into(), "-c".into(), "/bin/sleep 4 &".into()],
+            Duration::from_millis(500),
+        );
         assert_eq!(result.unwrap_err().code, "timeout");
         assert!(before.elapsed() < Duration::from_secs(3));
     }

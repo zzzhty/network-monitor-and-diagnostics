@@ -26,7 +26,7 @@ class ShimPolicyTests(unittest.TestCase):
 
     def assert_non_root(self):
         if hasattr(os, "geteuid") and os.geteuid() == 0:
-            self.skipTest("root keeps the Python trampoline")
+            self.skipTest("checkout binaries are unprivileged")
 
     def choose(self, root, uid):
         result = _bash(
@@ -77,7 +77,7 @@ class ShimPolicyTests(unittest.TestCase):
             binary.chmod(0o755)
             self.assertEqual(self.may_exec(root, "1000", binary), "yes")
 
-    def test_root_and_unknown_uid_stay_on_python(self):
+    def test_root_and_unknown_uid_cannot_choose_a_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             binary = _executable(root / "apps/nmd/target/release/nmd")
@@ -158,7 +158,7 @@ class ShimPolicyTests(unittest.TestCase):
             observed = Path(pwd_path.read_text(encoding="utf-8").strip()).resolve()
             self.assertEqual(observed, base.resolve())
 
-    def test_group_writable_binary_falls_back_to_python_trampoline(self):
+    def test_unsafe_binary_never_launches_normal_commands_and_recovery_keeps_argv(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             script = base / "nmd"
@@ -171,18 +171,24 @@ class ShimPolicyTests(unittest.TestCase):
             env = os.environ.copy()
             env["PATH"] = str(python.parent) + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
             env["NMD_TEST_CAPTURE"] = str(capture)
-            result = _run([str(script), "macos", "rollback"], env=env, cwd=base)
-            self.assertEqual(result.returncode, 9, result.stderr)
-            if sys.platform.startswith("linux") and os.geteuid() != 0:
-                self.assertIn("scripts/build-nmd.sh", result.stderr)
-                self.assertEqual(stat.S_IMODE(binary.stat().st_mode), 0o777)
-            parts = _fields(capture)
-            self.assertEqual(parts[0], "-c")
-            self.assertIn("os.execv(sys.executable", parts[1])
-            self.assertIn('scripts", "manager.py"', parts[1])
-            self.assertTrue(parts[2].endswith("/nmd"))
-            self.assertEqual(parts[3:], ["macos", "rollback"])
-            self.assertTrue(binary.exists())
+            result = _run([str(script), "status"], env=env, cwd=base)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertFalse(capture.exists())
+            self.assertIn("scripts/build-nmd.sh", result.stderr)
+            self.assertEqual(stat.S_IMODE(binary.stat().st_mode), 0o777)
+            args = ["macos", "rollback", "--state-dir", "space and $literal"]
+            result = _run([str(script), *args], env=env, cwd=base)
+            if sys.platform == "darwin":
+                self.assertEqual(result.returncode, 9, result.stderr)
+                parts = _fields(capture)
+                self.assertEqual(parts[0], "-c")
+                self.assertIn("os.execv(sys.executable", parts[1])
+                self.assertIn('scripts", "manager.py"', parts[1])
+                self.assertEqual(Path(parts[2]).resolve(), script.resolve())
+                self.assertEqual(parts[3:], args)
+            else:
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse(capture.exists())
 
     def test_path_id_cannot_hide_a_non_root_caller(self):
         self.assert_non_root()
@@ -221,7 +227,7 @@ class ShimPolicyTests(unittest.TestCase):
             shim = _write(root / "bin/python3", "#!/bin/sh\nexit 47\n")
             env = dict(os.environ, PATH=str(shim.parent) + os.pathsep + os.environ["PATH"])
             result = _run([str(entry), "machine", "capabilities"], env=env)
-            self.assertEqual(result.returncode, 47, result.stderr)
+            self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn("重新构建 Rust", result.stderr)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux checkout build")
@@ -292,7 +298,7 @@ cp "$CANDIDATE" "$2/release/nmd"
 
     def test_built_front_door_answers_capabilities_without_python(self):
         if hasattr(os, "geteuid") and os.geteuid() == 0:
-            self.skipTest("root keeps the Python trampoline")
+            self.skipTest("checkout binaries are unprivileged")
         binary = ROOT / "apps/nmd/target/debug/nmd"
         release = ROOT / "apps/nmd/target/release/nmd"
         if not binary.is_file() or binary.is_symlink():
@@ -322,7 +328,7 @@ cp "$CANDIDATE" "$2/release/nmd"
 
     def test_built_front_door_answers_readonly_commands_without_python(self):
         if hasattr(os, "geteuid") and os.geteuid() == 0:
-            self.skipTest("root keeps the Python trampoline")
+            self.skipTest("checkout binaries are unprivileged")
         binary = ROOT / "apps/nmd/target/debug/nmd"
         release = ROOT / "apps/nmd/target/release/nmd"
         if not binary.is_file() or binary.is_symlink():
@@ -351,7 +357,7 @@ cp "$CANDIDATE" "$2/release/nmd"
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertFalse(capture.exists(), args)
             result = _run([str(NMD), "version", "nope"], env=env)
-            if sys.platform == "linux":
+            if sys.platform in ("linux","darwin"):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertFalse(capture.exists())
             else:
@@ -452,7 +458,7 @@ class ShimSyntaxTests(unittest.TestCase):
         self.assertGreaterEqual(text.count("/usr/bin/id -u"), 2)
         self.assertIn("nmd_may_exec_checkout_binary", text)
         self.assertLess(text.index("nmd_may_exec_checkout_binary \"$root\""), text.index('exec "$choice"'))
-        self.assertLess(text.index('exec "$choice"'), text.index("python3 -c"))
+        self.assertLess(text.index('exec "$choice"'), text.index("exec python3"))
         self.assertIn("os.execv(sys.executable", text)
         for relative in (
             "apps/nmd/target/release/nmd",

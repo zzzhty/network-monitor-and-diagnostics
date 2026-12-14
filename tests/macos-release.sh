@@ -42,6 +42,9 @@ expect_error() {
 expect_error 'macOS 仅支持个人范围' ./install.sh "${options[@]}"
 expect_error 'macOS 仅支持个人范围' ./install.sh --system --manager-only "${options[@]}"
 [[ ! -e $root && ! -e $cli ]]
+unset NMD_MACOS_BINARY
+expect_error NMD_MACOS_BINARY /bin/bash -s -- --manager-only "${options[@]}" < install.sh
+[[ ! -e $root && ! -e $cli ]]
 NMD_MACOS_BINARY="$PWD/apps/nmd/target/release/nmd" /bin/bash -s -- --manager-only --no-path --home "$HOME/stream" --bin-dir "$HOME/stream-bin" < install.sh
 [[ $("$HOME/stream-bin/nmd" version --build) == "NMD_BUILD_REVISION=$revision;" ]]
 umask 0002
@@ -66,7 +69,13 @@ git -C "$root" config --unset nmd.daemonReceipt
 "$cli" refresh
 # A linked destination must never be used as the publication target.
 mv "$release" "$tmp/previous"
+expect_error 'build-nmd.sh' "$cli" version
+printf 'stale entry\n' > "$release"
+chmod 700 "$release"
+expect_error 'build-nmd.sh' "$cli" version
+unlink "$release"
 ln -s "$tmp/previous" "$release"
+expect_error 'build-nmd.sh' "$cli" version
 expect_error '拒绝覆盖' ./nmd update --home "$root"
 [[ -L $release && -x $tmp/previous ]]
 unlink "$release"

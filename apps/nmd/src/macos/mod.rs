@@ -6,6 +6,8 @@
 
 mod allow;
 #[cfg(target_os = "macos")]
+pub(crate) mod arguments;
+#[cfg(target_os = "macos")]
 pub(crate) mod cli;
 #[cfg(target_os = "macos")]
 mod control;

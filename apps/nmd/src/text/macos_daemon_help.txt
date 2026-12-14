@@ -1,8 +1,6 @@
 usage: nmd macos daemon install|uninstall|start|stop|restart|status|takeover-start [--rollback-after DURATION]|takeover-stop
        nmd macos daemon init --inputs INPUTS.json [--mihomo PATH]
        nmd macos daemon on-boot [on|off|status]
-       sudo python3 scripts/nmd_daemon.py supervise --config daemon.json --state-dir DIR
-       python3 scripts/nmd_daemon.py run-user --config daemon.json
 
 init writes a private daemon.json from a tailnet inputs file. on_boot is
 JSON false. It does not install, load, or start launchd, and it does not

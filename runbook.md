@@ -328,10 +328,10 @@ python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 ```bash
 bash local-setup.sh check
-python3 tests/live_proxy_failure.py
+cargo run --locked --manifest-path apps/nmd/Cargo.toml --example live_proxy_failure
 ```
 
-最后一项启动临时 mihomo 实例，关闭 TUN、更换端口，模拟一个无法连接的 VPS。
+最后一项在 Linux 上需要 Rust 工具链、ip、dig、timeout、curl 和 /usr/bin/mihomo。可追加 `-- 配置路径` 复验旧配置。它启动临时 mihomo 实例，关闭 TUN、更换端口，模拟一个无法连接的 VPS。
 它验证四个 Tailscale 域名返回真实 IP、登录与控制服务 HTTPS 可达，并确认普通海外
 请求确实失败；同时检查 NetworkManager 检测域名返回真实 IP，绑定物理网卡及通过
 故障代理实例请求均能得到联网成功响应。需要物理网络能直连官方服务；不覆盖系统

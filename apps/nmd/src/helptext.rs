@@ -2,7 +2,7 @@
 //!
 //! Linux prints the lifecycle preface, then runs `bash local-setup.sh help`
 //! with both streams inherited. macOS and Windows print fixed text. An empty
-//! argv is help. Linux subcommand usage and errors live in linux/.
+//! argv is help. Linux and macOS share diagnostic usage in usage.rs.
 
 use crate::capabilities::host_platform;
 use crate::output::{command_failed, display_path, spawn_error, write_stdout, Channel};

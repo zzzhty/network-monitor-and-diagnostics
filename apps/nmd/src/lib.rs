@@ -6,21 +6,13 @@
 //! Phase 4 answers the Linux install scope, `update`, and `apply` / `refresh`.
 //! `local-setup.sh` is still executed for apply. Phase 5 runs the macOS
 //! daemon only when this process is the root-owned installed binary.
-//! Linux handles the remaining CLI in linux/. Other platforms still delegate.
+//! Linux and macOS handle normal CLI commands and argument errors natively.
 //! Phase 6 points source `nmd.ps1` at `nmd.exe` when that file is acceptable.
 //! The Unix shell still does not exec a checkout binary as root.
 //! `native_desktop` stays false. See `docs/rust-single-binary.md`.
 
-#[cfg(any(not(unix), test))]
-mod bridge;
-#[cfg(all(unix, not(test)))]
-mod bridge {
-    pub enum BridgeError {
-        #[cfg(target_os = "linux")]
-        Source(String),
-        Unavailable,
-    }
-}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod bootstrap_dns;
 mod capabilities;
 mod checkout;
 mod collect;
@@ -50,8 +42,10 @@ mod service;
 mod sha256;
 mod snapshot;
 mod socket_probe;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tailscale;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod usage;
 
 pub use dispatch::execute;
 

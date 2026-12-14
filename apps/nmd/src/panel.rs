@@ -3,11 +3,9 @@
 //! The binary serves `web/` from the checkout. It does not embed those files.
 //! Linux egress and macOS daemon controls have separate native handlers.
 
-#[cfg(not(unix))]
-use crate::bridge;
-use crate::bridge::BridgeError;
 use crate::capabilities::{capabilities_json, host_platform};
 use crate::configcheck;
+use crate::egress::ActionError;
 use crate::jsonutil::{dumps, object_get, parse_json, upsert, Json};
 use crate::output::Fail;
 use crate::snapshot::{self, now_unix};
@@ -37,6 +35,7 @@ pub struct Panel {
 
 struct DaemonLink {
     socket: PathBuf,
+    #[cfg(unix)]
     config: PathBuf,
     status_cache: Mutex<Option<(std::time::Instant, Json)>>,
 }
@@ -644,20 +643,13 @@ fn daemon_exits_get(stream: &mut TcpStream, panel: &Panel) -> std::io::Result<()
     #[cfg(unix)]
     return write_json(stream, 200, &crate::macos::exits::listing(&link.config));
     #[cfg(not(unix))]
-    match bridge::call(
-        &panel.scripts,
-        "daemon_exits",
-        &obj(&[("config", Json::String(link.config.display().to_string()))]),
-    ) {
-        Ok(value) => write_json(stream, 200, &value),
-        Err(_) => write_json(
+    {
+        let _ = link;
+        write_json(
             stream,
-            503,
-            &obj(&[
-                ("schema_version", Json::Int(1)),
-                ("error", Json::String("daemon_unavailable".into())),
-            ]),
-        ),
+            404,
+            &obj(&[("error", Json::String("not_found".into()))]),
+        )
     }
 }
 
@@ -744,26 +736,9 @@ fn daemon_exit_post(stream: &mut TcpStream, panel: &Panel, body: &Json) {
     let reply = crate::macos::exits::save(&link.config, body)
         .unwrap_or_else(|e| obj(&[("error", Json::String(e.into()))]));
     #[cfg(not(unix))]
-    let reply = bridge::call(
-        &panel.scripts,
-        "daemon_exit_save",
-        &obj(&[
-            ("config", Json::String(link.config.display().to_string())),
-            ("body", body.clone()),
-        ]),
-    );
-    #[cfg(not(unix))]
-    let Ok(reply) = reply
-    else {
-        let _ = write_json(
-            stream,
-            503,
-            &obj(&[
-                ("schema_version", Json::Int(1)),
-                ("error", Json::String("config_unavailable".into())),
-            ]),
-        );
-        return;
+    let reply = {
+        let _ = link;
+        obj(&[("error", Json::String("config_unavailable".into()))])
     };
     if let Some(Json::String(error)) = object_get(&reply, "error") {
         let status = if error == "config_unavailable" {
@@ -1007,8 +982,8 @@ fn egress_post(stream: &mut TcpStream, panel: &Panel, path: &str, body: &Json) {
         Ok(value) => {
             let _ = write_json(stream, 200, &value);
         }
-        #[cfg(any(test, not(unix), target_os = "linux"))]
-        Err(BridgeError::Source(error)) => {
+        #[cfg(target_os = "linux")]
+        Err(ActionError::Source(error)) => {
             let _ = write_json(
                 stream,
                 409,
@@ -1018,7 +993,7 @@ fn egress_post(stream: &mut TcpStream, panel: &Panel, path: &str, body: &Json) {
                 ]),
             );
         }
-        Err(BridgeError::Unavailable) => {
+        Err(ActionError::Unavailable) => {
             let _ = write_json(
                 stream,
                 503,

@@ -1,8 +1,7 @@
 //! Linux lifecycle and macOS manager-only installation and release updates.
 //!
 //! Personal and system directories stay where `install_scope.py` put them.
-//! `local-setup.sh` is still executed for apply and verify. macOS daemon
-//! reload and Windows install stay on Python.
+//! Linux apply and verify call `local-setup.sh`. macOS reload uses macos/control.rs.
 
 use crate::output::{display_path, errno_text, shlex_quote, spawn_error, Channel, Fail};
 use crate::scope_install::{self, paths};
@@ -169,7 +168,7 @@ fn py_os(err: &io::Error, path: &Path) -> Fail {
 }
 
 fn apply_body(root: &Path) -> Result<(), Fail> {
-    let root = python_resolve(root);
+    let root = resolve_path(root);
     crate::managed::require_managed(&root, "linux")?;
     let _lock = lock(&root.join(".git/nmd.lock"))?;
     apply_locked(&root, || {
@@ -301,7 +300,7 @@ fn install_body(
     euid: u32,
     external: &dyn Fn(&[String]) -> Result<(), Fail>,
 ) -> Result<(), Fail> {
-    let root = python_resolve(root);
+    let root = resolve_path(root);
     crate::managed::require_managed(&root, "linux")?;
     let _lock = lock(&root.join(".git/nmd.lock"))?;
     monitor_install_locked(&root, euid, external)
@@ -327,7 +326,7 @@ fn monitor_install_locked(
 }
 
 fn update_body(root: &Path, check_only: bool, print: &dyn Fn(&str)) -> Result<(), Fail> {
-    let root = python_resolve(root);
+    let root = resolve_path(root);
     let platform = crate::capabilities::host_platform();
     crate::managed::require_managed(&root, platform)?;
     let _lock = lock(&root.join(".git/nmd.lock"))?;
@@ -448,7 +447,7 @@ fn validate_candidate(root: &Path, candidate: &Path) -> Result<(), Fail> {
 }
 
 fn adopt_body(root: &Path, system: bool, euid: u32, print: &dyn Fn(&str)) -> Result<(), Fail> {
-    let root = python_resolve(root);
+    let root = resolve_path(root);
     let scope = if system { "system" } else { "user" };
     if !crate::managed::recorded_home(&root)? {
         return Err(msg(
@@ -518,12 +517,12 @@ fn bootstrap_at(source: &Path, options: &BootstrapOptions, call: &Call<'_>) -> R
             display_path(&home_arg)
         )));
     }
-    let root = python_resolve(&home_arg);
-    let source = python_resolve(source);
+    let root = resolve_path(&home_arg);
+    let source = resolve_path(source);
     if root == source || root.starts_with(&source) {
         return Err(msg("安装目录必须独立于当前源码仓库。"));
     }
-    let bindir = python_resolve(&expand_user(&bin_dir));
+    let bindir = resolve_path(&expand_user(&bin_dir));
     if scope == "system" {
         reject_system_parents(&root, &bindir)?;
     }
@@ -713,13 +712,10 @@ fn validate_code(root: &Path) -> Result<(), Fail> {
         }
         crate::release::validate(root, &git(root, &["rev-parse", "HEAD"])?)?;
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    for path in python_files(root)? {
-        compile_py(&path)?;
-    }
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn python_files(root: &Path) -> Result<Vec<PathBuf>, Fail> {
     let dir = root.join("scripts");
     if !dir.exists() {
@@ -733,33 +729,6 @@ fn python_files(root: &Path) -> Result<Vec<PathBuf>, Fail> {
         }
     }
     Ok(files)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn compile_py(path: &Path) -> Result<(), Fail> {
-    let script = r#"import pathlib, sys
-path = sys.argv[1]
-try:
-    compile(pathlib.Path(path).read_text(), path, "exec")
-except Exception as exc:
-    sys.stdout.write(type(exc).__name__ + "\n" + str(exc))
-    raise SystemExit(1)
-"#;
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(script)
-        .arg(path)
-        .output()
-        .map_err(|err| spawn_error("python3", &err, Channel::Version))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let message = text
-        .split_once('\n')
-        .map(|(_, rest)| rest.to_string())
-        .unwrap_or_default();
-    Err(msg(message))
 }
 
 fn preflight_links(root: &Path, bindir: &Path) -> Result<(), Fail> {
@@ -810,7 +779,7 @@ fn install_links(
     let is_file = fs::metadata(&path)
         .map(|meta| meta.is_file())
         .unwrap_or(false);
-    if !is_file || !executable || python_resolve(&path) != target {
+    if !is_file || !executable || resolve_path(&path) != target {
         return Err(msg(format!(
             "新命令入口校验失败，未清理旧命令: {}",
             display_path(&path)
@@ -1151,7 +1120,7 @@ fn named_home(name: &[u8]) -> Option<PathBuf> {
     Some(PathBuf::from(OsStr::from_bytes(dir.to_bytes())))
 }
 
-fn python_resolve(path: &Path) -> PathBuf {
+fn resolve_path(path: &Path) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     // Same order as pathlib.Path.expanduser().resolve(): follow each symlink
     // before applying `..`, and keep a missing tail. Lexical collapse first
@@ -1600,7 +1569,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_matches_python_through_symlinks_before_dotdot() {
+    fn resolve_follows_symlinks_before_dotdot_even_with_missing_components() {
         use std::os::unix::fs::symlink;
         let temp = Temp::new();
         let child = temp.0.join("store/child");
@@ -1615,42 +1584,30 @@ mod tests {
         symlink("store/child/../../store", temp.0.join("weird")).unwrap();
         symlink(temp.0.join("alias"), temp.0.join("mid")).unwrap();
         symlink(temp.0.join("nope"), temp.0.join("broken")).unwrap();
-        let cases = [
-            temp.0.join("no-such/child"),
-            temp.0.join("alias/../nmd"),
-            temp.0.join("alias/no-such/../kept"),
-            temp.0.join("alias/../no-such"),
-            temp.0.join("alias/./../nmd"),
-            temp.0.join("rel/../nmd"),
-            temp.0.join("absdot/z"),
-            temp.0.join("weird/child"),
-            temp.0.join("mid/../nmd"),
-            temp.0.join("broken"),
-            temp.0.join("broken/child"),
-            temp.0.join("."),
-            PathBuf::from(".."),
-        ];
-        for case in cases {
-            let output = Command::new("python3")
-                .arg("-c")
-                .arg("import pathlib,sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())")
-                .arg(&case)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}: {}",
-                display_path(&case),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let expected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        for (path, expected) in [
+            ("no-such/child", "no-such/child"),
+            ("alias/../nmd", "store/nmd"),
+            ("alias/no-such/../kept", "store/child/kept"),
+            ("alias/../no-such", "store/no-such"),
+            ("alias/./../nmd", "store/nmd"),
+            ("rel/../nmd", "store/nmd"),
+            ("absdot/z", "child/z"),
+            ("weird/child", "store/child"),
+            ("mid/../nmd", "store/nmd"),
+            ("broken", "nope"),
+            ("broken/child", "nope/child"),
+            (".", ""),
+        ] {
             assert_eq!(
-                display_path(&python_resolve(&case)),
-                expected,
-                "{}",
-                display_path(&case)
+                resolve_path(&temp.0.join(path)),
+                temp.0.join(expected),
+                "{path}"
             );
         }
+        assert_eq!(
+            resolve_path(Path::new("..")),
+            fs::canonicalize("..").unwrap()
+        );
     }
 
     #[test]
@@ -2095,36 +2052,46 @@ exec "$@"
 
     #[test]
     fn a_second_process_holding_the_lock_is_busy() {
+        if let Some(path) = std::env::var_os("NMD_TEST_HOLD_LOCK") {
+            let lock = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            assert_eq!(
+                unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            println!("lock acquired");
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            let mut byte = [0];
+            std::io::Read::read_exact(&mut std::io::stdin(), &mut byte).unwrap_err();
+            drop(lock);
+            return;
+        }
         let fix = Fix::new();
         fix.bootstrap(true);
         let lock_path = fix.install.join(".git/nmd.lock");
-        let mut child = Command::new("python3")
-            .arg("-c")
-            .arg(
-                "import fcntl,sys,time\nhandle=open(sys.argv[1],'a')\nfcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)\nsys.stdout.write('locked\\n')\nsys.stdout.flush()\ntime.sleep(30)\n",
-            )
-            .arg(&lock_path)
+        // Re-enter only this test in the second process. The pipe keeps the
+        // lock alive until the parent has observed the rejected update.
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lifecycle::tests::a_second_process_holding_the_lock_is_busy",
+                "--nocapture",
+            ])
+            .env("NMD_TEST_HOLD_LOCK", &lock_path)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        let mut buf = String::new();
-        let mut byte = [0u8; 1];
-        while buf.len() < 64 {
-            let count = std::io::Read::read(&mut stdout, &mut byte).unwrap();
-            if count == 0 {
-                break;
-            }
-            buf.push(byte[0] as char);
-            if buf.contains("locked") {
-                break;
-            }
-        }
-        assert!(buf.contains("locked"), "{buf}");
-        let err = update_body(&fix.install, false, &|_| {}).unwrap_err();
-        let _ = child.kill();
-        let _ = child.wait();
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(child.stdout.as_mut().unwrap());
+        assert!(reader.lines().any(|line| line.unwrap() == "lock acquired"));
+        let err = update_body(&fix.install, false, &|_| {});
+        drop(child.stdin.take());
+        assert!(child.wait_with_output().unwrap().status.success());
+        let err = err.unwrap_err();
         match err {
             Fail::Message(message) => assert!(message.contains("另一个"), "{message}"),
             other => panic!("{other:?}"),

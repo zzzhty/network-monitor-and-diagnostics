@@ -5,7 +5,7 @@
 //! The installed macOS daemon gates its own privileged actions.
 //! Windows delegation from `nmd.ps1` uses `NMD_PYTHON` when
 //! `NMD_REQUIRE_SAFE_PYTHON=1` and does not search `PATH`.
-//! The Python bridge uses that same choice. Socket probes run in Rust.
+//! The dashboard, local observers and socket probes run in Rust.
 
 use crate::capabilities::{capabilities_json, host_platform};
 use crate::checkout::{canonical, find_checkout};
@@ -40,13 +40,15 @@ pub enum Route {
     Source,
     #[cfg(target_os = "linux")]
     SourceBackend,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Tailscale,
     #[cfg(target_os = "linux")]
     Network,
     #[cfg(target_os = "linux")]
     MonitorAction,
     Service,
+    #[cfg(target_os = "macos")]
+    UnvalidatedRelease,
     Delegate,
     #[cfg(unix)]
     Apply,
@@ -91,8 +93,8 @@ pub fn route(args: &[OsString], euid: Option<u32>) -> Route {
             return command;
         }
     }
-    #[cfg(target_os = "linux")]
-    if args.len() == 2 && args[0] == "--nmd-tailscale" {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if matches!(args, [cmd, _] | [cmd, _, _] if cmd == "--nmd-tailscale") {
         return Route::Tailscale;
     }
     #[cfg(target_os = "linux")]
@@ -252,9 +254,11 @@ pub fn execute(args: &[OsString]) -> i32 {
         Route::ConfigCheck(path) => {
             with_checkout(|root| crate::diagnostics::config_check(root, &path))
         }
+        #[cfg(target_os = "macos")]
+        Route::UnvalidatedRelease => error_line("安装或升级需要已校验的 Rust 发布版，请在目标提交的干净检出中运行 ./scripts/build-nmd.sh。"),
         Route::Service => service_or_delegate(args),
-        #[cfg(target_os = "linux")]
-        Route::Tailscale => crate::tailscale::run(args[1].to_str().unwrap_or("")),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Route::Tailscale => crate::tailscale::run(&args[1..]),
         #[cfg(target_os = "linux")]
         Route::SourceBackend => {
             with_checkout(|root| crate::egress::deployment::run(root, &args[1..]))
@@ -367,15 +371,13 @@ fn delegate(args: &[OsString]) -> i32 {
         eprintln!("ERROR: 找不到这份检出，无法执行命令。");
         return 1;
     };
-    exec_python(&checkout.join("nmd"), args)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn python_command(entry: &Path, args: &[OsString]) -> Command {
-    let mut command = Command::new("python3");
-    command.arg("-c").arg(PYTHON_TRAMPOLINE).arg(entry);
-    command.args(args);
-    command
+    #[cfg(target_os = "macos")]
+    if !matches!(args, [cmd, subcommand, ..] if cmd == "macos"
+        && matches_any(subcommand, &["accept", "takeover", "rollback-watch", "rollback-sentinel"]))
+    {
+        return crate::macos::arguments::other(&checkout, args);
+    }
+    exec_python(&checkout, args)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -389,24 +391,20 @@ fn python_launch_error(label: &str, error: &io::Error) -> i32 {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn exec_python(entry: &Path, args: &[OsString]) -> i32 {
+fn exec_python(root: &Path, args: &[OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
-    let error = python_command(entry, args).exec();
+    let error = Command::new("python3")
+        .arg("-c")
+        .arg(PYTHON_TRAMPOLINE)
+        .arg(root.join("nmd"))
+        .args(args)
+        .exec();
     python_launch_error("python3", &error)
 }
 
 #[cfg(windows)]
-fn exec_python(entry: &Path, args: &[OsString]) -> i32 {
-    // os.execv in the shared trampoline starts manager.py and then exits 0
-    // on Windows, so waiting on that python3 drops the manager's status.
-    // Run the script directly and return its code. Unix still execs the
-    // trampoline, and the trampoline text stays identical to the shell.
-    // `nmd.ps1` sets NMD_REQUIRE_SAFE_PYTHON so this path does not search
-    // PATH for an interpreter Smart App Control would block.
-    let Some(root) = entry.parent() else {
-        eprintln!("ERROR: 找不到这份检出，无法执行命令。");
-        return 1;
-    };
+fn exec_python(root: &Path, args: &[OsString]) -> i32 {
+    // nmd.ps1 binds the approved interpreter. Never retry via PATH in safe mode.
     let require_safe =
         std::env::var_os("NMD_REQUIRE_SAFE_PYTHON").is_some_and(|value| value == OsStr::new("1"));
     let configured = std::env::var_os("NMD_PYTHON");
@@ -468,47 +466,6 @@ fn choose_windows_python(nmd_python: Option<&OsStr>, require_safe: bool) -> Wind
         return WindowsPython::Relative;
     }
     WindowsPython::Program(value.to_os_string())
-}
-
-/// Interpreter selection shared by Windows delegation, socket probes, and the
-/// Python bridge.
-///
-/// `Selected` is an absolute `NMD_PYTHON` that passed the block list.
-/// `Default` means the variable is unset and safe mode is off, so callers
-/// keep their historical PATH lookup. `Refuse` means safe mode is on without
-/// an acceptable interpreter, or `NMD_PYTHON` was set but blocked or relative:
-/// do not search PATH. A PATH search can start at a uv launcher Smart App
-/// Control blocks, or miss an interpreter `Find-NmdPython` found outside PATH.
-#[cfg(any(windows, test))]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum WindowsPythonChoice {
-    Selected(OsString),
-    Default,
-    Refuse,
-}
-
-#[cfg(any(windows, test))]
-pub(crate) fn windows_python_choice(
-    nmd_python: Option<&OsStr>,
-    require_safe: bool,
-) -> WindowsPythonChoice {
-    match choose_windows_python(nmd_python, require_safe) {
-        WindowsPython::Program(program) if windows_absolute(&program) => {
-            WindowsPythonChoice::Selected(program)
-        }
-        WindowsPython::Program(_) => WindowsPythonChoice::Default,
-        WindowsPython::Missing | WindowsPython::Blocked | WindowsPython::Relative => {
-            WindowsPythonChoice::Refuse
-        }
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn current_windows_python_choice() -> WindowsPythonChoice {
-    let require_safe =
-        std::env::var_os("NMD_REQUIRE_SAFE_PYTHON").is_some_and(|value| value == OsStr::new("1"));
-    let configured = std::env::var_os("NMD_PYTHON");
-    windows_python_choice(configured.as_deref(), require_safe)
 }
 
 #[cfg(any(windows, test))]
@@ -608,23 +565,25 @@ fn line_is_uv_marker(line: &str) -> bool {
 #[cfg(target_os = "macos")]
 fn macos_lifecycle(args: &[OsString], validated: bool) -> Option<Route> {
     let (cmd, rest) = args.split_first()?;
-    if cmd == "update" {
-        return parse_update(rest).filter(|route| match route {
-            Route::Update { check, .. } => *check || validated,
-            _ => false,
-        });
+    let route = match cmd.to_str()? {
+        "update" => parse_update(rest)?,
+        "bootstrap" => parse_bootstrap(rest)?,
+        _ => return None,
+    };
+    if !validated
+        && matches!(
+            route,
+            Route::Update { check: false, .. }
+                | Route::Bootstrap {
+                    system: false,
+                    manager_only: true,
+                    ..
+                }
+        )
+    {
+        return Some(Route::UnvalidatedRelease);
     }
-    if cmd == "bootstrap" {
-        return parse_bootstrap(rest).filter(|route| match route {
-            Route::Bootstrap {
-                system,
-                manager_only,
-                ..
-            } => validated || *system || !manager_only,
-            _ => false,
-        });
-    }
-    None
+    Some(route)
 }
 
 #[cfg(unix)]
@@ -1057,12 +1016,18 @@ mod tests {
         ] {
             let args = owned(args);
             assert!(super::macos_lifecycle(&args, true).is_some());
-            assert!(super::macos_lifecycle(&args, false).is_none());
+            assert_eq!(
+                super::macos_lifecycle(&args, false),
+                Some(Route::UnvalidatedRelease)
+            );
             assert_eq!(route(&args, Some(0)), Route::Delegate);
             assert_eq!(route(&args, None), Route::Delegate);
         }
         assert!(super::macos_lifecycle(&owned(&["update"]), true).is_some());
-        assert!(super::macos_lifecycle(&owned(&["update"]), false).is_none());
+        assert_eq!(
+            super::macos_lifecycle(&owned(&["update"]), false),
+            Some(Route::UnvalidatedRelease)
+        );
     }
 
     #[cfg(unix)]
@@ -1082,28 +1047,25 @@ mod tests {
         ];
         if host_platform() != "linux" {
             for argv in commands {
-                let expected = if host_platform() == "macos"
-                    && (argv == ["update", "--check"]
-                        || (argv == ["update"]
-                            && option_env!("NMD_VALIDATED_REVISION")
-                                == Some(env!("NMD_BUILD_REVISION"))))
-                {
-                    Route::Update {
+                #[cfg(target_os = "macos")]
+                let expected = match *argv {
+                    ["update"] if !crate::release::validated_build() => Route::UnvalidatedRelease,
+                    ["update"] | ["update", "--check"] => Route::Update {
                         home: None,
                         check: argv.len() == 2,
-                    }
-                } else if host_platform() == "macos" && argv == ["bootstrap"] {
-                    Route::Bootstrap {
+                    },
+                    ["bootstrap"] => Route::Bootstrap {
                         system: false,
                         home: None,
                         repository: None,
                         bin_dir: None,
                         manager_only: false,
                         no_path: false,
-                    }
-                } else {
-                    Route::Delegate
+                    },
+                    _ => Route::Delegate,
                 };
+                #[cfg(not(target_os = "macos"))]
+                let expected = Route::Delegate;
                 assert_eq!(route(&owned(argv), Some(1000)), expected, "{argv:?}");
                 assert_eq!(route(&owned(argv), Some(0)), Route::Delegate, "{argv:?}");
             }
@@ -1255,6 +1217,10 @@ mod tests {
         for path in blocked {
             assert!(blocked_python_reason(OsStr::new(path)).is_some(), "{path}");
             assert!(matches!(
+                choose_windows_python(Some(OsStr::new(path)), true),
+                WindowsPython::Blocked
+            ));
+            assert!(matches!(
                 choose_windows_python(Some(OsStr::new(path)), false),
                 WindowsPython::Blocked
             ));
@@ -1280,48 +1246,6 @@ mod tests {
         }
         assert!(
             blocked_python_reason(OsStr::new(r"D:\repo\apps\nmd\target\release\nmd.exe")).is_none()
-        );
-    }
-
-    #[test]
-    fn windows_python_choice_matches_delegation_rules() {
-        use super::{windows_python_choice, WindowsPythonChoice};
-        assert_eq!(
-            windows_python_choice(None, false),
-            WindowsPythonChoice::Default
-        );
-        assert_eq!(
-            windows_python_choice(None, true),
-            WindowsPythonChoice::Refuse
-        );
-        assert_eq!(
-            windows_python_choice(Some(OsStr::new("")), true),
-            WindowsPythonChoice::Refuse
-        );
-        assert_eq!(
-            windows_python_choice(Some(OsStr::new(r"C:\Users\a\.local\bin\python.exe")), true),
-            WindowsPythonChoice::Refuse
-        );
-        assert_eq!(
-            windows_python_choice(
-                Some(OsStr::new(
-                    r"C:\Users\a\AppData\Local\Microsoft\WindowsApps\python.exe"
-                )),
-                false
-            ),
-            WindowsPythonChoice::Refuse
-        );
-        assert_eq!(
-            windows_python_choice(Some(OsStr::new(r"python.exe")), false),
-            WindowsPythonChoice::Refuse
-        );
-        assert_eq!(
-            windows_python_choice(Some(OsStr::new(r"C:\Python\python.exe")), true),
-            WindowsPythonChoice::Selected(OsString::from(r"C:\Python\python.exe"))
-        );
-        assert_eq!(
-            windows_python_choice(Some(OsStr::new(r"\\server\share\python.exe")), false),
-            WindowsPythonChoice::Selected(OsString::from(r"\\server\share\python.exe"))
         );
     }
 

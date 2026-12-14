@@ -1,35 +1,12 @@
 //! Fixed local-setup checks. The shell owns the deadline around DNS resolution.
+use crate::bootstrap_dns::{addresses, real, BOOTSTRAP};
 use crate::output::{print_line, write_stderr};
 use serde_json::Value;
-use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
-
-const BOOTSTRAP: [&str; 4] = [
-    "login.tailscale.com",
-    "controlplane.tailscale.com",
-    "log.tailscale.com",
-    "derp1.tailscale.com",
-];
-
-fn real(addresses: &BTreeSet<Ipv4Addr>) -> bool {
-    !addresses.is_empty()
-        && addresses
-            .iter()
-            .all(|ip| u32::from(*ip) >> 17 != 0xc6120000 >> 17)
-}
-
-fn dns() -> i32 {
+use std::ffi::OsString;
+fn dns(port: Option<u16>) -> i32 {
     let mut failed = false;
     for host in BOOTSTRAP {
-        let addresses: BTreeSet<_> = (host, 443)
-            .to_socket_addrs()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| match s.ip() {
-                IpAddr::V4(ip) => Some(ip),
-                _ => None,
-            })
-            .collect();
+        let addresses = addresses(host, port);
         if real(&addresses) {
             print_line(&format!(
                 "PASS real DNS: {host} {}",
@@ -70,10 +47,22 @@ fn field(value: &Value) -> String {
     }
 }
 
-pub(crate) fn run(action: &str) -> i32 {
-    if action == "dns" {
-        return dns();
-    }
+pub(crate) fn run(args: &[OsString]) -> i32 {
+    let action = match args {
+        [action] if action == "dns" => return dns(None),
+        [action, port] if action == "dns" => {
+            let Some(port) = port
+                .to_str()
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|p| *p != 0)
+            else {
+                return 2;
+            };
+            return dns(Some(port));
+        }
+        [action] => action.to_str().unwrap_or(""),
+        _ => return 2,
+    };
     let Ok(doc) = serde_json::from_reader::<_, Value>(std::io::stdin().lock()) else {
         return 1;
     };
@@ -135,6 +124,7 @@ pub(crate) fn run(action: &str) -> i32 {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::{collections::BTreeSet, net::Ipv4Addr};
 
     #[test]
     fn empty_and_mixed_fake_ip_answers_fail() {

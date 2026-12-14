@@ -10,7 +10,7 @@ Bash 入口按 Git 提交和文件权限选择 Rust 产物。源码检出可用 
 普通用户直接执行 `onboard`、`macos preflight` 和 `macos geodata ensure` 也走 Rust。预检只读。引导和补齐地理数据会按需下载，均不启动接管。用户工具保留旧配置的 `dns-mode=disabled`，Rust 常驻接管仍要求 native DNS。
 管理安装中，匹配的 Rust 产物可执行 `desktop install|uninstall|status`、`desktop autostart on|off` 和 `update --check`。检查更新支持 `--home` 选择已有安装，只获取并比较版本，不切换检出、不改待应用状态。
 使用[已校验的发布版](#1-管理安装)可通过 Rust 执行 `bootstrap --manager-only` 和 `update --home`。Rust 处理守护安装、卸载、启停、限时接管、`apply` 和 `refresh`。未安装常驻守护时直接记录当前版本。已安装时先准备地理数据和预检，再请求回退，确认恢复后才重载。守护收据损坏或重载失败时保留待应用状态并报错。
-构建发布版时仍需 Python 3.9+ 检查保留脚本。使用流式安装时，可设置 `NMD_MACOS_BINARY` 为同提交已验证发布版的绝对路径。没有提供发布版的流式安装、未校验构建的安装与升级、缺少匹配产物时的兼容入口、前台实验及旧版独立恢复仍使用 Python。日常使用无需 Node 或 PyYAML。详见[阶段 12 执行顺序](rust-single-binary.md#阶段-12-macos-执行顺序)。
+构建发布版时仍需 Python 3.9+ 检查保留脚本。流式安装必须将 `NMD_MACOS_BINARY` 设为同提交已验证发布版的绝对路径。缺少匹配产物时，普通命令会提示重新构建。未经校验的构建只能检查更新，不能安装或升级。帮助、参数错误和误用 Linux 命令均由 Rust 处理。前台接管、`accept`、独立恢复及历史安装布局仍使用 Python。日常使用无需 Node 或 PyYAML。详见[阶段 12 执行顺序](rust-single-binary.md#阶段-12-macos-执行顺序)。
 当前界面是浏览器面板；可选的用户级 Tauri 桌面壳（需 Rust 工具链）提供
 `~/Applications/NMD.app` 包装，见 [desktop.md](desktop.md)。
 
@@ -159,7 +159,7 @@ nmd macos geodata ensure --geodata-dir /path/to/dir --inputs inputs.json
 
 ### 1. 管理安装
 
-普通用户在独立源码检出中执行。若要让目标安装无需运行 Python，先在与安装源 `main` 一致的干净提交上执行 [发布构建](../scripts/build-nmd.sh)。构建机需要 Rust 工具链和 Python 3.9+，检查旧脚本通过后才能生成可跨检出安装的 release。普通 `cargo build` 只构建本地 CLI。
+普通用户在独立源码检出中执行。先在与安装源 `main` 一致的干净提交上执行 [发布构建](../scripts/build-nmd.sh)。构建机需要 Rust 工具链和 Python 3.9+，检查旧脚本通过后才能生成可跨检出安装的 release。普通 `cargo build` 只构建本地 CLI。
 
 ```bash
 ./scripts/build-nmd.sh

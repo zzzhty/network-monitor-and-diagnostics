@@ -1,8 +1,7 @@
 //! `nmd gui` and `nmd monitor run`.
 //!
-//! Well-formed invocations run in this process. Help, unknown flags, argparse
-//! errors, and root stay on the Python manager so its usage text and exec
-//! behavior do not change. Install resolution follows `_dispatch_diagnostics`:
+//! Parsed services run in this process. The command dispatcher handles
+//! help and argument errors. For managed installations,
 //! a GUI is parsed before that resolution, and `monitor run` resolves first.
 
 use crate::capabilities::host_platform;

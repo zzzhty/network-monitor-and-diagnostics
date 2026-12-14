@@ -13,10 +13,10 @@
 迁移期间保留现行检查。用通过和拒绝用例证明替代检查等价后，同步更新本文件、[CI 工作流](.github/workflows/offline-tests.yml)和使用说明。不得放宽[架构基线](scripts/architecture_baseline.json)或跳过平台来消除失败。
 
 - 改完代码后，在仓库根目录运行 `python3 scripts/check_architecture.py`。Windows CI 使用 `python scripts/check_architecture.py`。有错误时退出码为 1，修复后再结束。
-- 改动 Rust 时，在受影响的 crate 目录运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 和 `cargo test --locked`。涉及 macOS 常驻接管时，核对 CI 的 `nmd-cli` 特性组合与授权边界测试。
+- 改动 Rust 时，在受影响的 crate 目录运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 和 `cargo test --locked`。修改图标工具或故障演练时，另跑 `cargo test --locked --examples`，只运行离线用例。涉及 macOS 常驻接管时，核对 CI 的 `nmd-cli` 特性组合与授权边界测试。
 - 修改面板逻辑时，按[构建面板](docs/desktop.md#构建面板)从锁文件安装开发依赖，在 `web/` 执行 `npm run check`、`npm run build` 和 `npm test`，再用 Rust 服务验证实际产物。运行面板无需 Node.js。
 - Linux 回归前先构建当前检出的 CLI。更改启动、安装或升级流程时，在干净的目标提交执行 `./scripts/build-nmd.sh` 和 `./tests/linux-release.sh`。发布构建仍需校验保留的 Python 脚本，目标机器只消费同提交已验证的 Rust 产物。
-- 现行行为回归命令为 `python3 -m unittest discover -s tests -p 'test_*.py'`。实网故障演练与离线测试分开，离线测试使用隔离状态、回环服务或替身。
+- 安装包下载、本机配置与服务动作的离线回归在 `apps/nmd/tests/local_setup.rs`，由 `cargo test --locked` 执行。其余旧行为回归命令为 `python3 -m unittest discover -s tests -p 'test_*.py'`。实网故障演练与离线测试分开，离线测试使用隔离状态、回环服务或替身。
 
 ## 架构约束
 
