@@ -273,9 +273,20 @@ nmd macos daemon start
 sudo -- "/Library/Application Support/nmd/nmd" macos rollback --state-dir "$STATE_DIR"
 ```
 
-这条路径不调用 Python，不重启守护，不执行检出产物。仅在确认二进制和所有祖先目录均由 root 控制且不可被非 root 替换时调用绝对路径；不要用检出里的二进制替代。pin 存在但无效或目标缺失时停止，不换用另一份快照。非零退出时保留原始 pin、快照和报告，按[网络恢复说明](macos-mihomo-tailscale.md#接管控制器phase-b)核对 DNS、出口与路由，不要继续接管。
+这条路径不调用 Python，不重启守护，不执行检出产物。仅在确认二进制和所有祖先目录均由 root 控制且不可被非 root 替换时调用绝对路径；不要用检出里的二进制替代。pin 缺失、无效或目标缺失时停止，不按时间猜测快照。非零退出时保留原始 pin、快照和报告，按[网络恢复说明](macos-mihomo-tailscale.md#接管控制器phase-b)核对 DNS、出口与路由，不要继续接管。
 
 旧版兼容窗口仍保留 `scripts/macos_takeover.py rollback --state-dir DIR`。仅在确认旧 Python 布局或已安装 Rust 副本不可用时，由操作者选择已核实的旧控制器与解释器显式执行；新版入口不会自动回退到 Python。若报告 `rollback_blocked_dirty_dns` 或 `rollback_incomplete`，先找出未恢复的读回项，不要盲目换控制器重试。
+
+##### 独立恢复实机验收
+
+仅在有本地控制台、可恢复系统快照的隔离 Mac 上做故障注入。不能失联的日用机或仅能 SSH 访问的机器只做只读预检，不做强制中断测试。此验收不测试开机接管、睡眠或前台 `accept`。
+
+1. **固定产物和状态目录。** 在干净的目标提交构建 `./scripts/build-nmd.sh --macos-resident`，按[常驻接管](#rust-常驻接管)安装并保持 `on_boot=false`。先按上节核实安装路径及祖先权限，再以普通用户确认固定路径二进制的 `version --build` 与 `git rev-parse HEAD` 相符，并用 `/usr/bin/shasum -a 256` 核对已安装文件与本次候选。用 `/usr/bin/plutil -p /Library/LaunchDaemons/io.github.zzzhty.nmd-daemon.plist` 核对 `ProgramArguments`：首项为固定路径，`--state-dir` 的下一项才是本次的 `STATE_DIR`。不要猜用户目录，也不要使用 `-user` 采集目录。
+2. **记录原网，先验正常回退。** 保留安装和状态备份以及本地恢复手段。记下原出口、Tailscale 的 accept-dns / LAN 偏好、服务 DNS、代理开关、默认和 Tailnet 路由；保存实际使用的普通域名、MagicDNS、分流域名及 HTTPS 请求结果。先做一轮带倒计时的 `takeover-start` 并正常 `takeover-stop`，确认恢复后的原网与基线一致；不一致就停止，不做故障注入。
+3. **验证独立路径。** 另开一轮带倒计时的接管，在 `active` 后记下本次 pin 和异常前证据。仅在隔离机上让本轮已核对身份的 supervisor 和自动回滚守卫暂停，确认没有替代进程接管恢复；不能确认就正常停试验。不要停 Tailscale、不要删套接字、不要破坏真实检出。确认网络仍处于接管状态，从不含仓库的目录直接运行上面的绝对路径命令，保存退出码、JSON 和执行时间。若自动恢复已先发生，本轮只能算重复调用，不能算独立故障恢复通过。
+4. **用读回判定。** 要同时看到退出码 0、`result=rollback_restored`、`snapshot` 与本轮 pin 一致，并确认受管 Mihomo 已退出、接管留下的 198.18 已清除、原出口 / 偏好 / DNS / 代理 / 路由与实际请求均恢复。保持同一 pin 再执行一次，确认不再次改写已恢复的设置。缺少读回、恢复失败、没有证据区分谁先恢复，均不算通过；立即停止后续用例，保留原始证据，从本地恢复，不开启新接管。试验结束后按原基线撤场，再启用守护并确认未自动接管。
+
+只回传提交、机型/系统版本、结果、失败步骤和脱敏的前后差异。原始快照、tailnet 名称和地址、日志留在私有验收目录。没有故障注入条件时，把第三、四步的独立恢复结论记为未验证。
 
 ### 5. 开机是否接管
 

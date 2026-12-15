@@ -133,11 +133,13 @@ pub(super) fn read_limited(path: &Path, limit: usize) -> Result<String, Takeover
     Ok(buf)
 }
 
-fn read_pin(state: &Path) -> Result<Option<String>, TakeoverError> {
+fn read_pin(state: &Path) -> Result<String, TakeoverError> {
     let path = state.join(PIN_FILE);
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(TakeoverError::new("rollback_pin_missing"));
+        }
         Err(_) => return Err(TakeoverError::new("pin_unreadable")),
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -151,51 +153,26 @@ fn read_pin(state: &Path) -> Result<Option<String>, TakeoverError> {
     if !snapshot_name_ok(name) {
         return Err(TakeoverError::new("pin_untrusted"));
     }
-    Ok(Some(name.to_string()))
+    Ok(name.to_string())
 }
 
-fn regular_snapshots(state: &Path) -> Result<Vec<PathBuf>, TakeoverError> {
-    let entries = fs::read_dir(state).map_err(|_| TakeoverError::new("path_unusable"))?;
-    let mut found = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|_| TakeoverError::new("path_unusable"))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !snapshot_name_ok(name) {
-            continue;
-        }
-        let meta =
-            fs::symlink_metadata(entry.path()).map_err(|_| TakeoverError::new("path_unusable"))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        found.push(entry.path());
+fn select_snapshot(state: &Path, name: &str) -> Result<PathBuf, TakeoverError> {
+    if !snapshot_name_ok(name) {
+        return Err(TakeoverError::new("invalid_snapshot_name"));
     }
-    found.sort();
-    Ok(found)
-}
-
-fn select_snapshot(state: &Path, snapshot_name: Option<&str>) -> Result<PathBuf, TakeoverError> {
-    let found = regular_snapshots(state)?;
-    if let Some(name) = snapshot_name {
-        if !snapshot_name_ok(name) {
-            return Err(TakeoverError::new("invalid_snapshot_name"));
+    let path = state.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => Ok(path),
+        Ok(_) => Err(TakeoverError::new("snapshot_missing")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(TakeoverError::new("snapshot_missing"))
         }
-        return found
-            .into_iter()
-            .find(|path| path.file_name().and_then(|item| item.to_str()) == Some(name))
-            .ok_or_else(|| TakeoverError::new("snapshot_missing"));
+        Err(_) => Err(TakeoverError::new("snapshot_unreadable")),
     }
-    found
-        .into_iter()
-        .next_back()
-        .ok_or_else(|| TakeoverError::new("no_snapshot"))
 }
 
 pub(super) fn check_named_snapshot(state: &Path, name: &str) -> Result<(), TakeoverError> {
-    load_snapshot(&select_snapshot(state, Some(name))?).map(|_| ())
+    load_snapshot(&select_snapshot(state, name)?).map(|_| ())
 }
 
 fn load_snapshot(path: &Path) -> Result<Json, TakeoverError> {
@@ -775,7 +752,6 @@ fn incomplete(steps: &[String]) -> bool {
 fn restore_dns_cache(
     state: &Path,
     snapshot: &str,
-    pinned: bool,
     host: &mut dyn Host,
     steps: &mut Vec<String>,
     failures: &mut Vec<RollbackFailure>,
@@ -800,7 +776,7 @@ fn restore_dns_cache(
     };
     if changed {
         save(&pending)?;
-    } else if previous.trim() == snapshot || (!pinned && previous.trim() != pending) {
+    } else if previous.trim() == snapshot {
         return Ok(());
     }
     if incomplete(steps) {
@@ -849,10 +825,10 @@ pub(super) fn rollback_snapshot(
     let _lock = lock_state(&state)?;
     let pin;
     let selected = match snapshot_name {
-        Some(name) => Some(name),
+        Some(name) => name,
         None => {
             pin = read_pin(&state)?;
-            pin.as_deref()
+            &pin
         }
     };
     let chosen = select_snapshot(&state, selected)?;
@@ -971,14 +947,7 @@ pub(super) fn rollback_snapshot(
             });
         }
     }
-    restore_dns_cache(
-        &state,
-        &snapshot_name,
-        selected.is_some(),
-        host,
-        &mut steps,
-        &mut failures,
-    )?;
+    restore_dns_cache(&state, &snapshot_name, host, &mut steps, &mut failures)?;
     let result = if incomplete(&steps) {
         "rollback_incomplete"
     } else {
@@ -1044,8 +1013,15 @@ mod tests {
         }
     }
 
+    const PINNED: &str = "pre-start-20261117T000000Z.json";
+
     fn write_snapshot(state: &Path, body: &str) {
-        write_fixture(state.join("pre-start-20261117T000000Z.json"), body).unwrap();
+        write_fixture(state.join(PINNED), body).unwrap();
+        write_fixture(
+            state.join(PIN_FILE),
+            format!(r#"{{"snapshot":"{PINNED}"}}"#),
+        )
+        .unwrap();
     }
 
     const DIRTY: &str = "resolver #1\n  nameserver[0] : 198.18.0.2\n";
@@ -1059,17 +1035,25 @@ mod tests {
             .unwrap()
             .join(format!("nmd-independent-rollback-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        const PINNED: &str = "pre-start-20261117T000000Z.json";
         let snapshot = r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}},"dns":{"status":"observed","scope_classification":"section_and_flag","resolvers":[{"scope":"global","nameservers":["192.0.2.53"]}],"services":[]}}"#;
         write_snapshot(&dir, snapshot);
-        write_fixture(dir.join("pre-start-20261117T000001Z.json"), "{}").unwrap();
+        write_fixture(dir.join("pre-start-20261117T000001Z.json"), snapshot).unwrap();
         let pin = r#"{"snapshot":"pre-start-20261117T000000Z.json"}"#;
-        write_fixture(dir.join(PIN_FILE), pin).unwrap();
         let mut host = Table {
             dns: "resolver #1\n  nameserver[0] : 192.0.2.53\n".into(),
             prefs: r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}"#.into(),
             ..Table::default()
         };
+
+        // Even a valid snapshot must not be guessed if the session pin is missing.
+        fs::remove_file(dir.join(PIN_FILE)).unwrap();
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap_err().code,
+            "rollback_pin_missing"
+        );
+        assert!(host.mutations.is_empty() && host.signals.is_empty());
+        assert!(!dir.join(ENGAGED_FILE).exists());
+        write_fixture(dir.join(PIN_FILE), pin).unwrap();
 
         // A failed interlock must stop before calling any host mutation.
         fs::create_dir(dir.join(ENGAGED_FILE)).unwrap();
@@ -1451,6 +1435,12 @@ resolver #1\n\
             rollback(&dir, &mut host, TS).unwrap().result,
             "rollback_restored"
         );
+        assert_eq!(host.table.mutations, [FLUSH_CACHE, RELOAD_MDNS]);
+        host.table.mutations.clear();
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap().result,
+            "rollback_restored"
+        );
         assert!(host.table.mutations.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1493,7 +1483,7 @@ resolver #1\n\
             rollback(&dir, &mut host, TS).unwrap().result,
             "rollback_restored"
         );
-        assert!(host.mutations.is_empty());
+        assert_eq!(host.mutations, [FLUSH_CACHE, RELOAD_MDNS]);
         fs::remove_dir_all(dir).unwrap();
     }
 
