@@ -55,7 +55,7 @@ pub(crate) fn run(root: &Path, args: &[OsString]) -> i32 {
                 return 2;
             }
         };
-        return super::installed::rollback_command(&state, root);
+        return super::installed::rollback_command(&state);
     }
     if args[0] == "desktop" {
         return super::desktop::run(root, &args[1..]);

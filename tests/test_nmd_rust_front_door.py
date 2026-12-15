@@ -176,7 +176,7 @@ class ShimPolicyTests(unittest.TestCase):
             self.assertFalse(capture.exists())
             self.assertIn("scripts/build-nmd.sh", result.stderr)
             self.assertEqual(stat.S_IMODE(binary.stat().st_mode), 0o777)
-            args = ["macos", "rollback", "--state-dir", "space and $literal"]
+            args = ["macos", "rollback-watch", "--state-dir", "space and $literal"]
             result = _run([str(script), *args], env=env, cwd=base)
             if sys.platform == "darwin":
                 self.assertEqual(result.returncode, 9, result.stderr)
@@ -189,6 +189,50 @@ class ShimPolicyTests(unittest.TestCase):
             else:
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertFalse(capture.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS recovery entry")
+    def test_independent_rollback_ignores_checkout_and_forwards_only_to_installed_binary(self):
+        self.assert_non_root()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            entry = _write(base / "nmd", NMD.read_text(encoding="utf-8"))
+            trap = base / "unexpected"
+            for name in ("python", "python3", "git", "sudo"):
+                _write(base / "bin" / name, '#!/bin/sh\necho "$0" >> "$TRAP"\nexit 99\n')
+            env = dict(os.environ, PATH=f"{base}/bin:/usr/bin:/bin", TRAP=str(trap),
+                       XDG_STATE_HOME=str(base / "状态 folder"))
+            binary = base / "apps/nmd/target/release/nmd"
+            state = base / "状态 $literal"
+            script = """
+source "$1"; shift
+nmd_trusted_macos_recovery() { return 0; }
+exec() { printf '%s\\036' "$@"; return 19; }
+nmd_main macos rollback "$@"
+"""
+            for mode in ("missing", "stale", "linked"):
+                if mode == "stale":
+                    _write(binary, '#!/bin/sh\necho checkout >> "$TRAP"\nexit 99\n')
+                elif mode == "linked":
+                    binary.unlink()
+                    binary.symlink_to(base / "bin/git")
+                result = _run(["/bin/bash", "-c", script, "bash", str(entry),
+                               "--state-dir", str(state)], env=env)
+                self.assertEqual(result.returncode, 19, (mode, result.stderr))
+                self.assertEqual(result.stdout.split("\x1e")[:-1],
+                                 ["/usr/bin/sudo", "--", "/Library/Application Support/nmd/nmd",
+                                  "macos", "rollback", "--state-dir", str(state)])
+            result = _run(["/bin/bash", "-c", script, "bash", str(entry)], env=env)
+            self.assertEqual(result.returncode, 19, result.stderr)
+            self.assertTrue(result.stdout.endswith(env["XDG_STATE_HOME"] + "/nmd-monitor\x1e"))
+            rejected = script.replace("return 0", "return 1")
+            result = _run(["/bin/bash", "-c", rejected, "bash", str(entry)], env=env)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("installed_binary_untrusted", result.stderr)
+            self.assertEqual(result.stdout, "")
+            result = _run([str(entry), "macos", "rollback", "--state-dir", "relative"], env=env)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("--state-dir", result.stderr)
+            self.assertFalse(trap.exists())
 
     def test_path_id_cannot_hide_a_non_root_caller(self):
         self.assert_non_root()

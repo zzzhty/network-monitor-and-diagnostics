@@ -862,7 +862,8 @@ pub(super) fn rollback_snapshot(
         .and_then(|name| name.to_str())
         .unwrap_or("")
         .to_string();
-    let _ = fs::write(state.join(ENGAGED_FILE), format!("{snapshot_name}\n"));
+    super::session::write_private(&state, &state.join(ENGAGED_FILE), &snapshot_name, true)
+        .map_err(|_| TakeoverError::new("rollback_engaged_write_failed"))?;
     let owner = super::owner::stop_owned_mihomo(&state, host);
     let mut steps = vec![owner.into()];
     if !matches!(
@@ -1049,6 +1050,57 @@ mod tests {
 
     const DIRTY: &str = "resolver #1\n  nameserver[0] : 198.18.0.2\n";
     const TS: &str = "/usr/local/bin/tailscale";
+
+    #[test]
+    fn independent_restore_uses_the_legacy_pin_without_a_supervisor() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("nmd-independent-rollback-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        const PINNED: &str = "pre-start-20261117T000000Z.json";
+        let snapshot = r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}},"dns":{"status":"observed","scope_classification":"section_and_flag","resolvers":[{"scope":"global","nameservers":["192.0.2.53"]}],"services":[]}}"#;
+        write_snapshot(&dir, snapshot);
+        write_fixture(dir.join("pre-start-20261117T000001Z.json"), "{}").unwrap();
+        let pin = r#"{"snapshot":"pre-start-20261117T000000Z.json"}"#;
+        write_fixture(dir.join(PIN_FILE), pin).unwrap();
+        let mut host = Table {
+            dns: "resolver #1\n  nameserver[0] : 192.0.2.53\n".into(),
+            prefs: r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}"#.into(),
+            ..Table::default()
+        };
+
+        // A failed interlock must stop before calling any host mutation.
+        fs::create_dir(dir.join(ENGAGED_FILE)).unwrap();
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap_err().code,
+            "rollback_engaged_write_failed"
+        );
+        assert!(host.mutations.is_empty() && host.signals.is_empty());
+        fs::remove_dir(dir.join(ENGAGED_FILE)).unwrap();
+
+        let report = rollback(&dir, &mut host, TS).unwrap();
+        assert_eq!(report.snapshot, PINNED);
+        assert_eq!(report.result, "rollback_restored");
+        assert!(report.steps.contains(&"global_resolvers_match".into()));
+        assert!(report.steps.contains(&"tailscale_prefs_match".into()));
+        assert_eq!(
+            fs::read_to_string(dir.join(ENGAGED_FILE)).unwrap().trim(),
+            PINNED
+        );
+        assert_eq!(fs::read_to_string(dir.join(PIN_FILE)).unwrap(), pin);
+        assert_eq!(fs::read_to_string(dir.join(PINNED)).unwrap(), snapshot);
+
+        host.mutations.clear();
+        fs::remove_file(dir.join(PINNED)).unwrap();
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap_err().code,
+            "snapshot_missing"
+        );
+        assert!(host.mutations.is_empty() && host.signals.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn pinned_rollback_retries_failed_cache_flush_without_rewriting_settings() {

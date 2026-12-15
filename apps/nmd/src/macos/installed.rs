@@ -62,7 +62,7 @@ fn run_installed(exe: &Path, args: &[OsString]) -> i32 {
             home,
         }) => supervise(&config, &state, &home),
         Some(CommandKind::RunUser { config, home }) => run_user(&config, &home),
-        Some(CommandKind::Rollback { state, home }) => rollback_command(&state, &home),
+        Some(CommandKind::Rollback { state }) => rollback_command(&state),
         Some(CommandKind::ExecChild {
             state,
             ticket,
@@ -140,7 +140,6 @@ enum CommandKind {
     },
     Rollback {
         state: PathBuf,
-        home: PathBuf,
     },
     ExecChild {
         state: PathBuf,
@@ -196,12 +195,11 @@ fn parse_command(args: &[OsString]) -> Option<CommandKind> {
             state: PathBuf::from(&args[4]),
             ticket: args[6].to_str()?.into(),
         })
-    } else if args.first().is_some_and(|arg| arg == "macos")
-        && args.get(1).is_some_and(|arg| arg == "rollback")
-    {
-        Some(CommandKind::Rollback {
-            state: arg_after(args, "--state-dir")?,
-            home: arg_after(args, "--home").unwrap_or_else(|| PathBuf::from("/")),
+    } else if let [platform, action, flag, path] = args {
+        (platform == "macos" && action == "rollback" && flag == "--state-dir").then(|| {
+            CommandKind::Rollback {
+                state: PathBuf::from(path),
+            }
         })
     } else {
         None
@@ -211,7 +209,7 @@ fn parse_command(args: &[OsString]) -> Option<CommandKind> {
 fn operator_step() -> i32 {
     let _ = writeln!(
         std::io::stderr(),
-        "ERROR: Rust rollback could not restore the network. Run: sudo nmd macos rollback"
+        "ERROR: Rust rollback incomplete. Preserve the snapshot and follow the macOS manual recovery instructions."
     );
     2
 }
@@ -1038,8 +1036,8 @@ pub(super) fn terminate_command(mut child: std::process::Child) {
     });
 }
 
-pub(super) fn rollback_command(state: &Path, home: &Path) -> i32 {
-    if !state.is_absolute() || is_checkout_build(state) || is_checkout_build(home) {
+pub(super) fn rollback_command(state: &Path) -> i32 {
+    if !state.is_absolute() || is_checkout_build(state) {
         return error_line("unsafe_path_component");
     }
     if current_euid() != Some(0) {
@@ -1060,7 +1058,10 @@ pub(super) fn rollback_command(state: &Path, home: &Path) -> i32 {
                 operator_step()
             }
         }
-        Err(_) => operator_step(),
+        Err(error) => {
+            error_line(&error.code);
+            operator_step()
+        }
     }
 }
 
@@ -1274,6 +1275,29 @@ fn run_user(config: &Path, home: &Path) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_rollback_accepts_only_an_explicit_state_argument() {
+        let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(matches!(
+            parse_command(&args(&["macos", "rollback", "--state-dir", "/path with spaces"])),
+            Some(CommandKind::Rollback { state }) if state == Path::new("/path with spaces")
+        ));
+        for invalid in [
+            vec!["macos", "rollback"],
+            vec!["macos", "rollback", "--home", "/"],
+            vec![
+                "macos",
+                "rollback",
+                "--state-dir",
+                "/a",
+                "--state-dir",
+                "/b",
+            ],
+        ] {
+            assert!(parse_command(&args(&invalid)).is_none());
+        }
+    }
 
     #[test]
     fn a_checkout_binary_is_not_the_native_daemon_even_if_the_name_is_nmd() {
