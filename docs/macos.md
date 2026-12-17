@@ -83,6 +83,8 @@ macOS 支持 `bootstrap --manager-only`、`update`、`apply` / `refresh` 与 `de
 
 Tailscale 更新或重启时，接管健康检查会区分后端未就绪、Tailnet 路由、Exit Node 偏好、DNS 和代理问题。短暂失联在现有故障阈值内恢复时继续接管；超过阈值则退出接管。自动回退先停止受管 Mihomo，再等待两个间隔 2 秒的采样都确认 Tailscale 在线、存在默认路由且 Tailnet 接口一致，之后才恢复原快照中的网络设置并读回校验。等待期间保持 `needs_rollback`，不会启动 VPN、切换到新的 Exit Node 或重新接管；手动回退仍保留原行为。
 
+默认 IPv4 路由比较只在原 Exit Node 偏好读回一致、旧与当前 Tailnet 接口可辨认时，容许该接口上唯一一条默认路由的数字 `link#` 编号变化。实际网关变化、路径缺失或额外路径仍算失败；路由读回通过不等于实际出口请求通过。
+
 用 `nmd macos daemon status` 查看 `last_health_failure`（最近导致故障的健康检查）和 `rollback_checks`（最近一次回退的失败原因，不含地址或服务名）。恢复后确认原出口的实际请求可用，再决定是否显式重新接管。实机验收只在有本地控制台的隔离 Mac 上做：用一次短重启检查接管是否保留，再用超过阈值的中断检查等待、同一快照恢复及不自动接管。
 `start` 在任务未加载时会 bootstrap，所以未加载的 root 管理器会被 `apply` 拉起。
 用户 LaunchAgent 不在这次重载里。`install`（monitor）、`adopt`、`source`、顶层网络命令

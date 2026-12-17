@@ -730,7 +730,7 @@ fn confirm_global(
     }
 }
 
-fn verify_routes(snapshot: &Json, host: &mut dyn Host) -> Option<bool> {
+fn verify_routes(snapshot: &Json, host: &mut dyn Host, same_exit: bool) -> Option<bool> {
     let ipv4 = object_get(object_get(snapshot, "routes")?, "inet")?;
     if object_get(ipv4, "status").and_then(Json::as_str) != Some("observed") {
         return None;
@@ -780,7 +780,57 @@ fn verify_routes(snapshot: &Json, host: &mut dyn Host) -> Option<bool> {
             Some((gateway, iface))
         })
         .collect::<Option<BTreeSet<_>>>();
-    Some(expected.as_ref() == Some(&live.defaults))
+    Some(expected.is_some_and(|expected| {
+        defaults_match(
+            &expected,
+            &live.defaults,
+            live.tailnet_interface.filter(|_| {
+                same_exit
+                    && tailnet
+                        .and_then(|row| object_get(row, "interface"))
+                        .and_then(Json::as_str)
+                        .is_some_and(is_utun)
+            }),
+        )
+    }))
+}
+
+fn defaults_match(
+    expected: &BTreeSet<(&str, &str)>,
+    live: &BTreeSet<(&str, &str)>,
+    confirmed_tailnet: Option<&str>,
+) -> bool {
+    if expected == live {
+        return true;
+    }
+    let Some(tailnet) = confirmed_tailnet.filter(|iface| is_utun(iface)) else {
+        return false;
+    };
+    let tailnet_default = |routes: &BTreeSet<(&str, &str)>| {
+        routes.iter().filter(|(_, iface)| *iface == tailnet).count() == 1
+    };
+    if !tailnet_default(expected) || !tailnet_default(live) {
+        return false;
+    }
+    let is_link = |(gateway, iface): &(&str, &str)| {
+        *iface == tailnet
+            && gateway
+                .strip_prefix("link#")
+                .and_then(|number| {
+                    number.parse::<u32>().ok().filter(|index| {
+                        *index > 0 && number.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                })
+                .is_some()
+    };
+    // Only one difference in each direction is allowed. Keep every other route
+    // exact and do not collapse multiple paths into one.
+    let mut missing = expected.difference(live);
+    let mut extra = live.difference(expected);
+    missing.next().is_some_and(is_link)
+        && extra.next().is_some_and(is_link)
+        && missing.next().is_none()
+        && extra.next().is_none()
 }
 
 fn is_utun(name: &str) -> bool {
@@ -956,8 +1006,11 @@ pub(super) fn rollback_snapshot(
     let exit_node_cli = object_get(&tail, "exit_node_cli").and_then(Json::as_str);
     let (restored, mut failures) = restore_tailscale(&prefs, tailscale, host, exit_node_cli);
     steps.extend(restored);
+    let mut same_exit = false;
     if object_get(&prefs, "status").and_then(Json::as_str) == Some("observed") {
         if verify_tailscale(tailscale, &prefs, host) {
+            let (id, ip) = exit_identity(&prefs);
+            same_exit = id.is_some() || ip.is_some();
             steps.push("tailscale_prefs_match".into());
         } else {
             steps.push("tailscale_prefs_readback:failed".into());
@@ -1000,7 +1053,7 @@ pub(super) fn rollback_snapshot(
             observed,
         });
     }
-    match verify_routes(&snapshot, host) {
+    match verify_routes(&snapshot, host, same_exit) {
         Some(true) => steps.push("ipv4_routes_present".into()),
         Some(false) => {
             steps.push("ipv4_routes_readback:failed".into());
@@ -1592,7 +1645,61 @@ resolver #1\n\
             "rollback_restored"
         );
         assert!(host.table.mutations.is_empty());
+        write_snapshot(
+            &dir,
+            r#"{
+                "schema_version":1,
+                "tailscale":{"prefs":{"status":"observed","ExitNodeID":"n-test","ExitNodeIP":"","CorpDNS":true}},
+                "dns":{"services":[]},
+                "routes":{"inet":{"status":"observed","default":[
+                    {"gateway":"192.0.2.1","interface":"en0"},
+                    {"gateway":"link#14","interface":"utun4"}
+                ],"tailnet":{"status":"observed","interface":"utun4"}}}
+            }"#,
+        );
+        host.routes = "Destination Gateway Flags Netif\ndefault link#22 UCSIg utun9\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#22 UCS utun9\n".into();
+        let mismatched = rollback(&dir, &mut host, TS).unwrap();
+        assert!(mismatched
+            .steps
+            .iter()
+            .any(|s| s == "ipv4_routes_readback:failed"));
+        host.table.prefs = r#"{"ExitNodeID":"n-test","ExitNodeIP":"","CorpDNS":true}"#.into();
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap().result,
+            "rollback_restored"
+        );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_link_id_change_requires_the_same_confirmed_tailnet_exit() {
+        let baseline = BTreeSet::from([("192.0.2.1", "en0"), ("link#14", "utun2")]);
+        let renumbered = BTreeSet::from([("192.0.2.1", "en0"), ("link#22", "utun2")]);
+        assert!(defaults_match(&baseline, &renumbered, Some("utun2")));
+        assert!(!defaults_match(&baseline, &renumbered, None));
+        assert!(!defaults_match(&baseline, &renumbered, Some("utun9")));
+        for routes in [
+            vec![("192.0.2.1", "en0")],
+            vec![("192.0.2.1", "en0"), ("100.64.0.1", "utun2")],
+            vec![("192.0.2.2", "en0"), ("link#22", "utun2")],
+            vec![("192.0.2.1", "en0"), ("link#bad", "utun2")],
+            vec![
+                ("192.0.2.1", "en0"),
+                ("link#22", "utun2"),
+                ("link#23", "utun2"),
+            ],
+            vec![
+                ("192.0.2.1", "en0"),
+                ("link#22", "utun2"),
+                ("link#23", "en1"),
+            ],
+        ] {
+            assert!(!defaults_match(
+                &baseline,
+                &routes.into_iter().collect(),
+                Some("utun2")
+            ));
+        }
     }
 
     #[test]
