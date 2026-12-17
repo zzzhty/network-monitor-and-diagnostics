@@ -356,23 +356,12 @@ fn status(root: &Path, index: bool) -> i32 {
             Ok(paths) => paths,
             Err(e) => return crate::output::error_line(e),
         };
-        let path = |key: &str| {
-            paths
-                .as_ref()
-                .and_then(|p| get(p, key))
-                .cloned()
-                .unwrap_or(Null)
-        };
         return json(
-            &Json::object([
-                ("installed", Bool(paths.is_some())),
-                ("root_plist", path("root_plist")),
-                ("user_plist", path("user_plist")),
-                (
-                    "daemon",
-                    rpc("status", 1500).unwrap_or_else(|e| ipc_error(e, false)),
-                ),
-            ]),
+            &status_report(
+                paths.as_ref(),
+                saved_on_boot(&config_path(root)),
+                rpc("status", 1500).unwrap_or_else(|e| ipc_error(e, false)),
+            ),
             false,
         );
     }
@@ -401,8 +390,11 @@ fn status(root: &Path, index: bool) -> i32 {
         Err(_) => "收据读不出",
     };
     let supervisor = supervisor_text(rpc("status", 1500));
+    let configured = saved_on_boot(&config_path(root))
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "未知（配置缺失或无法安全读取）".into());
     print_line(&format!(
-        "{revision}\n{receipt}\n{supervisor}\n采集快照：nmd monitor status
+        "{revision}\n{receipt}\n已保存的 on_boot: {configured}\n{supervisor}\n采集快照：nmd monitor status
 合成快照：nmd monitor status --dry-run
 桌面壳：nmd desktop status
 本机样本：nmd machine status
@@ -412,11 +404,52 @@ fn status(root: &Path, index: bool) -> i32 {
     ))
 }
 
+fn saved_on_boot(path: &Path) -> Option<bool> {
+    let doc = settings::load(path).ok()?;
+    match get(get(&doc, "takeover")?, "on_boot")? {
+        Bool(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn status_report(paths: Option<&Json>, configured: Option<bool>, daemon: Json) -> Json {
+    let path = |key: &str| paths.and_then(|p| get(p, key)).cloned().unwrap_or(Null);
+    let at_start = match get(&daemon, "on_boot") {
+        Some(Bool(value)) if get(&daemon, "error").is_none() => Bool(*value),
+        _ => Null,
+    };
+    Json::object([
+        ("installed", Bool(paths.is_some())),
+        ("root_plist", path("root_plist")),
+        ("user_plist", path("user_plist")),
+        ("on_boot_configured", configured.map(Bool).unwrap_or(Null)),
+        ("on_boot_at_daemon_start", at_start),
+        ("daemon", daemon),
+    ])
+}
+
+#[test]
+fn status_distinguishes_saved_and_startup_boot_policy() {
+    let daemon = Json::object([("on_boot", Bool(false)), ("takeover_active", Bool(true))]);
+    let report = status_report(None, Some(true), daemon.clone());
+    assert_eq!(get(&report, "on_boot_configured"), Some(&Bool(true)));
+    assert_eq!(get(&report, "on_boot_at_daemon_start"), Some(&Bool(false)));
+    assert_eq!(get(&report, "daemon"), Some(&daemon));
+
+    let unavailable = Json::object([("error", text("daemon_unavailable"))]);
+    let report = status_report(None, Some(false), unavailable);
+    assert_eq!(get(&report, "on_boot_configured"), Some(&Bool(false)));
+    assert_eq!(get(&report, "on_boot_at_daemon_start"), Some(&Null));
+    let report = status_report(None, None, daemon);
+    assert_eq!(get(&report, "on_boot_configured"), Some(&Null));
+    assert_eq!(get(&report, "on_boot_at_daemon_start"), Some(&Bool(false)));
+}
+
 fn supervisor_text(reply: Result<Json, Failure>) -> String {
     let doc=match reply{
-        Err(Failure::Absent)=>return "套接字: 没有应答\n接管: 套接字没有应答，所以不知道\n运行中的 on_boot: 套接字没有应答，不读 daemon.json。".into(),
+        Err(Failure::Absent)=>return "套接字: 没有应答\n接管: 套接字没有应答，所以不知道\n守护启动时读取的 on_boot: 套接字没有应答，不读 daemon.json。".into(),
         Ok(doc) if get(&doc,"error").is_none() && matches!(get(&doc,"takeover_active"),Some(Bool(_)))=>doc,
-        _=>return "套接字: 读不清\n接管: 读不清。不把这当成已停止\n运行中的 on_boot: 套接字读不清，不读 daemon.json。".into()
+        _=>return "套接字: 读不清\n接管: 读不清。不把这当成已停止\n守护启动时读取的 on_boot: 套接字读不清，不读 daemon.json。".into()
     };
     let active = get(&doc, "takeover_active") == Some(&Bool(true));
     let state = if active {
@@ -428,7 +461,7 @@ fn supervisor_text(reply: Result<Json, Failure>) -> String {
         Some(Bool(v)) => format!("{v}。改它仍只用 nmd macos daemon on-boot。"),
         _ => "回复里没有布尔，不读 daemon.json。".into(),
     };
-    let mut result = format!("套接字: 有应答\n接管: {state}\n运行中的 on_boot: {boot}");
+    let mut result = format!("套接字: 有应答\n接管: {state}\n守护启动时读取的 on_boot: {boot}");
     if let Some(phase @ ("direct" | "starting" | "active" | "needs_rollback" | "rolled_back")) =
         get(&doc, "phase").and_then(Json::as_str)
     {
@@ -438,6 +471,31 @@ fn supervisor_text(reply: Result<Json, Failure>) -> String {
         }
     }
     result
+}
+
+#[test]
+fn saved_boot_policy_requires_a_trusted_boolean_config() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("daemon.json");
+    assert_eq!(saved_on_boot(&path), None);
+    let write = |value: &str| {
+        let input = Json::object([("server", text("100.64.1.5")), ("port", Int(1080))]);
+        let inputs = prepare::inputs(&input).unwrap();
+        let doc = new_config(&inputs, None).unwrap();
+        let doc = dumps(&doc, Some(2)).unwrap();
+        let doc = doc.replace("\"on_boot\": false", &format!("\"on_boot\": {value}"));
+        std::fs::write(&path, doc).unwrap();
+    };
+    write("true");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(saved_on_boot(&path), Some(true));
+    write(r#""true""#);
+    assert_eq!(saved_on_boot(&path), None);
+    write("false");
+    assert_eq!(saved_on_boot(&path), Some(false));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert_eq!(saved_on_boot(&path), None);
 }
 
 #[test]

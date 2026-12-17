@@ -320,6 +320,10 @@ nmd macos daemon on-boot on
 
 这三条只读或只写 `daemon.json` 里的 JSON 布尔值。`on` 写成 `true`，`off` 写成 `false`，不带参数或 `status` 只打印。字符串 `"true"` / `"false"` 不会被接受。配置缺失、不是合法 JSON、字段类型不对、属主不是当前用户、组或其他人可写、或路径上有符号链接时，命令失败并且不另造一份配置。不要用 sudo 或 root 跑。
 
+写入后立即运行 `nmd macos daemon on-boot status` 回读，不需要固定等待。`nmd macos daemon status` 分别报告 `on_boot_configured`（当前已保存的配置）和 `on_boot_at_daemon_start`（守护启动时读到的值）；原 `daemon.on_boot` 仍表示后者。配置读不到或守护没有提供布尔值时，对应字段为 `null`，不把未知当成关闭。两值短期或长期不一致均不表示写入失败，也不用为读回而重启守护。
+
+接管验收是另一件事：在本地控制台执行 `takeover-start --rollback-after 5m` 后，以 2 秒间隔查询 `daemon status`，最多等 30 秒；同时看到 `phase=active` 与 `takeover_active=true` 才继续测连通性。出现回退状态或超时就停止验收并核对网络，不重复启动接管。开机策略回读或同次开机的手动接管都不能代替实际重启验收。
+
 把标志改成 true 不会加载 LaunchDaemon，也不会开始接管，不改路由、DNS、代理或 Tailscale。默认构建只报告该配置。已启用的 Rust 常驻版在下一次真实开机检查网络后才自动接管。 对仍使用旧 Python 守护的安装，之后的 `nmd macos daemon start` 或 `nmd apply`，只有在管理器把这次启动当成新的一次开机时，才可能马上开始接管。同一次开机里已经跑过管理器时，再 `start` 或 `apply` 通常不会因此接管；下一次真正开机，且上次结果不在抑制名单里，才会按 `on_boot` 开始。若在第一次 `install` 或 `start` 之前就把标志设成 true，那次启动没有旧的开机记录，会被当成新的一次开机，可能马上接管。不想这样，就保持默认 false，等管理器已经起来再改。
 
 ### 6. 记录版本
