@@ -762,183 +762,130 @@ mod tests {
     }
 
     #[test]
-    fn validation_matches_python_load_config() {
+    fn validation_preserves_legacy_config_contract() {
         let root = std::env::temp_dir().join(format!("nmd-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let cases: &[(&str, &[u8])] = &[
-            ("empty", b""),
-            ("obj", b"{}"),
-            ("array", b"[]"),
-            ("num", b"1"),
-            ("true", b"true"),
-            ("schema0", b"{\"schema_version\":0}"),
-            ("schema-float", b"{\"schema_version\":1.0}"),
-            ("schema-bool", b"{\"schema_version\":true}"),
-            ("interval-bool", b"{\"interval_seconds\":true}"),
-            ("interval-low", b"{\"interval_seconds\":4}"),
-            ("interval-float", b"{\"interval_seconds\":30.0}"),
-            ("interval-nan", b"{\"interval_seconds\":NaN}"),
-            ("max-float", b"{\"max_samples\":100.5}"),
-            ("max-whole-float", b"{\"max_samples\":100.0}"),
-            ("max-low", b"{\"max_samples\":99}"),
-            ("probes-null", b"{\"probes\":null}"),
-            ("dup", b"{\"schema_version\":1,\"schema_version\":1}"),
-            ("nested-dup", b"{\"probes\":[{\"id\":\"a\",\"id\":\"b\",\"type\":\"dns\",\"target\":\"example.com\"}]}"),
-            ("bad-json", b"{"),
-            ("bom", b"\xef\xbb\xbf{\"schema_version\":1}"),
-            ("bad-utf", b"\xff"),
-            ("extra", b"{\"nope\":1}"),
-            ("local-id", b"{\"probes\":[{\"id\":\"local\",\"type\":\"dns\",\"target\":\"example.com\"}]}"),
-            ("dup-id", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com\"},{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com\"}]}"),
-            ("enabled-str", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com\",\"enabled\":\"yes\"}]}"),
-            ("path-missing", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com\"}]}"),
-            ("tcp-no-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com\"}]}"),
-            ("tcp-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:443\"}]}"),
-            ("tcp-empty-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:\"}]}"),
-            ("tcp-leading-zero-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:080\"}]}"),
-            ("dns-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com:53\"}]}"),
-            ("http-ok", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com/health\"}]}"),
-            ("http-bad", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"example.com\"}]}"),
-            ("http-empty-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com:/health\"}]}"),
-            ("http-upper", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"HTTP://Example.COM/Health\"}]}"),
-            ("proxy-ok", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com/\",\"path\":\"proxy\",\"proxy\":\"socks5h://127.0.0.1:7890\"}]}"),
-            ("proxy-tcp", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:1\",\"path\":\"proxy\",\"proxy\":\"http://127.0.0.1:1\"}]}"),
-            ("unexpected-proxy", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com/\",\"proxy\":\"http://127.0.0.1:1\"}]}"),
-            ("userinfo", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://user@example.com/\"}]}"),
-            ("empty-user", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://@example.com/\"}]}"),
-            ("query", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com/?a\"}]}"),
-            ("fragment", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com/#a\"}]}"),
-            ("port-zero", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:0\"}]}"),
-            ("port-big", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:65536\"}]}"),
-            ("percent", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://ex%61mple.com/\"}]}"),
-            ("ipv6", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[::1]/\"}]}"),
-            ("ipv6-name", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[example.com]/\"}]}"),
-            ("ipv6-bad", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[::gg]/\"}]}"),
-            ("ipv6-v4", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[192.0.2.1]/\"}]}"),
-            ("ipv6-future", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[v1.example]/\"}]}"),
-            ("ipv6-future-bad", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[v.example]/\"}]}"),
-            ("ipv6-bare", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://::1/\"}]}"),
-            ("ipv6-bare-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://::1:80/\"}]}"),
-            ("double-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com:1:2/\"}]}"),
-            ("dns-v6", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"::1\"}]}"),
-            ("macos-zone", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"fe80::1%eth0\",\"port\":443}}}"),
-            ("macos-zone-v4", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"192.0.2.1%eth0\",\"port\":443}}}"),
-            ("lone-surrogate", b"\"\\ud800\""),
-            ("raw-control", b"{\"schema_version\":1,\"x\":\"\n\"}"),
-            ("disabled", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com\",\"enabled\":false}]}"),
-            ("macos-null", b"{\"macos_readonly\":null}"),
-            ("macos-off", b"{\"macos_readonly\":{\"enabled\":false}}"),
-            ("macos-host", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"example.com\",\"port\":443}}}"),
-            ("macos-ip", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"192.0.2.1\",\"port\":443}}}"),
-            ("macos-zero", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"192.168.001.1\",\"port\":443}}}"),
-            ("macos-ssh", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"192.0.2.1\",\"port\":22}}}"),
-            ("macos-v6", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"2001:db8::1\",\"port\":443}}}"),
-            ("macos-extra", b"{\"macos_readonly\":{\"enabled\":false,\"nope\":1}}"),
-            ("space", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"ex ample.com\"}]}"),
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("empty", b"", "JSONDecodeError"),
+            ("obj", b"{}", "ok 0"),
+            ("array", b"[]", "ValueError invalid_config_keys"),
+            ("num", b"1", "ValueError invalid_config_keys"),
+            ("true", b"true", "ValueError invalid_config_keys"),
+            ("schema0", b"{\"schema_version\":0}", "ValueError unsupported_schema"),
+            ("schema-float", b"{\"schema_version\":1.0}", "ValueError unsupported_schema"),
+            ("schema-bool", b"{\"schema_version\":true}", "ValueError unsupported_schema"),
+            ("interval-bool", b"{\"interval_seconds\":true}", "ValueError invalid_interval_seconds"),
+            ("interval-low", b"{\"interval_seconds\":4}", "ValueError invalid_interval_seconds"),
+            ("interval-float", b"{\"interval_seconds\":30.0}", "ok 0"),
+            ("interval-nan", b"{\"interval_seconds\":NaN}", "ValueError invalid_interval_seconds"),
+            ("max-float", b"{\"max_samples\":100.5}", "ValueError invalid_max_samples"),
+            ("max-whole-float", b"{\"max_samples\":100.0}", "ValueError invalid_max_samples"),
+            ("max-low", b"{\"max_samples\":99}", "ValueError invalid_max_samples"),
+            ("probes-null", b"{\"probes\":null}", "ValueError invalid_probes"),
+            ("dup", b"{\"schema_version\":1,\"schema_version\":1}", "ValueError duplicate_config_key"),
+            ("nested-dup", b"{\"probes\":[{\"id\":\"a\",\"id\":\"b\",\"type\":\"dns\",\"target\":\"example.com\"}]}", "ValueError duplicate_config_key"),
+            ("bad-json", b"{", "JSONDecodeError"),
+            ("bom", b"\xef\xbb\xbf{\"schema_version\":1}", "ok 0"),
+            ("bad-utf", b"\xff", "UnicodeDecodeError"),
+            ("extra", b"{\"nope\":1}", "ValueError invalid_config_keys"),
+            ("local-id", b"{\"probes\":[{\"id\":\"local\",\"type\":\"dns\",\"target\":\"example.com\"}]}", "ValueError invalid_probe_id"),
+            ("dup-id", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com\"},{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com\"}]}", "ValueError invalid_probe_id"),
+            ("enabled-str", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com\",\"enabled\":\"yes\"}]}", "ValueError invalid_enabled"),
+            ("path-missing", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com\"}]}", "ok 1"),
+            ("tcp-no-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com\"}]}", "ValueError port_required"),
+            ("tcp-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:443\"}]}", "ok 1"),
+            ("tcp-empty-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:\"}]}", "ValueError port_required"),
+            ("tcp-leading-zero-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:080\"}]}", "ok 1"),
+            ("dns-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com:53\"}]}", "ValueError invalid_target"),
+            ("http-ok", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com/health\"}]}", "ok 1"),
+            ("http-bad", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"example.com\"}]}", "ValueError invalid_url"),
+            ("http-empty-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com:/health\"}]}", "ok 1"),
+            ("http-upper", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"HTTP://Example.COM/Health\"}]}", "ok 1"),
+            ("proxy-ok", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com/\",\"path\":\"proxy\",\"proxy\":\"socks5h://127.0.0.1:7890\"}]}", "ok 1"),
+            ("proxy-tcp", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:1\",\"path\":\"proxy\",\"proxy\":\"http://127.0.0.1:1\"}]}", "ValueError proxy_requires_http"),
+            ("unexpected-proxy", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com/\",\"proxy\":\"http://127.0.0.1:1\"}]}", "ValueError unexpected_proxy"),
+            ("userinfo", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://user@example.com/\"}]}", "ValueError invalid_url"),
+            ("empty-user", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://@example.com/\"}]}", "ValueError invalid_url"),
+            ("query", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com/?a\"}]}", "ValueError invalid_url"),
+            ("fragment", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com/#a\"}]}", "ValueError invalid_url"),
+            ("port-zero", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:0\"}]}", "ValueError invalid_url"),
+            ("port-big", b"{\"probes\":[{\"id\":\"a\",\"type\":\"tcp\",\"target\":\"example.com:65536\"}]}", "ValueError invalid_url"),
+            ("percent", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://ex%61mple.com/\"}]}", "ValueError invalid_url"),
+            ("ipv6", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[::1]/\"}]}", "ok 1"),
+            ("ipv6-name", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[example.com]/\"}]}", "ValueError invalid_url"),
+            ("ipv6-bad", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[::gg]/\"}]}", "ValueError invalid_url"),
+            ("ipv6-v4", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[192.0.2.1]/\"}]}", "ValueError invalid_url"),
+            ("ipv6-future", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[v1.example]/\"}]}", "ok 1"),
+            ("ipv6-future-bad", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://[v.example]/\"}]}", "ValueError invalid_url"),
+            ("ipv6-bare", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://::1/\"}]}", "ValueError invalid_url"),
+            ("ipv6-bare-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://::1:80/\"}]}", "ValueError invalid_url"),
+            ("double-port", b"{\"probes\":[{\"id\":\"a\",\"type\":\"http\",\"target\":\"http://example.com:1:2/\"}]}", "ValueError invalid_url"),
+            ("dns-v6", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"::1\"}]}", "ValueError invalid_url"),
+            ("macos-zone", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"fe80::1%eth0\",\"port\":443}}}", "ok 0"),
+            ("macos-zone-v4", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"192.0.2.1%eth0\",\"port\":443}}}", "ValueError invalid_macos_readonly"),
+            ("lone-surrogate", b"\"\\ud800\"", "ValueError invalid_config_keys"),
+            ("raw-control", b"{\"schema_version\":1,\"x\":\"\n\"}", "JSONDecodeError"),
+            ("disabled", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"example.com\",\"enabled\":false}]}", "ok 1"),
+            ("macos-null", b"{\"macos_readonly\":null}", "ok 0"),
+            ("macos-off", b"{\"macos_readonly\":{\"enabled\":false}}", "ok 0"),
+            ("macos-host", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"example.com\",\"port\":443}}}", "ValueError invalid_macos_readonly"),
+            ("macos-ip", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"192.0.2.1\",\"port\":443}}}", "ok 0"),
+            ("macos-zero", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"192.168.001.1\",\"port\":443}}}", "ValueError invalid_macos_readonly"),
+            ("macos-ssh", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"192.0.2.1\",\"port\":22}}}", "ValueError ssh_port_not_allowed"),
+            ("macos-v6", b"{\"macos_readonly\":{\"enabled\":true,\"vps\":{\"host\":\"2001:db8::1\",\"port\":443}}}", "ok 0"),
+            ("macos-extra", b"{\"macos_readonly\":{\"enabled\":false,\"nope\":1}}", "ValueError invalid_macos_readonly"),
+            ("space", b"{\"probes\":[{\"id\":\"a\",\"type\":\"dns\",\"target\":\"ex ample.com\"}]}", "ValueError invalid_target"),
         ];
-        for (index, (_name, bytes)) in cases.iter().enumerate() {
-            std::fs::write(root.join(format!("{index}.json")), bytes).unwrap();
+        // Capture the legacy loader's exact results without invoking it in tests.
+        for (name, bytes, expected) in cases {
+            let file = root.join(format!("{name}.json"));
+            std::fs::write(&file, bytes).unwrap();
+            assert_eq!(outcome(&file), *expected, "{name}");
         }
-        let encoded = encoded_configs();
-        let encoded_start = cases.len();
-        for (offset, (_name, bytes)) in encoded.iter().enumerate() {
-            std::fs::write(root.join(format!("{}.json", encoded_start + offset)), bytes).unwrap();
+        let file = root.join("generated.json");
+        for (name, bytes) in encoded_configs() {
+            let expected = match name {
+                "utf16-odd" => "UnicodeDecodeError",
+                "utf16-dup" => "ValueError duplicate_config_key",
+                "utf16-surrogate" => "ValueError invalid_config_keys",
+                "utf16-surrogate-text" => "JSONDecodeError",
+                _ => "ok 0",
+            };
+            std::fs::write(&file, bytes).unwrap();
+            assert_eq!(outcome(&file), expected, "{name}");
         }
-        // 30_000 containers fit in the 64 KiB cap. CPython 3.12 raises
-        // RecursionError there; a newer macOS build still parses it and then
-        // rejects the array. That depth is covered without comparing hosts.
-        let mid_index = encoded_start + encoded.len();
         let mut mid = vec![b'['; 2_000];
         mid.extend(std::iter::repeat_n(b']', 2_000));
-        std::fs::write(root.join(format!("{mid_index}.json")), mid).unwrap();
-        let mut probes = String::from("{\"probes\":[");
-        for index in 0..17 {
-            if index > 0 {
-                probes.push(',');
-            }
-            probes.push_str(&format!(
-                "{{\"id\":\"p{index}\",\"type\":\"dns\",\"target\":\"example.com\"}}"
-            ));
-        }
-        probes.push_str("]}");
-        std::fs::write(root.join("17.json"), probes).unwrap();
-        let small = b"{\"schema_version\":1}";
-        let mut exact = small.to_vec();
-        exact.resize(65536, b' ');
-        std::fs::write(root.join("18.json"), exact).unwrap();
-        let mut big = small.to_vec();
-        big.resize(65537, b' ');
-        std::fs::write(root.join("19.json"), big).unwrap();
-        let sub = root.join("subdir");
-        std::fs::create_dir(&sub).unwrap();
-
-        let script = r#"
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-import nmd_monitor
-root = Path(sys.argv[2])
-paths = sorted((p for p in root.glob("*.json")), key=lambda p: int(p.stem))
-paths.append(root / "subdir")
-for path in paths:
-    try:
-        cfg = nmd_monitor.load_config(path)
-        print(f"{path.name}\tok {len(cfg['probes'])}")
-    except Exception as exc:
-        if type(exc) is ValueError:
-            print(f"{path.name}\tValueError {exc}")
-        else:
-            print(f"{path.name}\t{type(exc).__name__}")
-"#;
-        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
-        let output = python_cmd()
-            .arg("-c")
-            .arg(script)
-            .arg(scripts)
-            .arg(&root)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let mut expected = std::collections::HashMap::new();
-        for line in String::from_utf8(output.stdout).unwrap().lines() {
-            let (name, result) = line.split_once('\t').unwrap();
-            expected.insert(name.to_string(), result.to_string());
-        }
-        for (index, (name, _)) in cases.iter().enumerate() {
-            let file = format!("{index}.json");
-            assert_eq!(outcome(&root.join(&file)), expected[&file], "{name}");
-        }
-        for (offset, (name, _)) in encoded.iter().enumerate() {
-            let file = format!("{}.json", encoded_start + offset);
-            assert_eq!(outcome(&root.join(&file)), expected[&file], "{name}");
-        }
-        let mid_file = format!("{mid_index}.json");
+        std::fs::write(&file, mid).unwrap();
         assert_eq!(
-            outcome(&root.join(&mid_file)),
-            expected[&mid_file],
-            "nested arrays python still parses"
+            outcome(&file),
+            "ValueError invalid_config_keys",
+            "deep array"
         );
+        let probes = (0..17)
+            .map(|i| format!(r#"{{"id":"p{i}","type":"dns","target":"example.com"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        std::fs::write(&file, format!(r#"{{"probes":[{probes}]}}"#)).unwrap();
         assert_eq!(
-            outcome(&root.join("17.json")),
-            expected["17.json"],
+            outcome(&file),
+            "ValueError invalid_probes",
             "seventeen probes"
         );
-        assert_eq!(
-            outcome(&root.join("18.json")),
-            expected["18.json"],
-            "65536 bytes"
-        );
-        assert_eq!(
-            outcome(&root.join("19.json")),
-            expected["19.json"],
-            "65537 bytes"
-        );
-        assert_eq!(outcome(&sub), expected["subdir"], "directory");
+        let mut data = br#"{"schema_version":1}"#.to_vec();
+        data.resize(65536, b' ');
+        std::fs::write(&file, &data).unwrap();
+        assert_eq!(outcome(&file), "ok 0", "65536 bytes");
+        data.push(b' ');
+        std::fs::write(&file, &data).unwrap();
+        assert_eq!(outcome(&file), "ValueError config_too_large", "65537 bytes");
+        let sub = root.join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        #[cfg(unix)]
+        assert_eq!(outcome(&sub), "IsADirectoryError");
+        #[cfg(windows)]
+        assert_eq!(outcome(&sub), "PermissionError");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1016,16 +963,5 @@ for path in paths:
             });
         }
         out
-    }
-
-    fn python_cmd() -> std::process::Command {
-        for name in ["python3", "python"] {
-            if let Ok(output) = std::process::Command::new(name).arg("--version").output() {
-                if output.status.success() {
-                    return std::process::Command::new(name);
-                }
-            }
-        }
-        panic!("python is required");
     }
 }

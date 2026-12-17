@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "component": "nmd-observability",
+  "read_only_gui": true,
+  "local_egress_control": false,
+  "commands": [
+    "monitor run",
+    "monitor status",
+    "monitor config-check",
+    "gui"
+  ],
+  "platform": "macos",
+  "supported_platforms": [
+    "linux",
+    "macos",
+    "windows"
+  ],
+  "network_mutations": false,
+  "native_desktop": false,
+  "local_observations": {
+    "interfaces": true,
+    "ipv4_routes": true,
+    "systemd_services": false
+  },
+  "background_service": true,
+  "background_mechanism": "launchd_daemon",
+  "limitations": [
+    "systemd_services_unsupported",
+    "network_management_unsupported",
+    "egress_sources_disabled"
+  ]
+}

@@ -10,7 +10,7 @@ Bash 入口按 Git 提交和文件权限选择 Rust 产物。源码检出可用 
 普通用户直接执行 `onboard`、`macos preflight` 和 `macos geodata ensure` 也走 Rust。预检只读。引导和补齐地理数据会按需下载，均不启动接管。用户工具保留旧配置的 `dns-mode=disabled`，Rust 常驻接管仍要求 native DNS。
 管理安装中，匹配的 Rust 产物可执行 `desktop install|uninstall|status`、`desktop autostart on|off` 和 `update --check`。检查更新支持 `--home` 选择已有安装，只获取并比较版本，不切换检出、不改待应用状态。
 使用[已校验的发布版](#1-管理安装)可通过 Rust 执行 `bootstrap --manager-only` 和 `update --home`。Rust 处理守护安装、卸载、启停、限时接管、`apply` 和 `refresh`。未安装常驻守护时直接记录当前版本。已安装时先准备地理数据和预检，再请求回退，确认恢复后才重载。守护收据损坏或重载失败时保留待应用状态并报错。
-构建发布版时仍需 Python 3.9+ 检查保留脚本。流式安装必须将 `NMD_MACOS_BINARY` 设为同提交已验证发布版的绝对路径。缺少匹配产物时，普通命令会提示重新构建。未经校验的构建只能检查更新，不能安装或升级。帮助、参数错误和误用 Linux 命令均由 Rust 处理。前台接管、`accept`、独立恢复及历史安装布局仍使用 Python。日常使用无需 Node 或 PyYAML。详见[阶段 12 执行顺序](rust-single-binary.md#阶段-12-macos-执行顺序)。
+构建发布版时仍需 Python 3.9+ 检查保留脚本。流式安装必须将 `NMD_MACOS_BINARY` 设为同提交已验证发布版的绝对路径。缺少匹配产物时，普通命令会提示重新构建。未经校验的构建只能检查更新，不能安装或升级。帮助、参数错误和误用 Linux 命令均由 Rust 处理。前台接管、`accept` 及历史安装布局仍使用 Python。固定快照的[独立恢复](#独立恢复)由已安装的 Rust 程序执行。日常使用无需 Node 或 PyYAML。详见[阶段 12 执行顺序](rust-single-binary.md#阶段-12-macos-执行顺序)。
 当前界面是浏览器面板；可选的用户级 Tauri 桌面壳（需 Rust 工具链）提供
 `~/Applications/NMD.app` 包装，见 [desktop.md](desktop.md)。
 
@@ -80,6 +80,12 @@ macOS 支持 `bootstrap --manager-only`、`update`、`apply` / `refresh` 与 `de
 回退没有完成时，`nmd macos daemon stop` 和 `takeover-stop` 失败，并且不会 bootout 仍在恢复的管理器。
 `on_boot` 只由 `nmd macos daemon on-boot` 修改。`apply` 不改这个字段。若它已经是 true，且这次启动被管理器当成新的一次开机，它可能开始接管。
 会话若停在 `active`、`starting` 或 `needs_rollback`，启动会先把那次回退做完。
+
+Tailscale 更新或重启时，接管健康检查会区分后端未就绪、Tailnet 路由、Exit Node 偏好、DNS 和代理问题。短暂失联在现有故障阈值内恢复时继续接管；超过阈值则退出接管。自动回退先停止受管 Mihomo，再等待两个间隔 2 秒的采样都确认 Tailscale 在线、存在默认路由且 Tailnet 接口一致，之后才恢复原快照中的网络设置并读回校验。等待期间保持 `needs_rollback`，不会启动 VPN、切换到新的 Exit Node 或重新接管；手动回退仍保留原行为。
+
+默认 IPv4 路由比较只在原 Exit Node 偏好读回一致、旧与当前 Tailnet 接口可辨认时，容许该接口上唯一一条默认路由的数字 `link#` 编号变化。实际网关变化、路径缺失或额外路径仍算失败；路由读回通过不等于实际出口请求通过。
+
+用 `nmd macos daemon status` 查看 `last_health_failure`（最近导致故障的健康检查）和 `rollback_checks`（最近一次回退的失败原因，不含地址或服务名）。恢复后确认原出口的实际请求可用，再决定是否显式重新接管。实机验收只在有本地控制台的隔离 Mac 上做：用一次短重启检查接管是否保留，再用超过阈值的中断检查等待、同一快照恢复及不自动接管。
 `start` 在任务未加载时会 bootstrap，所以未加载的 root 管理器会被 `apply` 拉起。
 用户 LaunchAgent 不在这次重载里。`install`（monitor）、`adopt`、`source`、顶层网络命令
 及 `monitor start/enable/install/...` 仍是 Linux 管理能力，在 macOS 明确报不支持。
@@ -245,7 +251,7 @@ nmd macos daemon install
 
 Rust 管理器以普通用户准备文件和核对收据，通过 `sudo` 调用固定路径的系统安装工具和 launchctl，写入 `/Library/LaunchDaemons` 并 `launchctl bootstrap` 系统任务。它不改 `on_boot`。因为上一步把标志留在 false，这次加载会启动 root 管理器，但不会开始接管。用户 LaunchAgent 写好后下次登录才生效，这次不启动它。`install` 自己不做上面的预检，所以先跑预检再安装。缺配置或仍是占位地址时，install 直接拒绝。
 
-新 plist 的 `ProgramArguments` 第一项是 root 拥有的 `/Library/Application Support/nmd/nmd`，不是检出里的 `target/debug` 或 `target/release`。安装助手把构建产物复制到那个路径，不执行源文件。复制前和启动时都检查父目录以及能被非 root 换掉的祖先：必须是真实目录、属主为 root、不是符号链接、组和其他人不可写。安装新建的目录按这个条件创建；已经存在但不满足的目录不改权限。Python 实现仍在 `scripts/`。默认构建上的 `takeover.start` 返回 `prepare_unavailable`，不清除 exit node，也不开始新的接管。完整的切网顺序仍是 `sudo nmd macos takeover`。Rust 回滚若不能把网络装回去，操作步骤仍是 `sudo nmd macos rollback`。睡眠唤醒和同秒重复回退仍未核实。
+新 plist 的 `ProgramArguments` 第一项是 root 拥有的 `/Library/Application Support/nmd/nmd`，不是检出里的 `target/debug` 或 `target/release`。安装助手把构建产物复制到那个路径，不执行源文件。复制前和启动时都检查父目录以及能被非 root 换掉的祖先：必须是真实目录、属主为 root、不是符号链接、组和其他人不可写。安装新建的目录按这个条件创建；已经存在但不满足的目录不改权限。Python 实现仍在 `scripts/`。默认构建上的 `takeover.start` 返回 `prepare_unavailable`，不清除 exit node，也不开始新的接管。完整的切网顺序仍是 `sudo nmd macos takeover`。需要脱离守护恢复时，使用下文的[独立恢复](#独立恢复)。睡眠唤醒和同秒重复回退仍未核实。
 
 #### Rust 常驻接管
 
@@ -255,7 +261,7 @@ Rust 管理器以普通用户准备文件和核对收据，通过 `sudo` 调用�
 2. 确保 `/Library/Application Support/nmd/` 及所有祖先为 root 所有且组和其他人不可写。管理员准备可信的同目录 `tailscale` 和 `mihomo`，以及 root 私有状态目录下的 `geodata/Country.mmdb` 和 `geodata/geosite.dat`。安装器不会下载这些特权组件。保留 Python 回退工具。
 3. 经明确授权后用 `nmd macos daemon on-boot off` 暂停原开机策略。按上述顺序停止旧作业，确认原网络恢复、旧进程退出和接管预检通过，再卸载旧守护。管理员在已核验的安装目录创建 root 独占写入的普通文件 `native-cutover.enabled`，内容为 `nmd-macos-resident-v1`。旧实验标记无效。按上文安装，核对两份 plist、已安装产物和 IPC 的 `resident_enabled=true`。每一步失败都停止并恢复原安装。
 4. 先用 `nmd macos daemon takeover-start --rollback-after 5m` 验证接管和手动停止后的原网络。按[隔离验收](macos-mihomo-tailscale.md#rust-隔离验收)核对 DNS、出口、代理、路由和真实请求。确认恢复后，按原策略决定是否执行 `nmd macos daemon on-boot on`。同次开机重载不会重新领取接管资格。用 `nmd macos daemon takeover-start` 显式开始无倒计时的常驻会话，仍由独立守卫保护。检查 `active`、Mihomo 进程归属、实际代理请求和网络状态。
-5. 下一次开机若启用了自动接管，守护可在已登录的 Tailscale 停止时主动请求连接。登录、连接、实际代理 TCP 和连续三次就绪共用 15 分钟。超时或取消后保持未接管。普通用户的 `nmd macos rollback --state-dir DIR` 通过受信安装的 Rust 程序恢复固定快照，DIR 必须指向原私有状态目录。保留 `sudo nmd macos rollback` 独立兼容入口。撤销授权前先用 `nmd macos daemon takeover-stop` 停止并核对原网，再停作业并移除管理员标记。恢复失败时保留现场，按原快照执行 Python 回退，不启动第二套守护。
+5. 下一次开机若启用了自动接管，守护可在已登录的 Tailscale 停止时主动请求连接。登录、连接、实际代理 TCP 和连续三次就绪共用 15 分钟。超时或取消后保持未接管。需要手动恢复时，使用下文的[独立恢复](#独立恢复)。撤销授权前先用 `nmd macos daemon takeover-stop` 停止并核对原网，再停作业并移除管理员标记。恢复失败时保留现场，核对原快照和本机网络，不启动第二套守护。
 
 已经 `stop` 过、需要再加载时：
 
@@ -264,6 +270,45 @@ nmd macos daemon start
 ```
 
 `start` 也要 sudo。它会先按需补齐地理数据，再做只读预检，通过后才加载。它同样不改 `on_boot`。
+
+#### 升级遇到未完成的旧回退
+
+正常升级不变：先让旧守护回退并停止，再经受管入口安装同提交的候选。仅当旧守护停在 `needs_rollback`、候选包含所需的恢复修复时，才使用下面的独立入口。它不会加载或停止 launchd，不会替换运行中的二进制，也不会启动新的接管。
+
+1. 在本地控制台保留独立联网和恢复手段。备份旧二进制、分别命名的两份 plist、配置、旧会话、pin 与快照。以系统 plist 的 `--state-dir` 为准，从原会话取得明确的快照名。不要使用最新快照代替。
+2. 以普通用户在干净检出构建候选，核对完整提交和 SHA-256。仅在已确认安装目录及其祖先由 root 控制、且不存在同名暂存文件（包括符号链接）时，管理员可用 `sudo /usr/bin/install -S -o root -g wheel -m 755 "$CANDIDATE" "/Library/Application Support/nmd/nmd-recovery"` 暂存候选。再核对暂存副本的 SHA-256。不要从 checkout 或临时目录直接 sudo 执行候选。
+3. 单独执行 `--check`，确认输出的提交、阶段、快照都对，且结果是 `upgrade_recovery_ready`。这是会话和文件检查，不验证网络已恢复。随后才用同样的参数改为 `--apply`。两个模式都会在会话锁下核对旧会话、操作员指定的快照名与原 pin 一致。失败不得换 pin、清会话或强制停旧守护。
+
+```sh
+sudo -- "/Library/Application Support/nmd/nmd-recovery" macos upgrade-recovery \
+  --state-dir "$STATE_DIR" --snapshot "$SNAPSHOT" --check
+# 核对输出后，才执行同一命令并将 --check 改为 --apply。
+```
+
+4. `--apply` 必须返回退出码 0 和 `rollback_restored`。失败时用 `rollback_checks` 定位，不继续升级。成功后检查原出口、DNS、代理、路由和真实 HTTPS，再用旧 CLI 正常执行 `nmd macos daemon stop`。它会读到同一会话已经回退完成，不再用旧逻辑重复回退。再按现有安装流程安装，并核对实际运行的版本和开机策略；不要把安装成功当作新版本的网络验收。完成后可由管理员移除暂存副本，备份留到实机验收结束。
+
+#### 独立恢复
+
+在本地控制台使用原会话的绝对状态目录（内含 `rollback-pin.json` 和原始快照）。常规入口可用时执行 `nmd macos rollback --state-dir "$STATE_DIR"`；即使检出、Git 或守护套接字不可用，也可直接调用受信的已安装副本：
+
+```bash
+sudo -- "/Library/Application Support/nmd/nmd" macos rollback --state-dir "$STATE_DIR"
+```
+
+这条路径不调用 Python，不重启守护，不执行检出产物。仅在确认二进制和所有祖先目录均由 root 控制且不可被非 root 替换时调用绝对路径；不要用检出里的二进制替代。pin 缺失、无效或目标缺失时停止，不按时间猜测快照。非零退出时保留原始 pin、快照和报告，按[网络恢复说明](macos-mihomo-tailscale.md#接管控制器phase-b)核对 DNS、出口与路由，不要继续接管。
+
+旧版兼容窗口仍保留 `scripts/macos_takeover.py rollback --state-dir DIR`。仅在确认旧 Python 布局或已安装 Rust 副本不可用时，由操作者选择已核实的旧控制器与解释器显式执行；新版入口不会自动回退到 Python。若报告 `rollback_blocked_dirty_dns` 或 `rollback_incomplete`，先找出未恢复的读回项，不要盲目换控制器重试。
+
+##### 独立恢复实机验收
+
+仅在有本地控制台、可恢复系统快照的隔离 Mac 上做故障注入。不能失联的日用机或仅能 SSH 访问的机器只做只读预检，不做强制中断测试。此验收不测试开机接管、睡眠或前台 `accept`。
+
+1. **固定产物和状态目录。** 在干净的目标提交构建 `./scripts/build-nmd.sh --macos-resident`，按[常驻接管](#rust-常驻接管)安装并保持 `on_boot=false`。先按上节核实安装路径及祖先权限，再以普通用户确认固定路径二进制的 `version --build` 与 `git rev-parse HEAD` 相符，并用 `/usr/bin/shasum -a 256` 核对已安装文件与本次候选。用 `/usr/bin/plutil -p /Library/LaunchDaemons/io.github.zzzhty.nmd-daemon.plist` 核对 `ProgramArguments`：首项为固定路径，`--state-dir` 的下一项才是本次的 `STATE_DIR`。不要猜用户目录，也不要使用 `-user` 采集目录。
+2. **记录原网，先验正常回退。** 保留安装和状态备份以及本地恢复手段。记下原出口、Tailscale 的 accept-dns / LAN 偏好、服务 DNS、代理开关、默认和 Tailnet 路由；保存实际使用的普通域名、MagicDNS、分流域名及 HTTPS 请求结果。先做一轮带倒计时的 `takeover-start` 并正常 `takeover-stop`，确认恢复后的原网与基线一致；不一致就停止，不做故障注入。
+3. **验证独立路径。** 另开一轮带倒计时的接管，在 `active` 后记下本次 pin 和异常前证据。仅在隔离机上让本轮已核对身份的 supervisor 和自动回滚守卫暂停，确认没有替代进程接管恢复；不能确认就正常停试验。不要停 Tailscale、不要删套接字、不要破坏真实检出。确认网络仍处于接管状态，从不含仓库的目录直接运行上面的绝对路径命令，保存退出码、JSON 和执行时间。若自动恢复已先发生，本轮只能算重复调用，不能算独立故障恢复通过。
+4. **用读回判定。** 要同时看到退出码 0、`result=rollback_restored`、`snapshot` 与本轮 pin 一致，并确认受管 Mihomo 已退出、接管留下的 198.18 已清除、原出口 / 偏好 / DNS / 代理 / 路由与实际请求均恢复。保持同一 pin 再执行一次，确认不再次改写已恢复的设置。缺少读回、恢复失败、没有证据区分谁先恢复，均不算通过；立即停止后续用例，保留原始证据，从本地恢复，不开启新接管。试验结束后按原基线撤场，再启用守护并确认未自动接管。
+
+只回传提交、机型/系统版本、结果、失败步骤和脱敏的前后差异。原始快照、tailnet 名称和地址、日志留在私有验收目录。没有故障注入条件时，把第三、四步的独立恢复结论记为未验证。
 
 ### 5. 开机是否接管
 
@@ -274,6 +319,10 @@ nmd macos daemon on-boot on
 ```
 
 这三条只读或只写 `daemon.json` 里的 JSON 布尔值。`on` 写成 `true`，`off` 写成 `false`，不带参数或 `status` 只打印。字符串 `"true"` / `"false"` 不会被接受。配置缺失、不是合法 JSON、字段类型不对、属主不是当前用户、组或其他人可写、或路径上有符号链接时，命令失败并且不另造一份配置。不要用 sudo 或 root 跑。
+
+写入后立即运行 `nmd macos daemon on-boot status` 回读，不需要固定等待。`nmd macos daemon status` 分别报告 `on_boot_configured`（当前已保存的配置）和 `on_boot_at_daemon_start`（守护启动时读到的值）；原 `daemon.on_boot` 仍表示后者。配置读不到或守护没有提供布尔值时，对应字段为 `null`，不把未知当成关闭。两值短期或长期不一致均不表示写入失败，也不用为读回而重启守护。
+
+接管验收是另一件事：在本地控制台执行 `takeover-start --rollback-after 5m` 后，以 2 秒间隔查询 `daemon status`，最多等 30 秒；同时看到 `phase=active` 与 `takeover_active=true` 才继续测连通性。出现回退状态或超时就停止验收并核对网络，不重复启动接管。开机策略回读或同次开机的手动接管都不能代替实际重启验收。
 
 把标志改成 true 不会加载 LaunchDaemon，也不会开始接管，不改路由、DNS、代理或 Tailscale。默认构建只报告该配置。已启用的 Rust 常驻版在下一次真实开机检查网络后才自动接管。 对仍使用旧 Python 守护的安装，之后的 `nmd macos daemon start` 或 `nmd apply`，只有在管理器把这次启动当成新的一次开机时，才可能马上开始接管。同一次开机里已经跑过管理器时，再 `start` 或 `apply` 通常不会因此接管；下一次真正开机，且上次结果不在抑制名单里，才会按 `on_boot` 开始。若在第一次 `install` 或 `start` 之前就把标志设成 true，那次启动没有旧的开机记录，会被当成新的一次开机，可能马上接管。不想这样，就保持默认 false，等管理器已经起来再改。
 

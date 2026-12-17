@@ -153,8 +153,70 @@ nmd_may_exec_checkout_binary() {
   nmd_acceptable_front_door "$choice"
 }
 
+# Verify the installed path before executing it or passing it to sudo.
+# Use BSD stat and check ancestors from root down, never PATH or checkout metadata.
+nmd_trusted_macos_recovery() {
+  local path owner mode links info
+  for path in / /Library '/Library/Application Support' '/Library/Application Support/nmd'; do
+    [[ ! -L $path && -d $path ]] || return 1
+    info=$(/usr/bin/stat -f '%u %Lp' "$path") || return 1
+    read -r owner mode <<< "$info"
+    [[ $owner == 0 ]] && ! nmd_mode_is_shared_writable "$mode" || return 1
+  done
+  path='/Library/Application Support/nmd/nmd'
+  [[ ! -L $path && -f $path && -x $path ]] || return 1
+  info=$(/usr/bin/stat -f '%u %Lp %l' "$path") || return 1
+  read -r owner mode links <<< "$info"
+  [[ $owner == 0 && $links == 1 ]] && ! nmd_mode_is_shared_writable "$mode"
+}
+
+nmd_exec_macos_recovery() {
+  local uid=$1 state=$2 binary='/Library/Application Support/nmd/nmd'
+  if ! nmd_trusted_macos_recovery; then
+    echo 'NMD: installed_binary_untrusted；未运行恢复。旧安装请按 macOS 文档显式选择兼容入口。' >&2
+    return 2
+  fi
+  umask 077
+  if [[ $uid == 0 ]]; then
+    exec "$binary" macos rollback --state-dir "$state"
+  fi
+  exec /usr/bin/sudo -- "$binary" macos rollback --state-dir "$state"
+}
+
+nmd_macos_recovery() {
+  local state uid=$1
+  shift
+  if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then
+    echo '用法: nmd macos rollback [--state-dir DIR]'
+    return 0
+  fi
+  if [[ $# == 0 ]]; then
+    if [[ ${XDG_STATE_HOME-} == /* ]]; then
+      state="$XDG_STATE_HOME/nmd-monitor"
+    elif [[ ${HOME-} == /* ]]; then
+      state="$HOME/.local/state/nmd-monitor"
+    else
+      echo 'NMD: 无法确定状态目录，请显式传入 --state-dir。' >&2
+      return 2
+    fi
+  elif [[ $# == 2 && $1 == --state-dir && $2 == /* ]]; then
+    state=$2
+  else
+    echo '用法: nmd macos rollback [--state-dir DIR]（DIR 必须为绝对路径）' >&2
+    return 2
+  fi
+  nmd_exec_macos_recovery "$uid" "$state"
+}
+
 nmd_main() {
   local entry root uid choice revision=
+  # Recovery must work without Git, the checkout artifact, or the daemon socket.
+  if [[ $OSTYPE == darwin* && ${1-} == macos && ${2-} == rollback ]]; then
+    uid=$(/usr/bin/id -u) || return 2
+    [[ -n $uid && $uid != *[!0-9]* ]] || return 2
+    nmd_macos_recovery "$uid" "${@:3}"
+    return $?
+  fi
   entry=${_NMD_BASH_SOURCE}
   root=$(nmd_resolve_dir "$entry" || true)
   # Absolute id, so a PATH entry named id cannot pretend this process is root
@@ -178,7 +240,7 @@ nmd_main() {
   fi
   if [[ $OSTYPE == darwin* && ${1-} == macos ]]; then
     case ${2-} in
-      rollback|rollback-sentinel|rollback-watch|takeover|accept)
+      rollback-sentinel|rollback-watch|takeover|accept)
         nmd_legacy_entry "$entry" "$@" ;;
     esac
   fi

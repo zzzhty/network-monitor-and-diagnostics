@@ -13,7 +13,6 @@ use super::mihomo;
 use super::phase::{self, Supervisor};
 use super::preflight_snapshot::proxy_unchanged;
 use super::rollback::{owned_regular, read_limited, Host};
-use super::routes::parse_ipv4_routes;
 use super::watch_controller::{guarded_start, Guard};
 use super::{plist, power, prepare, session, watch};
 
@@ -31,6 +30,7 @@ pub(super) struct Live {
     next_health: Instant,
     next_pulse: Instant,
     failures: u32,
+    health_failure: Option<&'static str>,
     failure_limit: u32,
     active_period: Duration,
     expected_proxy: Json,
@@ -156,7 +156,7 @@ pub(super) fn start(
     tailscale: &str,
     host: &mut dyn Host,
     validate: impl FnOnce(&[String]) -> Result<(i32, String), &'static str>,
-    restore: impl FnOnce(&str) -> String,
+    restore: impl FnOnce(&str) -> super::rollback::Outcome,
 ) -> Result<Live, &'static str> {
     let takeover = object_get(doc, "takeover").ok_or("invalid_takeover")?;
     let on_boot = object_get(takeover, "on_boot") == Some(&Json::Bool(true));
@@ -264,6 +264,7 @@ pub(super) fn start(
                 next_health: now,
                 next_pulse: now,
                 failures: 0,
+                health_failure: None,
                 failure_limit,
                 active_period: Duration::from_secs(
                     match object_get(takeover, "check_interval_seconds") {
@@ -276,7 +277,7 @@ pub(super) fn start(
             })
         }
         Err(error) => {
-            let _ = session::watch_restore(state, ROOT, &ticket, error, restore);
+            let _ = session::watch_restore(state, ROOT, &ticket, error, None, restore);
             drop(guard);
             Err(error)
         }
@@ -299,31 +300,46 @@ fn native_dns(host: &mut dyn Host) -> bool {
         .is_some_and(|dns| parse_scutil_dns(0, &dns).has_198_18 == Some(true))
 }
 
-fn healthy(host: &mut dyn Host, tailscale: &str) -> bool {
+fn health(
+    host: &mut dyn Host,
+    tailscale: &str,
+    expected_proxy: &Json,
+    require_dns: bool,
+) -> Result<(), &'static str> {
+    super::boot::backend_ready(host, tailscale)?;
+    let routes = prepare::route_table(host)?;
+    let routes = prepare::usable_routes(&routes)?;
+    if !routes
+        .tailnet_interface
+        .is_some_and(|name| name.starts_with("utun"))
+    {
+        return Err("tailnet_interface_unavailable");
+    }
     let prefs = read(host, &[tailscale, "debug", "prefs"])
-        .map(|text| super::rollback::parse_prefs(0, &text));
-    let clear = prefs.is_some_and(|prefs| {
-        object_get(&prefs, "status").and_then(Json::as_str) == Some("observed")
-            && ["ExitNodeID", "ExitNodeIP"]
-                .iter()
-                .all(|key| match object_get(&prefs, key) {
-                    None | Some(Json::Null) => true,
-                    Some(Json::String(value)) => value.is_empty(),
-                    _ => false,
-                })
-    });
-    clear
-        && read(host, &["/usr/sbin/netstat", "-rn", "-f", "inet"]).is_some_and(|text| {
-            parse_ipv4_routes(&text).is_some_and(|routes| {
-                routes.tailnet_interface.is_some() && !routes.defaults.is_empty()
-            })
-        })
+        .map(|text| super::rollback::parse_prefs(0, &text))
+        .filter(|prefs| object_get(prefs, "status").and_then(Json::as_str) == Some("observed"))
+        .ok_or("takeover_tailscale_prefs_unavailable")?;
+    for key in ["ExitNodeID", "ExitNodeIP"] {
+        match object_get(&prefs, key) {
+            None | Some(Json::Null) => {}
+            Some(Json::String(value)) if value.is_empty() => {}
+            _ => return Err("takeover_exit_node_changed"),
+        }
+    }
+    if require_dns && !native_dns(host) {
+        return Err("takeover_dns_unavailable");
+    }
+    if !proxy_unchanged(host, expected_proxy) {
+        return Err("takeover_proxy_changed_or_unavailable");
+    }
+    Ok(())
 }
 
 #[derive(Default)]
 pub(super) struct LiveStatus {
     pub pid: Option<i64>,
     pub failures: i64,
+    pub health_failure: Option<&'static str>,
     pub deadline_remaining: Option<i64>,
 }
 
@@ -342,6 +358,7 @@ impl Live {
         LiveStatus {
             pid: self.child.as_ref().map(|child| i64::from(child.id())),
             failures: i64::from(self.failures),
+            health_failure: self.health_failure,
             deadline_remaining: self
                 .deadline
                 .zip(watch::wall())
@@ -374,38 +391,30 @@ impl Live {
             }
             _ => false,
         };
-        if wake {
-            // On wake don't wait several failure intervals before restoring.
-            // Starting can still be waiting for the native resolver, but its
-            // exit route and proxy must already be consistent.
-            let routes_ok = healthy(host, tailscale) && proxy_unchanged(host, &self.expected_proxy);
-            if !routes_ok || (supervisor.phase == phase::PHASE_ACTIVE && !native_dns(host)) {
-                return Err("wake_restore");
-            }
-        }
-        if now < self.next_health {
+        if !wake && now < self.next_health {
             return Ok(());
         }
+        let starting = supervisor.phase == phase::PHASE_STARTING;
         self.next_health = now
-            + if supervisor.phase == phase::PHASE_STARTING {
+            + if starting {
                 STARTING_POLL
             } else {
                 self.active_period
             };
-        if supervisor.phase == phase::PHASE_STARTING {
+        let check = health(host, tailscale, &self.expected_proxy, !wake || !starting);
+        self.health_failure = check.err();
+        if wake && check.is_err() {
+            // Preserve the existing immediate rollback rule on unsafe wake.
+            return Err("wake_restore");
+        }
+        if starting {
             if self.start.elapsed() >= STARTUP_WINDOW {
                 return Err("ready_timeout");
             }
-            if native_dns(host)
-                && healthy(host, tailscale)
-                && proxy_unchanged(host, &self.expected_proxy)
-            {
+            if check.is_ok() && (!wake || native_dns(host)) {
                 *supervisor = session::mark_active(state, 0, &self.ticket)?;
             }
-        } else if native_dns(host)
-            && healthy(host, tailscale)
-            && proxy_unchanged(host, &self.expected_proxy)
-        {
+        } else if check.is_ok() {
             self.failures = 0;
         } else {
             self.failures += 1;
@@ -420,9 +429,16 @@ impl Live {
         self,
         state: &Path,
         outcome: &str,
-        restore: impl FnOnce(&str) -> String,
+        restore: impl FnOnce(&str) -> super::rollback::Outcome,
     ) -> Result<Supervisor, &'static str> {
-        let recovered = session::watch_restore(state, 0, &self.ticket, outcome, restore);
+        let recovered = session::watch_restore(
+            state,
+            0,
+            &self.ticket,
+            outcome,
+            self.health_failure,
+            restore,
+        );
         match recovered? {
             Some(supervisor) => Ok(supervisor),
             None => session::current(state, 0),
@@ -507,6 +523,7 @@ mod tests {
             next_health: now,
             next_pulse: now,
             failures: 0,
+            health_failure: None,
             failure_limit: 1,
             active_period: Duration::from_secs(1),
             expected_proxy: Json::Null,
@@ -532,6 +549,7 @@ mod tests {
         proxy: &'static str,
         dns: &'static str,
         prefs: &'static str,
+        backend: &'static str,
     }
     impl Host for Mock {
         fn run(
@@ -547,6 +565,7 @@ mod tests {
                 ["/usr/sbin/scutil", "--proxy"] => self.proxy,
                 ["/usr/sbin/scutil", "--dns"] => self.dns,
                 [TS, "debug", "prefs"] => self.prefs,
+                [TS, "status", "--json"] => self.backend,
                 ["/usr/sbin/netstat", "-rn", "-f", "inet"] =>
                     "Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#9 UCS utun12\n",
                 _ => panic!("unexpected health observation {argv:?}"),
@@ -568,12 +587,20 @@ mod tests {
             discovery: "",
             proxy: "<dictionary> {\n HTTPEnable : 0\n ProxyAutoConfigEnable : 1\n }",
             dns: "DNS configuration\nresolver #1\n nameserver[0] : 198.18.0.2\n",
+            backend: r#"{"BackendState":"Running","Self":{"Online":true}}"#,
             prefs: r#"{"ExitNodeID":"","ExitNodeIP":""}"#,
         };
         let proxy = crate::macos::preflight_snapshot::proxy_snapshot(&mut host).unwrap();
         assert!(proxy_unchanged(&mut host, &proxy));
         assert!(native_dns(&mut host));
-        assert!(healthy(&mut host, TS));
+        assert_eq!(health(&mut host, TS, &proxy, true), Ok(()));
+        host.backend = r#"{"BackendState":"Starting"}"#;
+        assert_eq!(
+            health(&mut host, TS, &proxy, true),
+            Err("tailscale_not_ready")
+        );
+        host.backend = r#"{"BackendState":"Running","Self":{"Online":true}}"#;
+        assert_eq!(health(&mut host, TS, &proxy, true), Ok(()));
         host.proxy = "<dictionary> {\n ProxyAutoConfigEnable : 1\n }";
         assert!(
             proxy_unchanged(&mut host, &proxy),
@@ -586,7 +613,10 @@ mod tests {
         host.dns = "not a resolver observation";
         assert!(!native_dns(&mut host));
         host.prefs = r#"{"ExitNodeID":"different"}"#;
-        assert!(!healthy(&mut host, TS));
+        assert_eq!(
+            health(&mut host, TS, &proxy, true),
+            Err("takeover_exit_node_changed")
+        );
     }
 
     #[test]
@@ -596,6 +626,7 @@ mod tests {
             discovery: "Auto Proxy Discovery: Off\n",
             dns: "",
             prefs: "",
+            backend: "",
         };
         let snapshot = crate::macos::preflight_snapshot::proxy_snapshot(&mut host).unwrap();
         for discovery in [

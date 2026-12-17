@@ -1,12 +1,32 @@
-# 把 NMD 收成一个 Rust 二进制
+<a id="把-nmd-收成一个-rust-二进制"></a>
 
-## 全仓库移除 Python 依赖
+# NMD 应用架构与 Rust 迁移
 
-**目标**　先让 Linux、macOS、Windows 的已有产品功能在没有 Python 的机器上完整运行，再等价替换仓库的测试、CI 和开发工具。产品采用 [Rust、Tauri 2、Svelte 5、TypeScript 与 SQLite](#桌面与面板目标架构)。保留平台启动脚本和已有系统工具。VPS 独立命令只核对依赖，保持原有职责。
+<a id="全仓库移除-python-依赖"></a>
 
-**当前进度**　Linux 已完成运行时切换。macOS 当前布局的普通入口、诊断、管理安装、守护管理和固定快照恢复已使用 Rust。前台实验和独立回退保留[阶段 12 的发布窗口](#阶段-12-macos-执行顺序)。Windows、历史安装、对照测试和工具仍有 Python 调用方。
+## 应用架构与迁移范围
+
+**目标**　各平台的应用逻辑统一在 [Rust 核心](../apps/nmd/src)实现。CLI 与回环面板共用业务规则、配置校验、权限检查和错误处理。平台模块适配 systemd、launchd 和 Windows 计划任务。Bash 与 PowerShell 负责启动、安装和调用系统工具，已有部署脚本的职责见[当前运行形态](#当前运行形态)。
+
+**数据与界面**　采集器写入 SQLite，面板后端提供快照和受控操作。浏览器与 Tauri 2 桌面壳共用同源回环 API 和静态资源。前端逐步统一到 Svelte 5 与 TypeScript，现有 JavaScript 的范围见[桌面与面板目标架构](#桌面与面板目标架构)。
+
+**验收边界**　按应用实际执行的路径验收，包括错误处理、后台服务和独立恢复。已迁移路径不得新增解释器依赖或失败时回退到 Python。[测试、CI 与工具](#测试ci-与工具的边界)可以继续使用 Python。
 
 **清理检查点（2026-12-15）**　[面板](../apps/nmd/src/panel.rs)已移除解释器桥接。[本机服务回归](../apps/nmd/tests/local_setup.rs)覆盖资产下载、配置注入、旧端点、退出节点、服务状态和 DNS 清理。[引导域名检查](../apps/nmd/src/bootstrap_dns.rs)供系统解析和隔离解析器共用。[图标工具](../apps/nmd/examples/build_icons.rs)与[故障演练](../apps/nmd/examples/live_proxy_failure.rs)的离线测试在 `apps/nmd` 运行 `cargo test --locked --examples`。实网演练仍须另行授权。仓库还保留 19 个 Python 脚本和 32 个测试及夹具文件。
+
+<a id="rust-部署后的收口顺序"></a>
+
+### 平台进度与优先级
+
+| 平台 | 当前运行路径 | 后续工作 |
+| --- | --- | --- |
+| macOS（优先） | 普通命令、管理安装、常驻守护和固定快照独立恢复已使用 Rust。前台实验接管及其旧守卫仍调用 Python。 | 按[阶段 12](#阶段-12-macos-执行顺序)验证独立恢复、迁移前台控制器，在隔离 Mac 上核对开机、唤醒、异常退出和网络恢复。 |
+| Linux | 当前布局的 CLI、采集、面板、出口管理和安装升级已完成 Rust 迁移。目标机使用匹配提交的发布产物。 | 保持服务、权限和旧安装升级兼容。旧实现按调用方和恢复需要保留。可选的 [Tailscale 观察与受控恢复](../runbook.md#linux-tailscale-断联检测与受控恢复)独立运行，默认不安装。 |
+| Windows（后续） | 源码入口可启动 Rust，安装器、已安装命令和计划任务仍需 Python。 | 交付同提交的可信 `nmd.exe`，迁移安装、命令和任务，覆盖旧任务升级、登录触发、ACL、重解析点、失败回退和卸载。 |
+
+旧 Unix 安装的升级入口继续兼容。退出兼容前须验证旧检出升级、SQLite 历史与私有状态保留、错版产物拒绝和失败恢复。VPS 独立命令保持原有职责。
+
+### Linux 迁移记录
 
 **Linux 验收范围**　下表只覆盖 Linux。其他平台的实机结果单独记录。
 
@@ -19,13 +39,11 @@
 | [Linux 服务](../apps/nmd/src/scope_install.rs)在真实 systemd 用户会话用独立临时单元启动、重启、停止。两次运行均确认可执行文件路径与 SQLite 新样本。断网容器真实创建专用账户并运行采集，卸载保留配置和历史。 | 容器里的 systemctl 使用命令替身，未接管宿主机系统服务。 |
 | [桌面管理与引导](../apps/nmd/src/linux)验证实际构建安装、自启、路径变更、外来文件拒绝、卸载、端点输入和错误。隔离的管理员程序完成私有配置与提供者文件渲染。图形授权用替身检查拒绝、失败和成功。 | 真实 polkit 交互、桌面托盘通知、网络部署和实网验收。 |
 
-**本轮检查**　在 `native_linux_checkpoint` 基础上的本地工作树重建并测试，未提交的改动不体现在 `version --build` 中。按 [AGENTS.md](../AGENTS.md#当前验证要求) 执行，架构检查 0 错误，CLI 默认组合 206 项、桌面壳 37 项通过。Linux 上另跑 macOS 特性组合 91 项和授权边界 1 项。前端从锁文件干净安装，类型检查、构建和 Playwright 通过。现有 unittest 共 969 项，968 项通过，原生 Windows PowerShell 选择测试在 Linux 上跳过。没有发布或远程 CI 结果。
-
-**复验与后续**　从干净的 Linux 目标提交运行 `./scripts/build-nmd.sh` 和 [发布回归](../tests/linux-release.sh)。该测试用本地 Git 远端和解释器替身检查安装、错误路径与恢复，另需用确实没有解释器的环境检查运行过程。安装与恢复步骤见 [Linux Rust CLI](../README.md#linux-rust-cli) 和 [运维手册](../runbook.md#linux-管理员程序)。后续按阶段 11–12 验证其他平台，保留 macOS 回退窗口。产品验收后再等价迁移阶段 13–14 的测试、CI 和开发工具。
+**复验与后续**　从干净的 Linux 目标提交运行 `./scripts/build-nmd.sh` 和 [发布回归](../tests/linux-release.sh)。该测试用本地 Git 远端和解释器替身检查安装、错误路径与恢复，另需用确实没有解释器的环境检查运行过程。安装与恢复步骤见 [Linux Rust CLI](../README.md#linux-rust-cli) 和 [运维手册](../runbook.md#linux-管理员程序)。后续优先验证 macOS，保留旧版回退窗口。
 
 ### 阶段 7 执行入口
 
-在 Linux 的独立源码检出根目录以普通用户执行以下命令。迁移期间 Python 仍用于旧行为对照。先确认 `version --build` 输出的提交与 `git rev-parse HEAD` 一致，避免误测旧产物。
+在 Linux 的独立源码检出根目录以普通用户执行以下命令。Python 用于旧行为对照。先确认 `version --build` 输出的提交与 `git rev-parse HEAD` 一致，避免误测旧产物。
 
 ```bash
 ./scripts/build-nmd.sh
@@ -50,7 +68,7 @@ Linux 隔离验证中，四种场景均未启动 Python，样本符合上表预�
 
 ### 产品迁移
 
-各项先以现有实现和独立场景确认行为，再切换调用方。保留[已有兼容约束](#必须保持不变的行为)。中途失败时保留上一个可用版本和原有私有状态。旧入口在相应调用方、回退路径和测试迁移完成前继续受原检查保护。[前端迁移](#前端迁移与验收)随阶段 7–12 推进。
+阶段编号沿用原计划，用于追溯各批次的验收范围。执行优先级见[平台进度](#平台进度与优先级)。各项先以现有实现和独立场景确认行为，再切换调用方。保留[已有兼容约束](#必须保持不变的行为)。中途失败时保留上一个可用版本和原有私有状态。旧入口仍有产品、回退或测试调用方时继续受原检查保护。[前端迁移](#前端迁移与验收)随阶段 7–12 推进。
 
 | 阶段 | 改动范围 | 通过条件 |
 | --- | --- | --- |
@@ -67,26 +85,29 @@ Linux 隔离验证中，四种场景均未启动 Python，样本符合上表预�
 
 本阶段尚未完成。源码构建、受管检出、系统安装的守护和桌面应用各有独立版本。先在源码检出执行 `cargo build --locked --manifest-path apps/nmd/Cargo.toml`，分别检查 `./nmd version --build` 与 `nmd version --build`。用两份 launchd 作业的实际程序路径、安装收据和守护 IPC 核实后台版本与接管状态。不要用 `apply` 更新守护二进制，重载会中断当前接管。
 
+**下一批工作**　先在可本地恢复的隔离 Mac 上验证[独立恢复](macos.md#独立恢复实机验收)。再将[前台控制器](../scripts/macos_takeover.py)的 `accept`、`takeover`、`rollback-watch` 和 `rollback-sentinel` 迁入 Rust，同步切换 [Bash 入口](../nmd)与 [Rust 分发](../apps/nmd/src/dispatch.rs)。复用常驻守护的快照校验和回退逻辑，保留前台会话的信号、超时、守卫握手和控制器异常退出保护。验证预检失败时零网络变更、并发回退幂等和恢复不完整时拒绝再次接管。旧版显式恢复至少保留一个发布周期。
+
 | 顺序 | 范围与进度 | 进入下一步前要验证的行为 |
 | --- | --- | --- |
 | 1 采集与查询 | [只读观测](../apps/nmd/src/localobs/readonly.rs)、[状态目录](../apps/nmd/src/managed.rs)、[采集线程恢复](../apps/nmd/src/macos/installed.rs)已实现。 | 用独立 HOME 与状态目录分别开关 `macos_readonly`。核对代理冲突、IPv6 解析器、最长路由、输出超限和脱敏。对比默认 `monitor status`、`machine status` 与显式历史路径。权限错误不能通过放宽目录权限解决。 |
 | 2 用户命令和面板 | [用户 CLI](../apps/nmd/src/macos/cli.rs)提供顶层状态、守护帮助、初始化、开机策略、守护状态与停止接管。[出口读写](../apps/nmd/src/macos/exits.rs)和[套接字客户端](../apps/nmd/src/macos/ipc.rs)已原生化。 | 用临时配置和合成守护检查初始化拒绝覆盖、只改指定字段、拒绝链接和不安全权限。保存下次出口不启动接管。停止超时、回复超限或回退不完整均不得报告成功。实际停止只在隔离验收时测试。 |
 | 3 安装前准备 | 普通用户直接执行的 [onboard](../apps/nmd/src/macos/setup/onboard.rs)、[macos preflight](../apps/nmd/src/macos/setup/preflight.rs) 和 [macos geodata ensure](../apps/nmd/src/macos/setup/geodata.rs) 已迁移。安装、重载和接管内部调用随第 4、5 批切换。 | 对照旧实现验证交互取消、目标和版本拒绝、只读预检的 0/1/3 退出码、下载校验、并发和失败保留旧文件。预检失败或未知不得提权或停止原守护。 |
 | 4 安装和升级 | [桌面壳安装、卸载、状态与登录自启](../apps/nmd/src/macos/desktop.rs)、[更新检查与已校验发布版的安装和指定目录更新](../apps/nmd/src/lifecycle.rs)、[守护安装与卸载](../apps/nmd/src/macos/deploy.rs)、[启停、重载与接管](../apps/nmd/src/macos/control.rs) 已迁移。流式安装可显式提供已验证的发布版，代码快进仍需要目标版本对应的发布版。 | 在隔离安装中验证匹配构建、旧 plist 与收据、运行中拒绝覆盖、升级中断后恢复、历史续写。默认构建拒绝切网。root 只执行受信的已安装程序。核对新版桌面窗口、托盘、通知、面板复用和退出回收。 |
-| 5 恢复与实机 | 已安装的 Rust 程序承担固定快照回退和常驻守卫。前台接管、accept 和旧版独立恢复命令仍依赖 Python。保留 Python 恢复路径至少一个发布周期。 | 按[隔离验收](macos-mihomo-tailscale.md#rust-隔离验收)分别测主动重连、开机就绪、唤醒、守护中断、同秒回退和失败后拒绝重入。对照同次开机的 DNS、代理、双栈路由和实际请求。恢复不完整时停止部署，保留固定快照。 |
+| 5 恢复与实机 | 已安装的 Rust 程序承担固定快照回退和常驻守卫。`macos rollback` 不经 Git、检出产物或套接字，直接路由到受信安装，只恢复会话 pin 对应的快照。前台接管、`accept` 及旧版的显式恢复仍依赖 Python，至少保留一个发布周期。 | 先按[独立恢复实机验收](macos.md#独立恢复实机验收)核对固定安装、会话 pin 和原网读回；再按[隔离验收](macos-mihomo-tailscale.md#rust-隔离验收)分别测主动重连、开机就绪、唤醒、守护中断、同秒回退和失败后拒绝重入。对照同次开机的 DNS、代理、双栈路由和实际请求。恢复不完整时停止部署，保留固定快照。 |
 
 第 4 批用[隔离桌面壳测试](../apps/nmd/tests/macos_desktop.rs)检查归属冲突、目录大小写迁移和登录项。[macOS 发布回归](../tests/macos-release.sh)检查安装范围、版本匹配、旧入口恢复、待应用状态与损坏的守护收据。构建机仍校验旧脚本。守护重载复用第 3 批的检查。守护重启可以识别自己的接管，前台接管必须把同一现象判为冲突。活动状态未知时阻止停止和提权。最后在可本地恢复的隔离 Mac 上验证受信安装和桌面生命周期。
 
 每批执行[当前验证要求](../AGENTS.md#当前验证要求)。源码验证使用匹配的 Rust 产物和禁止启动 Python 的环境，核对正常输出、错误响应和实际 SQLite 样本。真实无解释器机器上的安装与恢复、旧版回退窗口和实机网络演练仍是独立的关闭条件。
 
-### 测试、CI 与工具迁移
+<a id="测试ci-与工具迁移"></a>
 
-产品验收后执行以下两步。期间仍按 [AGENTS.md](../AGENTS.md) 和[现有检查](#每阶段如何验证)执行，禁止提高架构基线、删除失败用例或通过跳过平台来完成迁移。
+### 测试、CI 与工具的边界
 
-1. **阶段 13，等价覆盖。** 按失败场景把 Python unittest、`tests/fixtures/socket_probe.py`、Rust 测试中的 Python 子进程迁到 Rust 或现有浏览器测试。实网故障演练继续独立运行。对照旧实现验证兼容性，再用独立输入和预期结果证明新测试能捕获同类回归，尤其是权限、隐私、破坏性操作、跨平台命令和故障恢复。
-2. **阶段 14，替换工具与检查。** 迁移 `check_architecture.py`、`macos_boot_acceptance.py` 及其依赖。新旧检查并行验证通过和拒绝样例，保留对比度、测试覆盖、Windows 作业与启动安全、平台文档和失败退出码。等价性成立后同步更新仓库规则、[CI 工作流](../.github/workflows/offline-tests.yml)和使用文档，再移除无调用方的 Python 源码、夹具、解释器安装步骤及依赖清单。
+Python 可长期用于集成测试、对照实现、夹具、[架构检查](../scripts/check_architecture.py)、[发布构建校验](../scripts/build-nmd.sh)和[开机验收](../scripts/macos_boot_acceptance.py)。Rust 模块优先用 Rust 测试覆盖。运行时若调用某个脚本完成安装、提权、服务启动或故障恢复，该调用仍计入应用迁移。
 
-**关闭条件**　三端干净环境均能完成各自适用的构建、安装、测试、架构检查、工具生成和产品验收。`git ls-files '*.py' '*.pyw' '*.pyi'` 无输出。检查跟踪文件、安装产物和实际进程，确认没有内嵌 Python、解释器回退、打包运行时、PyYAML、Pillow 或其他 Python 包依赖。历史记录中的 Python 字样可以保留。所有必需实机验证和回退过渡期均有证据后才能关闭任务。
+保留 [AGENTS.md 的验证要求](../AGENTS.md#当前验证要求)和[三平台 CI](../.github/workflows/offline-tests.yml)。替换检查时用独立预期验证成功与拒绝路径，覆盖退出码、隐私、权限、破坏性操作、跨平台命令、状态续写和故障恢复。保留对比度、平台文档和 Windows 启动安全等检查。证明等价后同步更新仓库规则、CI 和使用说明，禁止放宽架构基线或跳过平台。实网演练单独授权。
+
+**完成条件**　逐平台确认受支持的应用路径在无 Python 环境中通过[产品验收](#产品迁移)，实机验证与兼容窗口均有证据。构建机和测试机可以安装 Python。保留有调用方的旧实现，删除前核对安装入口、服务定义、恢复依赖和对照测试。
 
 ## 桌面与面板目标架构
 
@@ -130,7 +151,7 @@ Linux 在目标检出根目录运行 `./scripts/build-nmd.sh` 构建 release，�
 
 系统采集器以 `nmd-monitor` 身份读取 root 拥有的 `/opt/nmd`。Linux 入口确认 `/`、`/opt`、`/opt/nmd` 和 `/opt/nmd/.git` 都是 root 拥有、组和其他人不可写的真实目录后，仅在本次读取 HEAD 时向 Git 传入 `-c safe.directory=/opt/nmd`。个人检出沿用 Git 默认的属主检查。无法读取 HEAD 时，入口不会选择 Rust 产物，也不会修改全局 Git 配置。
 
-Linux 和 macOS 的 Bash 入口解析符号链接，执行前再次用绝对路径读取 UID。普通用户只运行当前提交对应的普通可执行文件，拒绝符号链接和组或其他用户可写的产物。按 release、debug 的顺序查找，每个目录先看 `nmd`，再看 `nmd.exe`。当前布局普通命令没有匹配产物时明确失败。macOS 前台接管、独立恢复和不带原生项目的历史布局保留兼容入口。
+Linux 和 macOS 的 Bash 入口解析符号链接，执行前再次用绝对路径读取 UID。普通用户只运行当前提交对应的普通可执行文件，拒绝符号链接和组或其他用户可写的产物。按 release、debug 的顺序查找，每个目录先看 `nmd`，再看 `nmd.exe`。当前布局普通命令没有匹配产物时明确失败。macOS 前台接管和不带原生项目的历史布局保留兼容入口；独立恢复走受信安装，不回退到 Python。
 
 Linux 安装与更新由[生命周期模块](../apps/nmd/src/lifecycle.rs)处理。跨检出安装使用构建机在干净目标提交上完成语法校验的 release。更新先检查独立候选工作树，再放置目标入口并快进。合并失败恢复旧入口与待应用状态。中断后如果版本不匹配，从目标发布检出重跑 `./nmd update --home 安装目录`。安装端不编译 CLI，也不执行候选版本的 Python 文件。
 
@@ -145,7 +166,7 @@ Rust 采集器在三端使用同一份 DNS、TCP、TLS 探针代码，HTTP 继�
 | 角色 | 谁把它拉起来 | 实际执行的文件 |
 | --- | --- | --- |
 | Linux 源码 CLI | 用户执行 `nmd` | Bash 入口执行匹配的 Rust 产物。失败不委托解释器。 |
-| macOS 源码 CLI | 用户执行 `nmd` | 普通命令要求匹配的非 root 构建产物。前台接管、accept 与独立回退保留旧控制器。 |
+| macOS 源码 CLI | 用户执行 `nmd` | 普通命令要求匹配的非 root 构建产物。前台接管、验收及旧守卫保留 Python 控制器。`macos rollback` 只执行受信的已安装 Rust 程序。 |
 | Windows 源码 CLI | `nmd.cmd` → `nmd.ps1` | 合格的 `nmd.exe`，否则 `Find-NmdPython` 选中的 `python.exe` + `scripts/manager.py` |
 | Windows 已安装命令 | `%LOCALAPPDATA%\nmd-bin\nmd.cmd` | 安装时生成的 `nmd-entry.ps1` 仍启动记下的解释器 + `scripts/manager.py`。安装不编译 Rust。 |
 | Windows 计划任务 | 任务 `\NMD\Monitor` | 仍是记下的解释器 + `scripts/observability.py` `monitor run` |
@@ -156,21 +177,19 @@ Rust 采集器在三端使用同一份 DNS、TCP、TLS 探针代码，HTTP 继�
 | 桌面壳 | 可选的 Tauri 程序 `nmd-desktop` | 优先复用已有面板，找不到时启动 `nmd gui --port <port>`。不直接调用 `scripts/*.py`。`native_desktop` 仍是 false。 |
 | VPS 上的 `nmd` | `vps-setup.sh` 复制到 `/usr/local/bin/nmd` | 独立的 shell，只有 `mihomo-update` 和 `geo-update`。家里的 `nmd` 不调用它。本阶段不改。 |
 
-桌面壳在 `apps/desktop/src-tauri`，包名 `nmd-desktop`。它已经是 Rust，但它是 WebKit/GTK 窗口，不是产品逻辑的二进制。面板资源是 `web/` 下的静态文件，由 `nmd gui` 读取。
+桌面壳在 `apps/desktop/src-tauri`，包名 `nmd-desktop`。它通过 Tauri 2 管理系统 WebView 和窗口。面板资源是 `web/` 下的静态文件，由 `nmd gui` 读取。
 
-macOS 单次接管是 `sudo nmd macos takeover|rollback|accept`。shell 在 euid 0 时不执行检出产物，所以这条仍进入 Python。非 root 时 `scripts/macos_takeover.py` 用绝对路径 `/usr/bin/sudo -- <trusted python> <script> …` 把进程换成 root。解释器要沿有限跳数的、属主可信的符号链接找到普通文件（uv 的布局）。root supervisor 和用户采集器的 plist 在 `daemon install` 时写好，之后不跟着 `PATH` 走。默认构建上的 `takeover.start` 仍返回 `prepare_unavailable`。Rust 回滚不能恢复网络时，操作步骤仍是 `sudo nmd macos rollback`。
+macOS 单次接管和验收是 `sudo nmd macos takeover|accept`，仍进入 Python；`nmd macos rollback` 只进入受信的已安装 Rust 程序。shell 在 euid 0 时不执行检出产物。非 root 时 `scripts/macos_takeover.py` 用绝对路径 `/usr/bin/sudo -- <trusted python> <script> …` 把进程换成 root。解释器要沿有限跳数的、属主可信的符号链接找到普通文件（uv 的布局）。root supervisor 和用户采集器的 plist 在 `daemon install` 时写好，之后不跟着 `PATH` 走。默认构建上的 `takeover.start` 仍返回 `prepare_unavailable`。独立恢复和旧版显式兼容路径见 [macOS 手册](macos.md#独立恢复)。
 
 ## 「单二进制」指什么
 
-单二进制指一份名为 `nmd` 的可执行文件，里面是现在散落在 Python 模块里的程序逻辑：命令分发、只读诊断、采集循环、回环面板、以及最后才搬的 macOS supervisor / takeover / rollback。安装好的机器执行这份文件，不再执行 `scripts/*.py`。
+核心交付物为各平台构建的 `nmd` 或 `nmd.exe`，负责命令分发、诊断、采集、面板服务和平台管理。特权入口使用受信安装，不能用用户检出的产物代替。各平台仍在使用的兼容入口见[当前运行形态](#当前运行形态)。
 
-下面这些不算进这一份文件，也不挡「不再执行明文 Python」：
+以下组件独立交付。
 
-- 桌面壳和面板静态资源按[目标架构](#桌面与面板目标架构)独立交付。是否把静态资源嵌入二进制，留到移除 Python 依赖后再评估。
-- `local-setup.sh`、`install.sh`、`vps-setup.sh` 是 shell。VPS 上的 `/usr/local/bin/nmd` 继续是 `vps-setup.sh` 的副本，直到单独的一步替换它。家里的入口不能拿去覆盖 VPS 的命令。
+- 桌面壳和面板静态资源按[目标架构](#桌面与面板目标架构)独立交付。
+- `local-setup.sh`、`install.sh`、`vps-setup.sh` 是 shell。VPS 上的 `/usr/local/bin/nmd` 继续是 `vps-setup.sh` 的副本。家里的入口不能拿去覆盖 VPS 的命令。
 - Windows 的 `nmd.cmd` / `nmd.ps1` 在有合格 `nmd.exe` 时启动它。没有这份文件，或命令仍要委托时，继续用 `Find-NmdPython` 挑解释器。智能应用控制要挡的是 uv 生成的 `python.exe` 跳板；Rust 构建的 `nmd.exe` 不是那条路径。脚本里不能出现命令行 `uv venv`。安装后的 `nmd-entry.ps1` 和计划任务在安装会编译并安装这份二进制之前，仍启动记下的解释器。
-
-「单二进制」不表示仓库里立刻没有 Python，也不表示 root 去执行 `target/debug` 里的构建产物。
 
 ## 必须保持不变的行为
 
@@ -186,7 +205,7 @@ macOS 单次接管是 `sudo nmd macos takeover|rollback|accept`。shell 在 euid
 
 ## 迁移阶段
 
-以下阶段 1–6 记录当时切换的范围与过渡约束。后续工作见[全仓库移除 Python 依赖](#全仓库移除-python-依赖)。
+以下阶段 1–6 记录当时切换的范围与过渡约束。下文的阶段性委托、旧文件清单和验证步骤保留作历史记录。当前工作见[应用架构与迁移范围](#应用架构与迁移范围)，检查命令以 [AGENTS.md](../AGENTS.md#当前验证要求) 为准。
 
 每一阶段都保留上一阶段的测试，并加上该阶段新行为的测试。没被该阶段替换的 Python 不删。已安装的 launchd、systemd 和计划任务在对应阶段明确切换之前不改。
 
@@ -220,12 +239,12 @@ Windows 的 `nmd.ps1` 不改。VPS 的 shell `nmd` 不改。桌面壳不改。
 
 - 现有合成测试在 Rust 实现上通过，包括解释器符号链接跳数、白名单、脏 DNS 拒绝回滚、plist 参数身份。
 - 新 plist 指向 root 拥有的已安装二进制，不指向检出里的 `target/debug` 或 `target/release`。
-- 切换 plist 的那一版仍带 Python 实现。Rust 回滚若不能把网络装回去，操作步骤仍是文档里的 Python `nmd macos rollback`。Python 至少再留一个发布周期，不在切换的同一个变更里删除。
+- 切换 plist 的那一版仍带 Python 实现。旧版 Python 恢复保留为[显式兼容入口](macos.md#独立恢复)。Python 至少再留一个发布周期，不在切换的同一个变更里删除。
 - 不在本仓库的 CI 里对真实网卡、Tailscale 或 launchd 系统域做实验。睡眠唤醒和同秒重复回退仍按 `docs/macos-mihomo-tailscale.md` 的未核实项处理，不把它们写成已经通过。
 
 阶段 5 本变更切换新安装的 plist，并保留 Python。已安装二进制只在它自己的路径是 `/Library/Application Support/nmd/nmd`、且属主为 root、不是符号链接、组和他人不可写时走原生路径。从它的父目录一直到 `/`，每一层也必须是真实目录、属主为 root、不是符号链接、组和其他人不可写；安装新建的目录按这个条件设好，已经存在但不满足的目录不改权限，安装和启动都拒绝。检出里的 `target/debug` 或 `target/release` 仍委托 Python；root 不执行那份文件，安装时只把它复制到已安装路径。`supervise` 和 `run-user` 留在这个进程里，这样 launchd 看到的参数和 plist 一致。非 root 的提权是 `exec` `/usr/bin/sudo -- <可信解释器> <脚本>`，不留下一个跳过 Python 回滚的 Rust 父进程。
 
-已安装的用户 LaunchAgent 仍用可写的 `<state>-user` 兄弟目录采集，`monitor.json` 的修改时间变化后重启采集，并把守护状态、停止和出口保存接到同一条 UNIX 套接字和仍在树上的 Python 校验。默认构建的 supervisor 不开始新的接管。 获授权的 `takeover.start` 可在内存生成 Mihomo 配置及只读快照；未知路由、DNS、系统代理、服务 DNS 或不能指定原出口时拒绝。Rust 支持自定义出口组及规则，但拒绝修改 profile 的固定安全约束，包括 `dns-mode=disabled`；不静默回退默认规则。该候选不落盘、不启动 Mihomo，不等于已验证 `mihomo -t` 或已启动独立回滚保护。 已安装二进制有独立回滚进程入口：启动须匹配会话凭证与固定快照，控制器断开、心跳过期或达到试运行期限时只回滚该会话。旧守卫不能回滚新会话。父进程以新文件名原子落盘快照并记录未提交会话；只有守卫确认并仍在线，才更新兼容旧工具的 pin 并允许第一次变更。握手失败或试运行已过期时不调用变更；快照名冲突则拒绝覆盖。该顺序用离线子进程验证。实验启动链验证 root 所有且路径可信的 Tailscale/Mihomo、提供私有的地理数据、用禁网沙箱运行 `mihomo -t`；写入受管启动进程的身份后才放行 exec。回滚同时识别放行前与 exec 后的同一个进程，控制器若在记录前中断，启动进程收到 EOF 后退出。默认关闭切网。受管安装的 [Rust 常驻接管](macos.md#rust-常驻接管) 需要单独的 `macos-resident` 构建与 root 启用文件，支持手动限时、手动常驻和开机就绪等待。验收开关与正式开关不能混用。 Rust 也不以 root 执行普通用户可置换的 Homebrew 二进制；应提供通过校验的 root 所有产物，不回退到 PATH。驻留中检查 native DNS、出口、Tailnet 路由和系统代理开关；检测到唤醒就重新读回当前会话，状态不符则回滚，不启动新会话。自动重试只恢复原固定快照，未恢复就阻止下一次接管。真实启动只从系统 boot ID 领取一次，并在尝试前持久化，普通进程重启和唤醒都不会重复接管。开机接管有单独关闭的开关，安装保护不变。离线测试不能证明特定部署的开机、唤醒或驻留表现。 显式测试 `builtin_json_is_accepted_by_mihomo_in_a_network_denied_sandbox` 可用人工提供的二进制与离线地理数据检查渲染结果，不修改系统网络。默认构建的 `takeover.start` 通过只读检查后仍返回 `prepare_unavailable`，不清除 exit node。`active`、`starting`、`needs_rollback` 先走这份二进制里的回滚，回滚不是 `rollback_restored` 就留在 `needs_rollback`，并拒绝下一次 `takeover.start`。198.18 还在则 `rollback_blocked_dirty_dns`，不改 exit node。全局解析器集合对不上则 `rollback_incomplete`。新快照还比较解析器域名到服务器的映射；即使 IP 集合相同，域名映射互换也不能算恢复。旧快照保持原判定，仍需用实网查询验证。`guarantees_restore_if_watchdog_dies` 和 `guarantees_restore_if_watchdog_and_sampler_die` 仍是 false。回滚仅在进程仍为 root，启动时间、完整命令和受管工作目录均匹配，且是独立会话组首进程时尝试 TERM。身份不明或进程未退出则不报告已恢复。Supervisor 回滚只用该次会话记下的快照，不使用后来创建的快照或全局 pin。手动停止的结果在回包前写入会话文件；若 Tailscale 偏好或服务 DNS 的回读不一致，或快照中存在的 IPv4 默认路由或 Tailnet 路由在回读时缺失，则不能报告已恢复。路由回读不要求旧 utun 编号，也不替代真实连通性验证。完整的切网顺序仍是 `sudo nmd macos takeover`：shell 在 euid 0 时不执行检出产物，所以这条仍进入 Python。Rust 回滚若不能把网络装回去，文档里的操作步骤仍是 `sudo nmd macos rollback`。Python 至少再留一个发布周期，这个变更不删除它，也不改 `nmd.ps1`。
+已安装的用户 LaunchAgent 仍用可写的 `<state>-user` 兄弟目录采集，`monitor.json` 的修改时间变化后重启采集，并把守护状态、停止和出口保存接到同一条 UNIX 套接字和仍在树上的 Python 校验。默认构建的 supervisor 不开始新的接管。 获授权的 `takeover.start` 可在内存生成 Mihomo 配置及只读快照；未知路由、DNS、系统代理、服务 DNS 或不能指定原出口时拒绝。Rust 支持自定义出口组及规则，但拒绝修改 profile 的固定安全约束，包括 `dns-mode=disabled`；不静默回退默认规则。该候选不落盘、不启动 Mihomo，不等于已验证 `mihomo -t` 或已启动独立回滚保护。 已安装二进制有独立回滚进程入口：启动须匹配会话凭证与固定快照，控制器断开、心跳过期或达到试运行期限时只回滚该会话。旧守卫不能回滚新会话。父进程以新文件名原子落盘快照并记录未提交会话；只有守卫确认并仍在线，才更新兼容旧工具的 pin 并允许第一次变更。握手失败或试运行已过期时不调用变更；快照名冲突则拒绝覆盖。该顺序用离线子进程验证。实验启动链验证 root 所有且路径可信的 Tailscale/Mihomo、提供私有的地理数据、用禁网沙箱运行 `mihomo -t`；写入受管启动进程的身份后才放行 exec。回滚同时识别放行前与 exec 后的同一个进程，控制器若在记录前中断，启动进程收到 EOF 后退出。默认关闭切网。受管安装的 [Rust 常驻接管](macos.md#rust-常驻接管) 需要单独的 `macos-resident` 构建与 root 启用文件，支持手动限时、手动常驻和开机就绪等待。验收开关与正式开关不能混用。 Rust 也不以 root 执行普通用户可置换的 Homebrew 二进制；应提供通过校验的 root 所有产物，不回退到 PATH。驻留中检查 native DNS、出口、Tailnet 路由和系统代理开关；检测到唤醒就重新读回当前会话，状态不符则回滚，不启动新会话。自动重试只恢复原固定快照，未恢复就阻止下一次接管。真实启动只从系统 boot ID 领取一次，并在尝试前持久化，普通进程重启和唤醒都不会重复接管。开机接管有单独关闭的开关，安装保护不变。离线测试不能证明特定部署的开机、唤醒或驻留表现。 显式测试 `builtin_json_is_accepted_by_mihomo_in_a_network_denied_sandbox` 可用人工提供的二进制与离线地理数据检查渲染结果，不修改系统网络。默认构建的 `takeover.start` 通过只读检查后仍返回 `prepare_unavailable`，不清除 exit node。`active`、`starting`、`needs_rollback` 先走这份二进制里的回滚，回滚不是 `rollback_restored` 就留在 `needs_rollback`，并拒绝下一次 `takeover.start`。198.18 还在则 `rollback_blocked_dirty_dns`，不改 exit node。全局解析器集合对不上则 `rollback_incomplete`。新快照还比较解析器域名到服务器的映射；即使 IP 集合相同，域名映射互换也不能算恢复。旧快照保持原判定，仍需用实网查询验证。`guarantees_restore_if_watchdog_dies` 和 `guarantees_restore_if_watchdog_and_sampler_die` 仍是 false。回滚仅在进程仍为 root，启动时间、完整命令和受管工作目录均匹配，且是独立会话组首进程时尝试 TERM。身份不明或进程未退出则不报告已恢复。Supervisor 回滚只用该次会话记下的快照，不使用后来创建的快照或全局 pin。手动停止的结果在回包前写入会话文件；若 Tailscale 偏好或服务 DNS 的回读不一致，或快照中存在的 IPv4 默认路由或 Tailnet 路由在回读时缺失，则不能报告已恢复。路由回读不要求旧 utun 编号，也不替代真实连通性验证。完整的切网顺序仍是 `sudo nmd macos takeover`：shell 在 euid 0 时不执行检出产物，所以这条仍进入 Python。独立 `nmd macos rollback` 直接走受信安装，不触发旧 Python 入口。Python 至少再留一个发布周期，这个变更不删除它，也不改 `nmd.ps1`。
 
 睡眠唤醒和同秒重复回退仍未核实。单元测试里的第二次回退不是真机上的同秒竞态。
 
@@ -249,7 +268,7 @@ Rust 守护重启时，先读取已有会话，再用固定快照恢复遗留的
 
 | 模块 | 还在被谁调用 |
 | --- | --- |
-| `scripts/manager.py` | Windows 安装与任务、历史检出、macOS 前台和独立恢复、对照测试 |
+| `scripts/manager.py` | Windows 安装与任务、历史检出、macOS 前台、旧版入口和对照测试 |
 | `scripts/observability.py` | Windows 计划任务 `monitor run`；安装范围仍要求这份文件存在 |
 | `scripts/nmd_monitor.py` | 安装范围仍要求这份文件存在；委托和测试 |
 | `scripts/install_scope.py` | 委托到 `manager.py` 的安装命令；系统前门检查的 Python 实现与 Rust 并列保留 |
@@ -309,7 +328,9 @@ plist 是安装时的快照。阶段 1 不改这些字符串，不 `bootout`，�
 
 ## 每阶段如何验证
 
-阶段 1（本变更，CI 作业 `nmd-cli`，以及原有的 Python 作业）：
+以下为阶段 1–6 的历史验证记录。当前验收见[产品迁移](#产品迁移)和[仓库验证要求](../AGENTS.md#当前验证要求)。
+
+阶段 1（当时的 CI 作业 `nmd-cli`，以及原有的 Python 作业）：
 
 - `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`，目录 `apps/nmd`。
 - `python3 -m unittest discover -s tests -p 'test_*.py'`。

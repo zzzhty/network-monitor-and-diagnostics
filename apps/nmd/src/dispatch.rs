@@ -222,6 +222,11 @@ pub fn execute(args: &[OsString]) -> i32 {
     let admin = crate::linux::admin_binary();
     #[cfg(target_os = "linux")]
     if admin {
+        if let [op, mode] = args {
+            if op == "--nmd-tailscale-watch" {
+                return crate::linux::recovery::run(mode);
+            }
+        }
         if let [op, checkout, rest @ ..] = args {
             if op == "--nmd-source-backend" && Path::new(checkout).is_absolute() {
                 return crate::egress::deployment::run(Path::new(checkout), rest);
@@ -229,6 +234,11 @@ pub fn execute(args: &[OsString]) -> i32 {
         }
     }
     let uid = current_euid();
+    #[cfg(target_os = "macos")]
+    if uid == Some(0) && matches!(args, [a, b, ..] if a == "macos" && b == "rollback") {
+        // Only the verified installed dispatcher above can perform a root rollback.
+        return error_line("installed_binary_untrusted");
+    }
     #[cfg(target_os = "macos")]
     if uid.is_some_and(|id| id != 0) {
         if matches!(args, [cmd] if cmd == "apply" || cmd == "refresh") {

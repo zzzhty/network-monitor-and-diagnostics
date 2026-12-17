@@ -2,7 +2,7 @@
 //!
 //! The root-owned installed binary runs the supervisor and user agent.
 //! Unprivileged CLI commands use the socket or private configuration.
-//! Keep Python `sudo nmd macos rollback` for independent recovery.
+//! Independent rollback also enters through the fixed installed binary.
 
 mod allow;
 #[cfg(target_os = "macos")]

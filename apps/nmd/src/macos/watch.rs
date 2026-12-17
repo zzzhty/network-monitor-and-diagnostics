@@ -29,7 +29,7 @@ pub(super) fn run(
     ticket: &str,
     input: impl Read + AsRawFd,
     output: impl Write,
-    restore: impl FnOnce(&str) -> String,
+    restore: impl FnOnce(&str) -> super::rollback::Outcome,
 ) -> Result<bool, &'static str> {
     run_with_lease(state, owner, ticket, input, output, LEASE, restore)
 }
@@ -80,7 +80,7 @@ fn run_with_lease(
     input: impl Read + AsRawFd,
     mut output: impl Write,
     lease: Duration,
-    restore: impl FnOnce(&str) -> String,
+    restore: impl FnOnce(&str) -> super::rollback::Outcome,
 ) -> Result<bool, &'static str> {
     let deadline = watch_deadline(state, owner, ticket)?;
     let outcome = if deadline.is_some_and(|expiry| wall().is_none_or(|now| now >= expiry)) {
@@ -95,7 +95,7 @@ fn run_with_lease(
     } else {
         wait(input, deadline, lease)
     };
-    let result = watch_restore(state, owner, ticket, outcome, restore)?;
+    let result = watch_restore(state, owner, ticket, outcome, None, restore)?;
     Ok(result.is_none_or(|sup| {
         matches!(
             sup.phase.as_str(),

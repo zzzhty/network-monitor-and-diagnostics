@@ -44,6 +44,58 @@ pub struct RollbackReport {
     pub failures: Vec<RollbackFailure>,
 }
 
+/// Bounded, nonsensitive summary for the daemon session and read-only IPC.
+pub(super) struct Outcome {
+    pub result: String,
+    pub checks: Vec<String>,
+}
+
+impl From<&str> for Outcome {
+    fn from(result: &str) -> Self {
+        Self {
+            result: result.into(),
+            checks: Vec::new(),
+        }
+    }
+}
+
+impl From<RollbackReport> for Outcome {
+    fn from(report: RollbackReport) -> Self {
+        // Do not expose service names, resolver addresses, or raw command output.
+        let mut checks = BTreeSet::new();
+        for step in &report.steps {
+            let code = match step.as_str() {
+                "prefs_unreadable"
+                | "prefs_unavailable_in_snapshot"
+                | "exit_node_unrestorable"
+                | "scutil_198_18_leftover"
+                | "owner_untrusted"
+                | "owner_invalid"
+                | "owner_unconfirmed"
+                | "owner_signal_failed"
+                | "owner_stop_pending" => Some(step.as_str()),
+                step if step.ends_with(":failed")
+                    && !report.failures.iter().any(|failure| {
+                        failure.step == step
+                            || step.strip_suffix(":failed") == Some(failure.step.as_str())
+                    }) =>
+                {
+                    Some("service_dns_restore_or_readback_failed")
+                }
+                _ => None,
+            };
+            if let Some(code) = code {
+                checks.insert(code.to_owned());
+            }
+        }
+        checks.extend(report.failures.into_iter().map(|failure| failure.error));
+        Self {
+            result: report.result,
+            checks: checks.into_iter().collect(),
+        }
+    }
+}
+
 pub trait Host {
     fn run(&mut self, argv: &[String]) -> Result<(i32, String), TakeoverError>;
     fn mutate(&mut self, argv: &[String]) -> Result<(), TakeoverError>;
@@ -133,11 +185,13 @@ pub(super) fn read_limited(path: &Path, limit: usize) -> Result<String, Takeover
     Ok(buf)
 }
 
-fn read_pin(state: &Path) -> Result<Option<String>, TakeoverError> {
+pub(super) fn read_pin(state: &Path) -> Result<String, TakeoverError> {
     let path = state.join(PIN_FILE);
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(TakeoverError::new("rollback_pin_missing"));
+        }
         Err(_) => return Err(TakeoverError::new("pin_unreadable")),
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -151,51 +205,26 @@ fn read_pin(state: &Path) -> Result<Option<String>, TakeoverError> {
     if !snapshot_name_ok(name) {
         return Err(TakeoverError::new("pin_untrusted"));
     }
-    Ok(Some(name.to_string()))
+    Ok(name.to_string())
 }
 
-fn regular_snapshots(state: &Path) -> Result<Vec<PathBuf>, TakeoverError> {
-    let entries = fs::read_dir(state).map_err(|_| TakeoverError::new("path_unusable"))?;
-    let mut found = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|_| TakeoverError::new("path_unusable"))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !snapshot_name_ok(name) {
-            continue;
-        }
-        let meta =
-            fs::symlink_metadata(entry.path()).map_err(|_| TakeoverError::new("path_unusable"))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        found.push(entry.path());
+fn select_snapshot(state: &Path, name: &str) -> Result<PathBuf, TakeoverError> {
+    if !snapshot_name_ok(name) {
+        return Err(TakeoverError::new("invalid_snapshot_name"));
     }
-    found.sort();
-    Ok(found)
-}
-
-fn select_snapshot(state: &Path, snapshot_name: Option<&str>) -> Result<PathBuf, TakeoverError> {
-    let found = regular_snapshots(state)?;
-    if let Some(name) = snapshot_name {
-        if !snapshot_name_ok(name) {
-            return Err(TakeoverError::new("invalid_snapshot_name"));
+    let path = state.join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => Ok(path),
+        Ok(_) => Err(TakeoverError::new("snapshot_missing")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(TakeoverError::new("snapshot_missing"))
         }
-        return found
-            .into_iter()
-            .find(|path| path.file_name().and_then(|item| item.to_str()) == Some(name))
-            .ok_or_else(|| TakeoverError::new("snapshot_missing"));
+        Err(_) => Err(TakeoverError::new("snapshot_unreadable")),
     }
-    found
-        .into_iter()
-        .next_back()
-        .ok_or_else(|| TakeoverError::new("no_snapshot"))
 }
 
 pub(super) fn check_named_snapshot(state: &Path, name: &str) -> Result<(), TakeoverError> {
-    load_snapshot(&select_snapshot(state, Some(name))?).map(|_| ())
+    load_snapshot(&select_snapshot(state, name)?).map(|_| ())
 }
 
 fn load_snapshot(path: &Path) -> Result<Json, TakeoverError> {
@@ -701,7 +730,7 @@ fn confirm_global(
     }
 }
 
-fn verify_routes(snapshot: &Json, host: &mut dyn Host) -> Option<bool> {
+fn verify_routes(snapshot: &Json, host: &mut dyn Host, same_exit: bool) -> Option<bool> {
     let ipv4 = object_get(object_get(snapshot, "routes")?, "inet")?;
     if object_get(ipv4, "status").and_then(Json::as_str) != Some("observed") {
         return None;
@@ -751,7 +780,57 @@ fn verify_routes(snapshot: &Json, host: &mut dyn Host) -> Option<bool> {
             Some((gateway, iface))
         })
         .collect::<Option<BTreeSet<_>>>();
-    Some(expected.as_ref() == Some(&live.defaults))
+    Some(expected.is_some_and(|expected| {
+        defaults_match(
+            &expected,
+            &live.defaults,
+            live.tailnet_interface.filter(|_| {
+                same_exit
+                    && tailnet
+                        .and_then(|row| object_get(row, "interface"))
+                        .and_then(Json::as_str)
+                        .is_some_and(is_utun)
+            }),
+        )
+    }))
+}
+
+fn defaults_match(
+    expected: &BTreeSet<(&str, &str)>,
+    live: &BTreeSet<(&str, &str)>,
+    confirmed_tailnet: Option<&str>,
+) -> bool {
+    if expected == live {
+        return true;
+    }
+    let Some(tailnet) = confirmed_tailnet.filter(|iface| is_utun(iface)) else {
+        return false;
+    };
+    let tailnet_default = |routes: &BTreeSet<(&str, &str)>| {
+        routes.iter().filter(|(_, iface)| *iface == tailnet).count() == 1
+    };
+    if !tailnet_default(expected) || !tailnet_default(live) {
+        return false;
+    }
+    let is_link = |(gateway, iface): &(&str, &str)| {
+        *iface == tailnet
+            && gateway
+                .strip_prefix("link#")
+                .and_then(|number| {
+                    number.parse::<u32>().ok().filter(|index| {
+                        *index > 0 && number.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                })
+                .is_some()
+    };
+    // Only one difference in each direction is allowed. Keep every other route
+    // exact and do not collapse multiple paths into one.
+    let mut missing = expected.difference(live);
+    let mut extra = live.difference(expected);
+    missing.next().is_some_and(is_link)
+        && extra.next().is_some_and(is_link)
+        && missing.next().is_none()
+        && extra.next().is_none()
 }
 
 fn is_utun(name: &str) -> bool {
@@ -775,7 +854,6 @@ fn incomplete(steps: &[String]) -> bool {
 fn restore_dns_cache(
     state: &Path,
     snapshot: &str,
-    pinned: bool,
     host: &mut dyn Host,
     steps: &mut Vec<String>,
     failures: &mut Vec<RollbackFailure>,
@@ -800,7 +878,7 @@ fn restore_dns_cache(
     };
     if changed {
         save(&pending)?;
-    } else if previous.trim() == snapshot || (!pinned && previous.trim() != pending) {
+    } else if previous.trim() == snapshot {
         return Ok(());
     }
     if incomplete(steps) {
@@ -819,12 +897,21 @@ fn restore_dns_cache(
     save(snapshot)
 }
 
+fn stable_tailnet(host: &mut dyn Host, tailscale: &str) -> Result<(), &'static str> {
+    let interface = super::boot::ready_interface(host, tailscale)?;
+    host.sleep(2.0);
+    if super::boot::ready_interface(host, tailscale)? != interface {
+        return Err("tailnet_interface_changed");
+    }
+    Ok(())
+}
+
 pub fn rollback(
     state_dir: &Path,
     host: &mut dyn Host,
     tailscale: &str,
 ) -> Result<RollbackReport, TakeoverError> {
-    rollback_snapshot(state_dir, host, tailscale, None)
+    rollback_snapshot(state_dir, host, tailscale, None, false)
 }
 
 pub(super) fn rollback_snapshot(
@@ -832,6 +919,7 @@ pub(super) fn rollback_snapshot(
     host: &mut dyn Host,
     tailscale: &str,
     snapshot_name: Option<&str>,
+    await_tailnet: bool,
 ) -> Result<RollbackReport, TakeoverError> {
     let state = if state_dir.is_absolute() {
         state_dir.to_path_buf()
@@ -849,10 +937,10 @@ pub(super) fn rollback_snapshot(
     let _lock = lock_state(&state)?;
     let pin;
     let selected = match snapshot_name {
-        Some(name) => Some(name),
+        Some(name) => name,
         None => {
             pin = read_pin(&state)?;
-            pin.as_deref()
+            &pin
         }
     };
     let chosen = select_snapshot(&state, selected)?;
@@ -862,7 +950,8 @@ pub(super) fn rollback_snapshot(
         .and_then(|name| name.to_str())
         .unwrap_or("")
         .to_string();
-    let _ = fs::write(state.join(ENGAGED_FILE), format!("{snapshot_name}\n"));
+    super::session::write_private(&state, &state.join(ENGAGED_FILE), &snapshot_name, true)
+        .map_err(|_| TakeoverError::new("rollback_engaged_write_failed"))?;
     let owner = super::owner::stop_owned_mihomo(&state, host);
     let mut steps = vec![owner.into()];
     if !matches!(
@@ -893,6 +982,23 @@ pub(super) fn rollback_snapshot(
             failures: Vec::new(),
         });
     }
+    // Stop the owned tunnel and enforce the resolver cleanup gate first.
+    // An automatic restore must not write prefs or DNS during a reconnect.
+    if await_tailnet {
+        if let Err(error) = stable_tailnet(host, tailscale) {
+            return Ok(RollbackReport {
+                result: "rollback_waiting_for_tailscale".into(),
+                steps,
+                snapshot: snapshot_name,
+                failures: vec![RollbackFailure {
+                    step: "tailscale_ready".into(),
+                    error: error.into(),
+                    expected: None,
+                    observed: None,
+                }],
+            });
+        }
+    }
     let tail = object_get(&snapshot, "tailscale")
         .cloned()
         .unwrap_or(Json::Object(Vec::new()));
@@ -900,8 +1006,11 @@ pub(super) fn rollback_snapshot(
     let exit_node_cli = object_get(&tail, "exit_node_cli").and_then(Json::as_str);
     let (restored, mut failures) = restore_tailscale(&prefs, tailscale, host, exit_node_cli);
     steps.extend(restored);
+    let mut same_exit = false;
     if object_get(&prefs, "status").and_then(Json::as_str) == Some("observed") {
         if verify_tailscale(tailscale, &prefs, host) {
+            let (id, ip) = exit_identity(&prefs);
+            same_exit = id.is_some() || ip.is_some();
             steps.push("tailscale_prefs_match".into());
         } else {
             steps.push("tailscale_prefs_readback:failed".into());
@@ -944,7 +1053,7 @@ pub(super) fn rollback_snapshot(
             observed,
         });
     }
-    match verify_routes(&snapshot, host) {
+    match verify_routes(&snapshot, host, same_exit) {
         Some(true) => steps.push("ipv4_routes_present".into()),
         Some(false) => {
             steps.push("ipv4_routes_readback:failed".into());
@@ -970,14 +1079,7 @@ pub(super) fn rollback_snapshot(
             });
         }
     }
-    restore_dns_cache(
-        &state,
-        &snapshot_name,
-        selected.is_some(),
-        host,
-        &mut steps,
-        &mut failures,
-    )?;
+    restore_dns_cache(&state, &snapshot_name, host, &mut steps, &mut failures)?;
     let result = if incomplete(&steps) {
         "rollback_incomplete"
     } else {
@@ -1006,6 +1108,8 @@ mod tests {
         mutations: Vec<Vec<String>>,
         signals: Vec<i32>,
         fail_program: Option<&'static str>,
+        tailnet_samples: std::collections::VecDeque<&'static str>,
+        route_samples: std::collections::VecDeque<&'static str>,
     }
 
     impl Host for Table {
@@ -1018,6 +1122,25 @@ mod tests {
                     if verb == "debug" && noun == "prefs" && cmd.ends_with("/tailscale") =>
                 {
                     Ok((0, self.prefs.clone()))
+                }
+                [cmd, verb, noun] if cmd == TS && verb == "status" && noun == "--json" => Ok((
+                    0,
+                    self.tailnet_samples
+                        .pop_front()
+                        .expect("unexpected Tailnet probe")
+                        .into(),
+                )),
+                [cmd, flags, family, inet]
+                    if cmd == "/usr/sbin/netstat"
+                        && flags == "-rn"
+                        && family == "-f"
+                        && inet == "inet" =>
+                {
+                    let utun = self
+                        .route_samples
+                        .pop_front()
+                        .expect("unexpected route probe");
+                    Ok((0, format!("Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#9 UCS {utun}\n")))
                 }
                 [cmd, flag, _] if cmd == "/usr/sbin/networksetup" && flag == "-getdnsservers" => {
                     Ok((0, self.servers.clone()))
@@ -1043,12 +1166,78 @@ mod tests {
         }
     }
 
+    const PINNED: &str = "pre-start-20261117T000000Z.json";
+
     fn write_snapshot(state: &Path, body: &str) {
-        write_fixture(state.join("pre-start-20261117T000000Z.json"), body).unwrap();
+        write_fixture(state.join(PINNED), body).unwrap();
+        write_fixture(
+            state.join(PIN_FILE),
+            format!(r#"{{"snapshot":"{PINNED}"}}"#),
+        )
+        .unwrap();
     }
 
     const DIRTY: &str = "resolver #1\n  nameserver[0] : 198.18.0.2\n";
     const TS: &str = "/usr/local/bin/tailscale";
+
+    #[test]
+    fn independent_restore_uses_the_legacy_pin_without_a_supervisor() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("nmd-independent-rollback-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let snapshot = r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}},"dns":{"status":"observed","scope_classification":"section_and_flag","resolvers":[{"scope":"global","nameservers":["192.0.2.53"]}],"services":[]}}"#;
+        write_snapshot(&dir, snapshot);
+        write_fixture(dir.join("pre-start-20261117T000001Z.json"), snapshot).unwrap();
+        let pin = r#"{"snapshot":"pre-start-20261117T000000Z.json"}"#;
+        let mut host = Table {
+            dns: "resolver #1\n  nameserver[0] : 192.0.2.53\n".into(),
+            prefs: r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}"#.into(),
+            ..Table::default()
+        };
+
+        // Even a valid snapshot must not be guessed if the session pin is missing.
+        fs::remove_file(dir.join(PIN_FILE)).unwrap();
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap_err().code,
+            "rollback_pin_missing"
+        );
+        assert!(host.mutations.is_empty() && host.signals.is_empty());
+        assert!(!dir.join(ENGAGED_FILE).exists());
+        write_fixture(dir.join(PIN_FILE), pin).unwrap();
+
+        // A failed interlock must stop before calling any host mutation.
+        fs::create_dir(dir.join(ENGAGED_FILE)).unwrap();
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap_err().code,
+            "rollback_engaged_write_failed"
+        );
+        assert!(host.mutations.is_empty() && host.signals.is_empty());
+        fs::remove_dir(dir.join(ENGAGED_FILE)).unwrap();
+
+        let report = rollback(&dir, &mut host, TS).unwrap();
+        assert_eq!(report.snapshot, PINNED);
+        assert_eq!(report.result, "rollback_restored");
+        assert!(report.steps.contains(&"global_resolvers_match".into()));
+        assert!(report.steps.contains(&"tailscale_prefs_match".into()));
+        assert_eq!(
+            fs::read_to_string(dir.join(ENGAGED_FILE)).unwrap().trim(),
+            PINNED
+        );
+        assert_eq!(fs::read_to_string(dir.join(PIN_FILE)).unwrap(), pin);
+        assert_eq!(fs::read_to_string(dir.join(PINNED)).unwrap(), snapshot);
+
+        host.mutations.clear();
+        fs::remove_file(dir.join(PINNED)).unwrap();
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap_err().code,
+            "snapshot_missing"
+        );
+        assert!(host.mutations.is_empty() && host.signals.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn pinned_rollback_retries_failed_cache_flush_without_rewriting_settings() {
@@ -1249,6 +1438,7 @@ resolver #1\n\
             &mut table,
             TS,
             Some("pre-start-20261117T000000Z.json"),
+            false,
         )
         .unwrap();
         assert_eq!(attempt.snapshot, "pre-start-20261117T000000Z.json");
@@ -1268,6 +1458,7 @@ resolver #1\n\
             &mut table,
             TS,
             Some("pre-start-20261117T000000Z.json"),
+            false,
         )
         .unwrap();
         assert_eq!(retry.result, "rollback_restored");
@@ -1279,6 +1470,54 @@ resolver #1\n\
                 vec!["/usr/bin/killall", "-HUP", "mDNSResponder"]
             ]
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn automatic_rollback_waits_for_a_stable_tailnet_before_network_writes() {
+        use std::os::unix::fs::DirBuilderExt;
+        const RUNNING: &str = r#"{"BackendState":"Running","Self":{"Online":true}}"#;
+        const STARTING: &str = r#"{"BackendState":"Starting"}"#;
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("nmd-reconnect-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        write_snapshot(
+            &dir,
+            r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}},"dns":{"services":[]}}"#,
+        );
+        let mut host = Table {
+            dns: "resolver #1\n  nameserver[0] : 192.0.2.53\n".into(),
+            prefs: r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}"#.into(),
+            ..Table::default()
+        };
+        let name = Some("pre-start-20261117T000000Z.json");
+        for (states, interfaces, error) in [
+            (vec![STARTING], vec!["utun7"], "tailscale_not_ready"),
+            (
+                vec![RUNNING, STARTING],
+                vec!["utun7", "utun7"],
+                "tailscale_not_ready",
+            ),
+            (
+                vec![RUNNING, RUNNING],
+                vec!["utun7", "utun8"],
+                "tailnet_interface_changed",
+            ),
+        ] {
+            host.tailnet_samples = states.into();
+            host.route_samples = interfaces.into();
+            let report = rollback_snapshot(&dir, &mut host, TS, name, true).unwrap();
+            assert_eq!(report.result, "rollback_waiting_for_tailscale");
+            assert_eq!(Outcome::from(report).checks, [error]);
+            assert!(host.mutations.is_empty());
+        }
+        host.tailnet_samples = [RUNNING, RUNNING].into();
+        host.route_samples = ["utun8", "utun8"].into();
+        let report = rollback_snapshot(&dir, &mut host, TS, name, true).unwrap();
+        assert_eq!(report.result, "rollback_restored");
+        assert_eq!(host.mutations, [FLUSH_CACHE, RELOAD_MDNS]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1399,8 +1638,68 @@ resolver #1\n\
             rollback(&dir, &mut host, TS).unwrap().result,
             "rollback_restored"
         );
+        assert_eq!(host.table.mutations, [FLUSH_CACHE, RELOAD_MDNS]);
+        host.table.mutations.clear();
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap().result,
+            "rollback_restored"
+        );
         assert!(host.table.mutations.is_empty());
+        write_snapshot(
+            &dir,
+            r#"{
+                "schema_version":1,
+                "tailscale":{"prefs":{"status":"observed","ExitNodeID":"n-test","ExitNodeIP":"","CorpDNS":true}},
+                "dns":{"services":[]},
+                "routes":{"inet":{"status":"observed","default":[
+                    {"gateway":"192.0.2.1","interface":"en0"},
+                    {"gateway":"link#14","interface":"utun4"}
+                ],"tailnet":{"status":"observed","interface":"utun4"}}}
+            }"#,
+        );
+        host.routes = "Destination Gateway Flags Netif\ndefault link#22 UCSIg utun9\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#22 UCS utun9\n".into();
+        let mismatched = rollback(&dir, &mut host, TS).unwrap();
+        assert!(mismatched
+            .steps
+            .iter()
+            .any(|s| s == "ipv4_routes_readback:failed"));
+        host.table.prefs = r#"{"ExitNodeID":"n-test","ExitNodeIP":"","CorpDNS":true}"#.into();
+        assert_eq!(
+            rollback(&dir, &mut host, TS).unwrap().result,
+            "rollback_restored"
+        );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_link_id_change_requires_the_same_confirmed_tailnet_exit() {
+        let baseline = BTreeSet::from([("192.0.2.1", "en0"), ("link#14", "utun2")]);
+        let renumbered = BTreeSet::from([("192.0.2.1", "en0"), ("link#22", "utun2")]);
+        assert!(defaults_match(&baseline, &renumbered, Some("utun2")));
+        assert!(!defaults_match(&baseline, &renumbered, None));
+        assert!(!defaults_match(&baseline, &renumbered, Some("utun9")));
+        for routes in [
+            vec![("192.0.2.1", "en0")],
+            vec![("192.0.2.1", "en0"), ("100.64.0.1", "utun2")],
+            vec![("192.0.2.2", "en0"), ("link#22", "utun2")],
+            vec![("192.0.2.1", "en0"), ("link#bad", "utun2")],
+            vec![
+                ("192.0.2.1", "en0"),
+                ("link#22", "utun2"),
+                ("link#23", "utun2"),
+            ],
+            vec![
+                ("192.0.2.1", "en0"),
+                ("link#22", "utun2"),
+                ("link#23", "en1"),
+            ],
+        ] {
+            assert!(!defaults_match(
+                &baseline,
+                &routes.into_iter().collect(),
+                Some("utun2")
+            ));
+        }
     }
 
     #[test]
@@ -1441,7 +1740,7 @@ resolver #1\n\
             rollback(&dir, &mut host, TS).unwrap().result,
             "rollback_restored"
         );
-        assert!(host.mutations.is_empty());
+        assert_eq!(host.mutations, [FLUSH_CACHE, RELOAD_MDNS]);
         fs::remove_dir_all(dir).unwrap();
     }
 
