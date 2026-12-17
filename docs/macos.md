@@ -80,6 +80,10 @@ macOS 支持 `bootstrap --manager-only`、`update`、`apply` / `refresh` 与 `de
 回退没有完成时，`nmd macos daemon stop` 和 `takeover-stop` 失败，并且不会 bootout 仍在恢复的管理器。
 `on_boot` 只由 `nmd macos daemon on-boot` 修改。`apply` 不改这个字段。若它已经是 true，且这次启动被管理器当成新的一次开机，它可能开始接管。
 会话若停在 `active`、`starting` 或 `needs_rollback`，启动会先把那次回退做完。
+
+Tailscale 更新或重启时，接管健康检查会区分后端未就绪、Tailnet 路由、Exit Node 偏好、DNS 和代理问题。短暂失联在现有故障阈值内恢复时继续接管；超过阈值则退出接管。自动回退先停止受管 Mihomo，再等待两个间隔 2 秒的采样都确认 Tailscale 在线、存在默认路由且 Tailnet 接口一致，之后才恢复原快照中的网络设置并读回校验。等待期间保持 `needs_rollback`，不会启动 VPN、切换到新的 Exit Node 或重新接管；手动回退仍保留原行为。
+
+用 `nmd macos daemon status` 查看 `last_health_failure`（最近导致故障的健康检查）和 `rollback_checks`（最近一次回退的失败原因，不含地址或服务名）。恢复后确认原出口的实际请求可用，再决定是否显式重新接管。实机验收只在有本地控制台的隔离 Mac 上做：用一次短重启检查接管是否保留，再用超过阈值的中断检查等待、同一快照恢复及不自动接管。
 `start` 在任务未加载时会 bootstrap，所以未加载的 root 管理器会被 `apply` 拉起。
 用户 LaunchAgent 不在这次重载里。`install`（monitor）、`adopt`、`source`、顶层网络命令
 及 `monitor start/enable/install/...` 仍是 Linux 管理能力，在 macOS 明确报不支持。

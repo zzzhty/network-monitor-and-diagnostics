@@ -94,6 +94,16 @@ fn read_session(state: &Path, owner: u32) -> Result<Option<(Json, Supervisor)>, 
     supervisor.last_rollback = object_get(&doc, "last_rollback_result")
         .and_then(Json::as_str)
         .map(str::to_owned);
+    supervisor.health_failure = object_get(&doc, "last_health_failure")
+        .and_then(Json::as_str)
+        .map(str::to_owned);
+    supervisor.rollback_checks = object_get(&doc, "rollback_checks")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Json::as_str)
+        .map(str::to_owned)
+        .collect();
     Ok(Some((doc, supervisor)))
 }
 
@@ -411,7 +421,8 @@ pub(super) fn watch_restore(
     owner: u32,
     ticket: &str,
     outcome: &str,
-    restore: impl FnOnce(&str) -> String,
+    health_failure: Option<&str>,
+    restore: impl FnOnce(&str) -> super::rollback::Outcome,
 ) -> Result<Option<Supervisor>, &'static str> {
     if !ticket_ok(ticket) {
         return Err("watch_ticket_invalid");
@@ -441,7 +452,12 @@ pub(super) fn watch_restore(
     } else {
         outcome.to_owned()
     };
-    sup.finish(&reason, &restore(name));
+    if sup.phase != PHASE_NEEDS_ROLLBACK {
+        sup.health_failure = health_failure.map(str::to_owned);
+    }
+    let restored = restore(name);
+    sup.finish(&reason, &restored.result);
+    sup.rollback_checks = restored.checks;
     save_outcome(state, doc, &sup)?;
     Ok(Some(sup))
 }
@@ -457,7 +473,7 @@ pub(super) fn recover(
     state: &Path,
     now: i64,
     owner: u32,
-    restore: impl FnOnce(&str) -> String,
+    restore: impl FnOnce(&str) -> super::rollback::Outcome,
 ) -> Result<Supervisor, &'static str> {
     let _lock = lock_session(state, owner)?;
     let Some((doc, mut supervisor)) = read_session(state, owner)? else {
@@ -489,7 +505,9 @@ pub(super) fn recover(
     }
     .to_string();
 
-    supervisor.finish(&result, &restore(snapshot));
+    let restored = restore(snapshot);
+    supervisor.finish(&result, &restored.result);
+    supervisor.rollback_checks = restored.checks;
     save_outcome(state, doc, &supervisor)?;
     Ok(supervisor)
 }
@@ -498,7 +516,7 @@ pub(super) fn stop(
     state: &Path,
     owner: u32,
     supervisor: &mut Supervisor,
-    restore: impl FnOnce(&str) -> String,
+    restore: impl FnOnce(&str) -> super::rollback::Outcome,
 ) -> Result<String, &'static str> {
     if !recoverable(&supervisor.phase) {
         return Ok("not_active".into());
@@ -523,7 +541,9 @@ pub(super) fn stop(
     }
     let snapshot = pinned_snapshot(&doc)?;
     let mut next = supervisor.clone();
-    let (_, result) = next.stop(&restore(snapshot));
+    let restored = restore(snapshot);
+    let (_, result) = next.stop(&restored.result);
+    next.rollback_checks = restored.checks;
     save_outcome(state, doc, &next)?;
     *supervisor = next;
     Ok(result)
@@ -540,6 +560,23 @@ fn save_outcome(state: &Path, mut doc: Json, supervisor: &Supervisor) -> Result<
         pairs,
         "last_rollback_result",
         as_json(&supervisor.last_rollback),
+    );
+    upsert(
+        pairs,
+        "last_health_failure",
+        as_json(&supervisor.health_failure),
+    );
+    upsert(
+        pairs,
+        "rollback_checks",
+        Json::Array(
+            supervisor
+                .rollback_checks
+                .iter()
+                .cloned()
+                .map(Json::String)
+                .collect(),
+        ),
     );
     upsert(pairs, "rollback_deadline_unix", Json::Null);
     upsert(pairs, "tailnet_interface", Json::Null);
@@ -630,7 +667,7 @@ mod tests {
         fn recover(
             &self,
             now: i64,
-            restore: impl FnOnce(&str) -> String,
+            restore: impl FnOnce(&str) -> super::super::rollback::Outcome,
         ) -> Result<Supervisor, &'static str> {
             recover(&self.0, now, unsafe { libc::geteuid() }, restore)
         }
@@ -693,6 +730,32 @@ mod tests {
             assert_eq!(supervisor.last_rollback.as_deref(), Some(result));
         }
         assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn recovery_persists_health_failure_and_replaces_retry_codes() {
+        let state = Fixture::new();
+        state.seed(PHASE_NEEDS_ROLLBACK, "critical_failures", 10);
+        let uid = unsafe { libc::geteuid() };
+        let (doc, mut sup) = read_session(&state.0, uid).unwrap().unwrap();
+        sup.health_failure = Some("tailscale_not_ready".into());
+        save_outcome(&state.0, doc, &sup).unwrap();
+
+        let pending = state
+            .recover(20, |_| super::super::rollback::Outcome {
+                result: "rollback_waiting_for_tailscale".into(),
+                checks: vec!["tailnet_interface_changed".into()],
+            })
+            .unwrap();
+        assert_eq!(pending.phase, PHASE_NEEDS_ROLLBACK);
+        let saved = current(&state.0, uid).unwrap();
+        assert_eq!(saved.rollback_checks, ["tailnet_interface_changed"]);
+        assert_eq!(saved.health_failure.as_deref(), Some("tailscale_not_ready"));
+        let recovered = state.recover(40, |_| "rollback_restored".into()).unwrap();
+        assert_eq!(recovered.phase, PHASE_ROLLED_BACK);
+        assert_eq!(recovered.result.as_deref(), Some("critical_failures"));
+        assert_eq!(recovered.health_failure, saved.health_failure);
+        assert!(recovered.rollback_checks.is_empty());
     }
 
     #[test]

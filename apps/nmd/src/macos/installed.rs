@@ -78,7 +78,7 @@ fn run_installed(exe: &Path, args: &[OsString]) -> i32 {
                 &ticket,
                 std::io::stdin(),
                 std::io::stdout(),
-                |name| restore_session(&state, name),
+                |name| restore_session(&state, name, true),
             ) {
                 Ok(true) => 0,
                 Ok(false) => error_line("rollback_incomplete"),
@@ -249,8 +249,9 @@ fn supervise(config: &Path, state: &Path, home: &Path) -> i32 {
         .map_or(i64::MAX, |elapsed| {
             elapsed.as_secs().try_into().unwrap_or(i64::MAX)
         });
-    let recovery =
-        super::session::recover(state, now, 0, |snapshot| restore_session(state, snapshot));
+    let recovery = super::session::recover(state, now, 0, |snapshot| {
+        restore_session(state, snapshot, true)
+    });
     match recovery {
         Ok(supervisor) => serve_socket(config, state, &Mutex::new(supervisor)),
         Err(error) => error_line(error),
@@ -319,7 +320,7 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
                 active.tick(state, &mut guard, &first_tailscale(), &mut ShellHost::new())
             {
                 if let Some(active) = live.take() {
-                    match active.finish(state, outcome, |pin| restore_session(state, pin)) {
+                    match active.finish(state, outcome, |pin| restore_session(state, pin, true)) {
                         Ok(saved) => *guard = saved,
                         Err(code) => {
                             let _ = error_line(code);
@@ -332,9 +333,9 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
             if let Ok(mut guard) = supervisor.lock() {
                 if guard.phase == super::phase::PHASE_NEEDS_ROLLBACK {
                     let now = super::watch::wall().unwrap_or(i64::MAX);
-                    if let Ok(recovery) =
-                        super::session::recover(state, now, 0, |pin| restore_session(state, pin))
-                    {
+                    if let Ok(recovery) = super::session::recover(state, now, 0, |pin| {
+                        restore_session(state, pin, true)
+                    }) {
                         *guard = recovery;
                     }
                 }
@@ -393,7 +394,7 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
     }
     if let Some(active) = live.take() {
         if let Err(code) = active.finish(state, "supervisor_stopping", |pin| {
-            restore_session(state, pin)
+            restore_session(state, pin, true)
         }) {
             let _ = error_line(code);
         }
@@ -572,7 +573,7 @@ fn begin_live(
         &tailscale,
         &mut ShellHost::new(),
         |argv| bounded(argv).map_err(|_| "mihomo_t_failed"),
-        |pin| restore_session(state, pin),
+        |pin| restore_session(state, pin, true),
     );
     match started {
         Ok(started) => {
@@ -629,6 +630,23 @@ fn status_json(supervisor: &Supervisor, boot: &Boot, live: &LiveStatus) -> Json 
                 .map_or(Json::Null, |reason| Json::String(reason.into())),
         ),
         ("failures", Json::Int(live.failures)),
+        (
+            "last_health_failure",
+            live.health_failure
+                .or(supervisor.health_failure.as_deref())
+                .map_or(Json::Null, |reason| Json::String(reason.into())),
+        ),
+        (
+            "rollback_checks",
+            Json::Array(
+                supervisor
+                    .rollback_checks
+                    .iter()
+                    .cloned()
+                    .map(Json::String)
+                    .collect(),
+            ),
+        ),
         ("mihomo_pid", live.pid.map_or(Json::Null, Json::Int)),
         (
             "rollback_after_remaining_seconds",
@@ -652,21 +670,25 @@ fn status_json(supervisor: &Supervisor, boot: &Boot, live: &LiveStatus) -> Json 
     ])
 }
 
-fn restore_session(state: &Path, snapshot: &str) -> String {
+fn restore_session(state: &Path, snapshot: &str, await_tailnet: bool) -> super::rollback::Outcome {
     match rollback_snapshot(
         state,
         &mut ShellHost::new(),
         &first_tailscale(),
         Some(snapshot),
+        await_tailnet,
     ) {
-        Ok(report) => report.result,
-        Err(err) => format!("rollback_error:{}", err.code),
+        Ok(report) => report.into(),
+        Err(err) => super::rollback::Outcome {
+            result: format!("rollback_error:{}", err.code),
+            checks: vec![err.code],
+        },
     }
 }
 
 fn stop_json(supervisor: &mut Supervisor, state: &Path) -> Json {
     match super::session::stop(state, 0, supervisor, |snapshot| {
-        restore_session(state, snapshot)
+        restore_session(state, snapshot, false)
     }) {
         Ok(result) => Json::object([
             ("result", Json::String(result)),
@@ -1617,10 +1639,15 @@ mod tests {
             &LiveStatus {
                 pid: Some(420),
                 failures: 2,
+                health_failure: Some("tailscale_not_ready"),
                 deadline_remaining: Some(18),
             },
         );
         assert_eq!(object_get(&reply, "failures"), Some(&Json::Int(2)));
+        assert_eq!(
+            object_get(&reply, "last_health_failure").and_then(Json::as_str),
+            Some("tailscale_not_ready")
+        );
         assert_eq!(object_get(&reply, "mihomo_pid"), Some(&Json::Int(420)));
         assert_eq!(
             object_get(&reply, "rollback_after_remaining_seconds"),

@@ -44,6 +44,58 @@ pub struct RollbackReport {
     pub failures: Vec<RollbackFailure>,
 }
 
+/// Bounded, nonsensitive summary for the daemon session and read-only IPC.
+pub(super) struct Outcome {
+    pub result: String,
+    pub checks: Vec<String>,
+}
+
+impl From<&str> for Outcome {
+    fn from(result: &str) -> Self {
+        Self {
+            result: result.into(),
+            checks: Vec::new(),
+        }
+    }
+}
+
+impl From<RollbackReport> for Outcome {
+    fn from(report: RollbackReport) -> Self {
+        // Do not expose service names, resolver addresses, or raw command output.
+        let mut checks = BTreeSet::new();
+        for step in &report.steps {
+            let code = match step.as_str() {
+                "prefs_unreadable"
+                | "prefs_unavailable_in_snapshot"
+                | "exit_node_unrestorable"
+                | "scutil_198_18_leftover"
+                | "owner_untrusted"
+                | "owner_invalid"
+                | "owner_unconfirmed"
+                | "owner_signal_failed"
+                | "owner_stop_pending" => Some(step.as_str()),
+                step if step.ends_with(":failed")
+                    && !report.failures.iter().any(|failure| {
+                        failure.step == step
+                            || step.strip_suffix(":failed") == Some(failure.step.as_str())
+                    }) =>
+                {
+                    Some("service_dns_restore_or_readback_failed")
+                }
+                _ => None,
+            };
+            if let Some(code) = code {
+                checks.insert(code.to_owned());
+            }
+        }
+        checks.extend(report.failures.into_iter().map(|failure| failure.error));
+        Self {
+            result: report.result,
+            checks: checks.into_iter().collect(),
+        }
+    }
+}
+
 pub trait Host {
     fn run(&mut self, argv: &[String]) -> Result<(i32, String), TakeoverError>;
     fn mutate(&mut self, argv: &[String]) -> Result<(), TakeoverError>;
@@ -795,12 +847,21 @@ fn restore_dns_cache(
     save(snapshot)
 }
 
+fn stable_tailnet(host: &mut dyn Host, tailscale: &str) -> Result<(), &'static str> {
+    let interface = super::boot::ready_interface(host, tailscale)?;
+    host.sleep(2.0);
+    if super::boot::ready_interface(host, tailscale)? != interface {
+        return Err("tailnet_interface_changed");
+    }
+    Ok(())
+}
+
 pub fn rollback(
     state_dir: &Path,
     host: &mut dyn Host,
     tailscale: &str,
 ) -> Result<RollbackReport, TakeoverError> {
-    rollback_snapshot(state_dir, host, tailscale, None)
+    rollback_snapshot(state_dir, host, tailscale, None, false)
 }
 
 pub(super) fn rollback_snapshot(
@@ -808,6 +869,7 @@ pub(super) fn rollback_snapshot(
     host: &mut dyn Host,
     tailscale: &str,
     snapshot_name: Option<&str>,
+    await_tailnet: bool,
 ) -> Result<RollbackReport, TakeoverError> {
     let state = if state_dir.is_absolute() {
         state_dir.to_path_buf()
@@ -869,6 +931,23 @@ pub(super) fn rollback_snapshot(
             snapshot: snapshot_name,
             failures: Vec::new(),
         });
+    }
+    // Stop the owned tunnel and enforce the resolver cleanup gate first.
+    // An automatic restore must not write prefs or DNS during a reconnect.
+    if await_tailnet {
+        if let Err(error) = stable_tailnet(host, tailscale) {
+            return Ok(RollbackReport {
+                result: "rollback_waiting_for_tailscale".into(),
+                steps,
+                snapshot: snapshot_name,
+                failures: vec![RollbackFailure {
+                    step: "tailscale_ready".into(),
+                    error: error.into(),
+                    expected: None,
+                    observed: None,
+                }],
+            });
+        }
     }
     let tail = object_get(&snapshot, "tailscale")
         .cloned()
@@ -976,6 +1055,8 @@ mod tests {
         mutations: Vec<Vec<String>>,
         signals: Vec<i32>,
         fail_program: Option<&'static str>,
+        tailnet_samples: std::collections::VecDeque<&'static str>,
+        route_samples: std::collections::VecDeque<&'static str>,
     }
 
     impl Host for Table {
@@ -988,6 +1069,25 @@ mod tests {
                     if verb == "debug" && noun == "prefs" && cmd.ends_with("/tailscale") =>
                 {
                     Ok((0, self.prefs.clone()))
+                }
+                [cmd, verb, noun] if cmd == TS && verb == "status" && noun == "--json" => Ok((
+                    0,
+                    self.tailnet_samples
+                        .pop_front()
+                        .expect("unexpected Tailnet probe")
+                        .into(),
+                )),
+                [cmd, flags, family, inet]
+                    if cmd == "/usr/sbin/netstat"
+                        && flags == "-rn"
+                        && family == "-f"
+                        && inet == "inet" =>
+                {
+                    let utun = self
+                        .route_samples
+                        .pop_front()
+                        .expect("unexpected route probe");
+                    Ok((0, format!("Destination Gateway Flags Netif\ndefault 192.0.2.1 UGScg en0\n100.64/10 link#9 UCS {utun}\n")))
                 }
                 [cmd, flag, _] if cmd == "/usr/sbin/networksetup" && flag == "-getdnsservers" => {
                     Ok((0, self.servers.clone()))
@@ -1285,6 +1385,7 @@ resolver #1\n\
             &mut table,
             TS,
             Some("pre-start-20261117T000000Z.json"),
+            false,
         )
         .unwrap();
         assert_eq!(attempt.snapshot, "pre-start-20261117T000000Z.json");
@@ -1304,6 +1405,7 @@ resolver #1\n\
             &mut table,
             TS,
             Some("pre-start-20261117T000000Z.json"),
+            false,
         )
         .unwrap();
         assert_eq!(retry.result, "rollback_restored");
@@ -1315,6 +1417,54 @@ resolver #1\n\
                 vec!["/usr/bin/killall", "-HUP", "mDNSResponder"]
             ]
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn automatic_rollback_waits_for_a_stable_tailnet_before_network_writes() {
+        use std::os::unix::fs::DirBuilderExt;
+        const RUNNING: &str = r#"{"BackendState":"Running","Self":{"Online":true}}"#;
+        const STARTING: &str = r#"{"BackendState":"Starting"}"#;
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("nmd-reconnect-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        write_snapshot(
+            &dir,
+            r#"{"schema_version":1,"tailscale":{"prefs":{"status":"observed","ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}},"dns":{"services":[]}}"#,
+        );
+        let mut host = Table {
+            dns: "resolver #1\n  nameserver[0] : 192.0.2.53\n".into(),
+            prefs: r#"{"ExitNodeID":"","ExitNodeIP":"","CorpDNS":true}"#.into(),
+            ..Table::default()
+        };
+        let name = Some("pre-start-20261117T000000Z.json");
+        for (states, interfaces, error) in [
+            (vec![STARTING], vec!["utun7"], "tailscale_not_ready"),
+            (
+                vec![RUNNING, STARTING],
+                vec!["utun7", "utun7"],
+                "tailscale_not_ready",
+            ),
+            (
+                vec![RUNNING, RUNNING],
+                vec!["utun7", "utun8"],
+                "tailnet_interface_changed",
+            ),
+        ] {
+            host.tailnet_samples = states.into();
+            host.route_samples = interfaces.into();
+            let report = rollback_snapshot(&dir, &mut host, TS, name, true).unwrap();
+            assert_eq!(report.result, "rollback_waiting_for_tailscale");
+            assert_eq!(Outcome::from(report).checks, [error]);
+            assert!(host.mutations.is_empty());
+        }
+        host.tailnet_samples = [RUNNING, RUNNING].into();
+        host.route_samples = ["utun8", "utun8"].into();
+        let report = rollback_snapshot(&dir, &mut host, TS, name, true).unwrap();
+        assert_eq!(report.result, "rollback_restored");
+        assert_eq!(host.mutations, [FLUSH_CACHE, RELOAD_MDNS]);
         fs::remove_dir_all(dir).unwrap();
     }
 
