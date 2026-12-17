@@ -1,0 +1,16 @@
+# Managed by NMD install_scope: {"root": "/home/alice/.nmd", "scope": "user"}
+[Unit]
+Description=Network Monitor & Diagnostics (NMD)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart="/home/alice/.nmd/nmd" monitor run --config "/home/alice/.config/nmd/monitor.json" --state-dir "/home/alice/.local/state/nmd-monitor" --sources-dir "/home/alice/.config/nmd/egress"
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

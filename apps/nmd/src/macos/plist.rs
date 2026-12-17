@@ -9,6 +9,7 @@
 use std::path::{Component, Path};
 
 pub const LABEL: &str = "io.github.zzzhty.nmd-daemon";
+pub const STAGED_RECOVERY: &str = "/Library/Application Support/nmd/nmd-recovery";
 pub const INSTALLED_DAEMON: &str = "/Library/Application Support/nmd/nmd";
 
 /// Bound by the installed supervisor. That module is Unix-only, so Windows
@@ -200,7 +201,9 @@ pub fn launch_verdict(
     meta: &BinaryMeta,
     ancestors: &[DirMeta],
 ) -> Result<(), &'static str> {
-    require_launch_target(path)?;
+    if path != Path::new(STAGED_RECOVERY) {
+        require_launch_target(path)?;
+    }
     if meta.symlink || !meta.regular || meta.nlink != 1 || meta.uid != 0 || meta.mode & 0o022 != 0 {
         return Err("installed_binary_untrusted");
     }

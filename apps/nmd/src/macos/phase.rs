@@ -20,6 +20,8 @@ pub struct Supervisor {
     pub phase: String,
     pub result: Option<String>,
     pub last_rollback: Option<String>,
+    pub health_failure: Option<String>,
+    pub rollback_checks: Vec<String>,
 }
 
 impl Supervisor {
@@ -28,6 +30,8 @@ impl Supervisor {
             phase: phase.to_string(),
             result: None,
             last_rollback: None,
+            health_failure: None,
+            rollback_checks: Vec::new(),
         }
     }
 

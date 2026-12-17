@@ -35,7 +35,16 @@ struct Call<'a> {
 }
 
 pub(crate) struct LockGuard {
-    _file: File,
+    file: File,
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec,
+        // even though the descriptor is close-on-exec. End the lock at the
+        // transaction boundary, not when the last inherited descriptor closes.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -925,7 +934,7 @@ pub(crate) fn lock(path: &Path) -> Result<LockGuard, Fail> {
         }
         return Err(py_os(&err, path));
     }
-    Ok(LockGuard { _file: file })
+    Ok(LockGuard { file })
 }
 
 fn is_lock_busy(err: &io::Error) -> bool {
@@ -2048,6 +2057,21 @@ exec "$@"
             }
             assert_eq!(fix.config("appliedRevision"), head);
         }
+    }
+
+    #[test]
+    fn lock_is_released_while_an_inherited_description_is_still_open() {
+        let temp = Temp::new();
+        let path = temp.0.join("duplicated.lock");
+        let guard = lock(&path).unwrap();
+        // A clone retains the same open file description, as does fork.
+        let inherited = guard.file.try_clone().unwrap();
+        let busy = matches!(lock(&path), Err(Fail::Message(message)) if message == LOCK_BUSY);
+        assert!(busy);
+        drop(guard);
+        let next = lock(&path);
+        drop(inherited);
+        assert!(next.is_ok(), "the lock must end with its guard");
     }
 
     #[test]

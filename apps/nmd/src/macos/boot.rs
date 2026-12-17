@@ -89,18 +89,24 @@ enum Connect {
 }
 
 pub(super) fn probe(host: &mut dyn Host, tailscale: &str) -> Result<(), &'static str> {
-    let text = super::prepare::route_table(host)?;
-    let routes = super::prepare::usable_routes(&text)?;
-    if !routes
-        .tailnet_interface
-        .is_some_and(|name| name.starts_with("utun"))
-    {
-        return Err("tailnet_interface_unavailable");
-    }
-    backend_ready(host, tailscale)
+    ready_interface(host, tailscale).map(|_| ())
 }
 
-fn backend_ready(host: &mut dyn Host, tailscale: &str) -> Result<(), &'static str> {
+pub(super) fn ready_interface(
+    host: &mut dyn Host,
+    tailscale: &str,
+) -> Result<String, &'static str> {
+    let text = super::prepare::route_table(host)?;
+    let routes = super::prepare::usable_routes(&text)?;
+    let interface = routes
+        .tailnet_interface
+        .filter(|name| name.starts_with("utun"))
+        .ok_or("tailnet_interface_unavailable")?;
+    backend_ready(host, tailscale)?;
+    Ok(interface.into())
+}
+
+pub(super) fn backend_ready(host: &mut dyn Host, tailscale: &str) -> Result<(), &'static str> {
     const ERROR: &str = "tailscale_status_unavailable";
     let raw = read(host, &[tailscale, "status", "--json"], ERROR)?;
     let status = parse_json(&raw, true).map_err(|_| ERROR)?;

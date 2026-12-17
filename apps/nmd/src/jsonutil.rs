@@ -785,97 +785,14 @@ mod tests {
     }
 
     #[test]
-    fn finite_floats_match_python_json_dumps() {
-        let mut values = vec![
-            0.0,
-            -0.0,
-            1.0,
-            -1.0,
-            0.1,
-            0.5,
-            30.0,
-            1e-4,
-            1e-5,
-            1e-7,
-            1e15,
-            1e16,
-            1700000000.1234567,
-            1699999940.1234567,
-            f64::MIN_POSITIVE,
-            f64::MAX,
-            f64::from_bits(1),
-            f64::from_bits(0x000f_ffff_ffff_ffff),
-        ];
-        let mut state = 0x1234_5678_9abc_def0_u64;
-        for _ in 0..256 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let value = f64::from_bits(state);
-            if value.is_finite() {
-                values.push(value);
-            }
+    fn finite_floats_preserve_wire_contract() {
+        let cases = include_str!("../testdata/contracts/finite-floats.tsv");
+        assert_eq!(cases.lines().count(), 274);
+        for line in cases.lines() {
+            let (bits, expected) = line.split_once('\t').unwrap();
+            let value = f64::from_bits(u64::from_str_radix(bits, 16).unwrap());
+            assert!(value.is_finite(), "{bits}");
+            assert_eq!(format_float(value).unwrap(), expected, "{bits}");
         }
-        let mut payload = String::new();
-        for value in &values {
-            payload.push_str(&format!(
-                "{} {}\n",
-                hex_f64(*value),
-                format_float(*value).unwrap()
-            ));
-        }
-        let script = r#"
-import json, struct, sys
-for line in sys.stdin:
-    hextext, rust = line.split()
-    value = struct.unpack(">d", bytes.fromhex(hextext))[0]
-    dumped = json.dumps(value)
-    if dumped != rust:
-        print(hextext, dumped, rust)
-        sys.exit(1)
-print("ok")
-"#;
-        let output = python_cmd()
-            .arg("-c")
-            .arg(script)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let result = {
-            use std::io::Write;
-            let mut child = output;
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(payload.as_bytes())
-                .unwrap();
-            child.wait_with_output().unwrap()
-        };
-        assert!(
-            result.status.success(),
-            "stdout {}\nstderr {}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
-    }
-
-    fn python_cmd() -> std::process::Command {
-        for name in ["python3", "python"] {
-            if let Ok(output) = std::process::Command::new(name).arg("--version").output() {
-                if output.status.success() {
-                    return std::process::Command::new(name);
-                }
-            }
-        }
-        panic!("python is required");
-    }
-
-    fn hex_f64(value: f64) -> String {
-        let mut out = String::new();
-        for byte in value.to_be_bytes() {
-            out.push_str(&format!("{byte:02x}"));
-        }
-        out
     }
 }

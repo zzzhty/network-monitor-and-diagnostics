@@ -230,6 +230,11 @@ pub fn execute(args: &[OsString]) -> i32 {
     }
     let uid = current_euid();
     #[cfg(target_os = "macos")]
+    if uid == Some(0) && matches!(args, [a, b, ..] if a == "macos" && b == "rollback") {
+        // Only the verified installed dispatcher above can perform a root rollback.
+        return error_line("installed_binary_untrusted");
+    }
+    #[cfg(target_os = "macos")]
     if uid.is_some_and(|id| id != 0) {
         if matches!(args, [cmd] if cmd == "apply" || cmd == "refresh") {
             return with_checkout(crate::macos::cli::apply);

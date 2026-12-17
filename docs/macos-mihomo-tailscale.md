@@ -319,7 +319,7 @@ launchctl；这些动作不改 `on_boot`。面板可以停接管，也可以把�
 重新 `bootstrap` 再 `kickstart`。卸载同时 `bootout` 当前用户的 LaunchAgent。
 示例配置 `examples/macos-daemon.json`（占位地址 `203.0.113.20`，`init` / `install` / `start` 都拒绝占位，不会拿它生成一份可用配置）。
 
-阶段 5 新安装的 LaunchDaemon 和 LaunchAgent 把 `ProgramArguments` 指到 `/Library/Application Support/nmd/nmd`。Python 模块留在树上。这份已安装二进制在 `direct` 阶段拒绝 `takeover.start`（`prepare_unavailable`），不清除 exit node。`active`、`starting`、`needs_rollback` 的恢复走这份二进制里的回滚：198.18 还在则 `rollback_blocked_dirty_dns`，并且不改 exit node；全局解析器对不上则 `rollback_incomplete`，阶段留在 `needs_rollback`，并拒绝下一次 `takeover.start`。它不凭 pid 向 mihomo 发信号。身份核对后的发信号，以及 Rust 回滚不能恢复时的操作步骤，仍是 Python `sudo nmd macos rollback`。`sudo nmd macos takeover` 仍走 Python，因为 root 不执行检出里的构建产物。睡眠唤醒和同秒重复回退仍未核实。单元测试里的第二次回退不是真机上的同秒竞态。
+阶段 5 新安装的 LaunchDaemon 和 LaunchAgent 把 `ProgramArguments` 指到 `/Library/Application Support/nmd/nmd`。Python 模块留在树上。这份已安装二进制在 `direct` 阶段拒绝 `takeover.start`（`prepare_unavailable`），不清除 exit node。`active`、`starting`、`needs_rollback` 的恢复走这份二进制里的回滚：198.18 还在则 `rollback_blocked_dirty_dns`，并且不改 exit node；全局解析器对不上则 `rollback_incomplete`，阶段留在 `needs_rollback`，并拒绝下一次 `takeover.start`。它不凭 pid 向 mihomo 发信号。[独立恢复](macos.md#独立恢复)使用受信安装的 Rust 程序，旧 Python 控制器保留为显式兼容入口。`sudo nmd macos takeover` 仍走 Python，因为 root 不执行检出里的构建产物。睡眠唤醒和同秒重复回退仍未核实。单元测试里的第二次回退不是真机上的同秒竞态。
 **`nmd update` 只更新磁盘代码，不重载进程。** 已安装守护时，`nmd apply`
 （`refresh` 同义）若这次重载需要地理数据，先补齐缺少的文件，再做只读预检，通过后才执行 `nmd macos daemon restart`。
 它不跑 Linux 的网络部署，不调用 `takeover-start`，也不改 `on_boot`。
@@ -333,7 +333,7 @@ starting 或 needs_rollback，启动会先把那次回退做完。未安装守�
 不要求 mihomo；守护档在 start/restart 之前；接管档在改网络之前。`fail` 和
 `unknown` 都不继续。终端里这条命令逐项显示进度并在末尾给中文摘要；管道默认输出 JSON，
 也可显式用 `--json` 或 `--summary`。守护进程内部的预检门禁读取结构化结果。常驻接管待实机验收。另一终端的
-`sudo nmd macos rollback` 不拿管理器的锁：它读 pin，只在 `owned-mihomo.json`
+`nmd macos rollback --state-dir DIR` 不拿管理器的锁：它读 pin，只在 `owned-mihomo.json`
 里的 pid、`ps` 的启动时间、完整 argv（含精确的 `-d` 工作目录）和会话组
 长身份同时对得上时才发信号，再按这份原始快照恢复。pid 被同名进程复用、
 或启动时没记下启动时间时，不发信号。回退不删除 state 目录里已有的文件，
@@ -347,7 +347,7 @@ node 或系统代理漂移不对，就按本次 pin 回退。直接或已经回�
 
 ## 接管控制器（Phase B）
 
-`scripts/macos_takeover.py` 把上面的实验落成仓库内的 sudo 前台控制器，经 `sudo nmd macos takeover|rollback` 或直接 `sudo python3 scripts/macos_takeover.py …` 调用（非 root 自动把自身交还 sudo 重跑）。变更面是封闭集合，逐一在 `mutating_allowlisted` 里把关后才执行：`tailscale set` 仅限 `--exit-node=`（空值表示清除）或 `--exit-node=<IP 或 MagicDNS 基名>`，以及 `--exit-node-allow-lan-access=true|false` / `--accept-dns=true|false`。StableNodeID、node key 和 `auto:any` 不在这个集合里。其余允许的命令包括 `networksetup -setdnsservers`、[回退时清理 DNS 缓存](#回退时清理-dns-缓存)的两条固定命令，以及 mihomo 的 `-d <工作目录> -t -f <该目录下的配置>` 校验和 `-d <工作目录> -f <该目录下的配置>` 启动。配置必须是工作目录的直接子文件，不能是符号链接。系统代理与 bypass 永不触碰。
+`scripts/macos_takeover.py` 把上面的实验落成仓库内的 sudo 前台控制器，经 `sudo nmd macos takeover` 或直接执行旧控制器调用（非 root 自动把自身交还 sudo 重跑）。变更面是封闭集合，逐一在 `mutating_allowlisted` 里把关后才执行：`tailscale set` 仅限 `--exit-node=`（空值表示清除）或 `--exit-node=<IP 或 MagicDNS 基名>`，以及 `--exit-node-allow-lan-access=true|false` / `--accept-dns=true|false`。StableNodeID、node key 和 `auto:any` 不在这个集合里。其余允许的命令包括 `networksetup -setdnsservers`、[回退时清理 DNS 缓存](#回退时清理-dns-缓存)的两条固定命令，以及 mihomo 的 `-d <工作目录> -t -f <该目录下的配置>` 校验和 `-d <工作目录> -f <该目录下的配置>` 启动。配置必须是工作目录的直接子文件，不能是符号链接。系统代理与 bypass 永不触碰。
 
 state 目录、mihomo 工作目录和 daemon 配置在写入或读取前按路径分量 `lstat`，不 `resolve` 整条路径。除了 root 拥有、且目标正好是 `/private/tmp`、`/private/var`、`/private/etc` 的 `/tmp`、`/var`、`/etc` 之外，任何祖先符号链接都拒绝。组或其他人可写只允许出现在 `/tmp`、`/private/tmp`、`/var/tmp`、`/private/var/tmp` 这四个 sticky 目录上；叶子目录本身有组/其他写位也拒绝。这挡的是替换父目录，挡不住检查返回之后的替换。
 
@@ -360,7 +360,7 @@ state 目录、mihomo 工作目录和 daemon 配置在写入或读取前按路�
 ```bash
 sudo nmd macos takeover --inputs /path/to/inputs.json --minutes 10 \
   --state-dir DIR --geodata-dir DIR
-sudo nmd macos rollback --state-dir DIR
+nmd macos rollback --state-dir DIR
 ```
 
 `--help` 和 `-h` 在参数校验和提权之前处理。`takeover --help`、`rollback -h`、`accept --help` 以及带了其它参数的 `--help` 都只打印帮助。认不出的选项同样直接退出，不会被当成一次接管。
@@ -454,7 +454,7 @@ sudo ./nmd macos accept --inputs /PATH/TO/inputs.json \
   - 分别验证已联网和登录后仍断开两条路径。全程不手动点击 Connect，不发送手动接管请求。断开用例要核对请求次数、结果和 VPN 状态从断开变为已连接的过程。必须连续 3 次同时观察到可用的 IPv4 默认路由、唯一的 Tailnet `utun` 接口、`tailscale status --json` 的 `BackendState=Running`、`Self.Online=true` 和节点 TCP 可达，才进入接管预检。任何一次检查未通过，连续次数清零。预检完成后、写入接管会话前再次复核。此时若节点 TCP 失败，仍在原期限内重新等待连续 3 次就绪。开始写入会话后不重试接管。观察到 `active` 并通过上面的网络核对，才能判定接管成功。若 Tailscale 自行连上，只能确认已联网路径。
   - 单独验证 Rust 主动连接时，须获得临时断开授权。先保存仍在线的原网基线并核对本地恢复作业，确认同次开机不会接管后，才由本机验收控制器执行一次 `tailscale down`，核实同一服务断开后重启。分别记录 VPN 扩展与后端，断开可表现为扩展 Disconnected 且聚合路由撤下，或扩展 Connected 但已登录的后端为 Stopped 且 WantRunning=false。仅看命令退出码或 VPN 的 Connected 无法确认后端状态。不要退出账户、更改登录项或按需连接规则。登录后不手动连接。记录 VPN 状态、Rust 请求计数、请求结果和后续在线及路由证据。若服务自行恢复、计数为零或由撤场救援连上，不能判定 Rust 主动连接通过。失败时先停止试验，再由本地恢复流程重连原服务并核对原出口和偏好。
   - 需要区分开机变化与回退变化时，隔离验收控制器在重启前于私有测试状态目录创建空文件 `boot-baseline.pending`。Tailscale 连接不受影响。守护首次确认后端在线、路由就绪且实际节点 TCP 可达后报告 `waiting_for_boot_baseline`。观察器用 [macos_boot_acceptance.py](../scripts/macos_boot_acceptance.py) 的 `capture_before_handoff` 在同次开机的 direct 阶段采集并保存原网，核实采样前后仍在等待，才移除文件。随后仍须连续 3 次就绪。采样失败不放行，等待仍受 15 分钟总限约束。未创建文件的启动不依赖观察器。
-  - 同一次开机的回退严格比较原始路由。只有两次采样的系统启动会话 UUID 证实跨重启，且目标、接口、作用域、实际网关、路径和连通性一致，才将单纯的 `link#` 编号变化单列。记录原始差异和比较结果，禁止忽略接口变化。缺少本次开机基线时不能判断回退恢复了双栈。
+  - 验收记录仍保留原始路由差异。同一次开机对比时，运行时校验仅允许[已确认的 Tailnet 链路编号变化](macos.md#独立恢复)，且验收仍须核对实际出口。只有两次采样的系统启动会话 UUID 证实跨重启，且目标、接口、作用域、实际网关、路径和连通性一致，才将单纯的 `link#` 编号变化单列。记录原始差异和比较结果，禁止忽略接口变化。缺少本次开机基线时不能判断回退恢复了双栈。
   - 仅在跨重启比较时，允许完整样本中的 IPv6 HTTPS 从不可用或仅 IPv4 映射变为真实 IPv6 可用。须保留 IPv4、同时查到 A 和 AAAA 且系统返回双栈，记录原始变化。其他差异照常检查。此例外不适用于同次开机的回退或分时复查。
   - 切网前后保留普通域名的系统解析地址族，分别查询 A 和 AAAA，并用直连 HTTPS 核对实际 IPv6 对端。原网没有 AAAA 不单独判故障，IPv4 映射地址不能证明 IPv6。按回退确认时刻起算，在第 5、15、30、60 秒只读复查，记录实际时间。短暂波动、持续缺失、反复变化和采样不全分别记录。任何差异都保留并停止后续试验，不能用末次成功覆盖前面的异常。
   - IPv6 HTTPS 的 3 秒请求失败时，查看 `https6_failure` 中的 curl 退出码、可用的 HTTP 状态和各阶段累计秒数。根据最后完成的阶段区分解析、连接、TLS、等待首字节和传输。已收到 HTTP 200 但传输超时仍算失败。诊断不记录对端地址或原始错误输出，耗时不参与基线比较。清缓存成功仍需验证真实 IPv6 对端。

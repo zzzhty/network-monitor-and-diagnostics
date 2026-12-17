@@ -1629,7 +1629,7 @@ mod tests {
     }
 
     #[test]
-    fn unit_text_matches_python_and_rejects_a_newline() {
+    fn unit_text_preserves_legacy_contract_and_rejects_a_newline() {
         let root = Path::new("/opt/nmd spaces $literal%name");
         let config = Path::new("/etc/nmd/monitor.json");
         let state = Path::new("/var/lib/nmd-monitor");
@@ -1641,37 +1641,14 @@ mod tests {
         )
         .unwrap();
         let rust_system = unit_text(root, "system", config, state).unwrap();
-        let script = r#"
-import sys
-sys.path.insert(0, sys.argv[1])
-import install_scope
-from pathlib import Path
-kind = sys.argv[2]
-if kind == "user":
-    text = install_scope._unit_text(Path("/home/alice/.nmd"), "user", Path("/home/alice/.config/nmd/monitor.json"), Path("/home/alice/.local/state/nmd-monitor"))
-else:
-    text = install_scope._unit_text(Path(sys.argv[3]), "system", Path(sys.argv[4]), Path(sys.argv[5]))
-sys.stdout.write(text)
-"#;
-        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
-        for (kind, expected) in [("user", rust_user), ("system", rust_system)] {
-            let output = std::process::Command::new("python3")
-                .arg("-c")
-                .arg(script)
-                .arg(&scripts)
-                .arg(kind)
-                .arg(root)
-                .arg(config)
-                .arg(state)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
-        }
+        assert_eq!(
+            rust_user,
+            include_str!("../testdata/contracts/monitor-user.service")
+        );
+        assert_eq!(
+            rust_system,
+            include_str!("../testdata/contracts/monitor-system.service")
+        );
         let err = unit_text(Path::new("/opt/nmd\nUser=root"), "system", config, state).unwrap_err();
         match err {
             Fail::Message(message) => assert!(message.contains("绝对路径"), "{message}"),

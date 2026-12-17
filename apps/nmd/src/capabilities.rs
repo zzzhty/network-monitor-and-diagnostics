@@ -73,62 +73,39 @@ pub fn capabilities_json(platform: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::capabilities_json;
-    use std::path::Path;
-    use std::process::Command;
-
-    fn python_capabilities(platform: &str) -> String {
-        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
-        let program = r#"
-import json, sys
-sys.path.insert(0, sys.argv[1])
-import nmd_platform
-nmd_platform.name = lambda: sys.argv[2]
-print(json.dumps(nmd_platform.capabilities(), ensure_ascii=False, indent=2, allow_nan=False))
-"#;
-        let mut command = python_command();
-        let output = command
-            .arg("-c")
-            .arg(program)
-            .arg(&scripts)
-            .arg(platform)
-            .output()
-            .expect("run python");
-        assert!(
-            output.status.success(),
-            "python capabilities failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).expect("python stdout is utf-8")
-    }
-
-    fn python_command() -> Command {
-        for name in ["python3", "python"] {
-            if let Ok(output) = Command::new(name).arg("--version").output() {
-                if output.status.success() {
-                    return Command::new(name);
-                }
-            }
-        }
-        panic!("python is required to lock capabilities JSON");
-    }
-
     #[test]
-    fn capabilities_match_python_for_every_platform_branch() {
-        for platform in [
-            "linux",
-            "macos",
-            "windows",
-            "unsupported",
-            "freebsd",
-            "a\"b",
+    fn capabilities_preserve_wire_contract_for_every_platform_branch() {
+        for (platform, expected) in [
+            (
+                "linux",
+                include_str!("../testdata/contracts/capabilities-linux.json"),
+            ),
+            (
+                "macos",
+                include_str!("../testdata/contracts/capabilities-macos.json"),
+            ),
+            (
+                "windows",
+                include_str!("../testdata/contracts/capabilities-windows.json"),
+            ),
+            (
+                "unsupported",
+                include_str!("../testdata/contracts/capabilities-unsupported.json"),
+            ),
+            (
+                "freebsd",
+                include_str!("../testdata/contracts/capabilities-freebsd.json"),
+            ),
+            (
+                "a\"b",
+                include_str!("../testdata/contracts/capabilities-escaped.json"),
+            ),
         ] {
-            let python = python_capabilities(platform);
-            // Unix Python `print` is LF, and that byte string is the contract.
-            // Windows text-mode `print` emits CRLF; fold only that stdout
-            // back to LF so this comparison does not accept CR on Unix.
-            #[cfg(windows)]
-            let python = python.replace("\r\n", "\n");
-            assert_eq!(capabilities_json(platform), python, "{platform}");
+            assert_eq!(
+                capabilities_json(platform),
+                expected.replace("\r\n", "\n"),
+                "{platform}"
+            );
         }
     }
 }
