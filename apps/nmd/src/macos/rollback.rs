@@ -185,7 +185,7 @@ pub(super) fn read_limited(path: &Path, limit: usize) -> Result<String, Takeover
     Ok(buf)
 }
 
-fn read_pin(state: &Path) -> Result<String, TakeoverError> {
+pub(super) fn read_pin(state: &Path) -> Result<String, TakeoverError> {
     let path = state.join(PIN_FILE);
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,

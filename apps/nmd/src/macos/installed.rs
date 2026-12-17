@@ -39,10 +39,121 @@ pub fn try_execute(args: &[OsString]) -> Option<i32> {
 }
 
 pub fn dispatch_installed(exe: &Path, args: &[OsString]) -> Option<i32> {
+    if exe == Path::new(super::plist::STAGED_RECOVERY) {
+        return Some(run_upgrade_recovery(exe, args));
+    }
     if !is_installed_daemon_path(exe) || is_checkout_build(exe) {
         return None;
     }
     Some(run_installed(exe, args))
+}
+
+fn upgrade_recovery_args(args: &[OsString]) -> Option<(&Path, &str, bool)> {
+    let [platform, command, state_flag, state, snapshot_flag, snapshot, mode] = args else {
+        return None;
+    };
+    let state = Path::new(state);
+    let snapshot = snapshot.to_str()?;
+    if platform != "macos"
+        || command != "upgrade-recovery"
+        || state_flag != "--state-dir"
+        || snapshot_flag != "--snapshot"
+        || !state.is_absolute()
+        || is_checkout_build(state)
+        || state
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        || !super::rollback::snapshot_name_ok(snapshot)
+    {
+        return None;
+    }
+    match mode.to_str()? {
+        "--check" => Some((state, snapshot, false)),
+        "--apply" => Some((state, snapshot, true)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn staged_recovery_accepts_only_a_pinned_absolute_request() {
+    let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+    let good = [
+        "macos",
+        "upgrade-recovery",
+        "--state-dir",
+        "/path with spaces",
+        "--snapshot",
+        "pre-start-20261213T000001Z.json",
+        "--check",
+    ];
+    assert_eq!(
+        upgrade_recovery_args(&args(&good)),
+        Some((
+            Path::new("/path with spaces"),
+            "pre-start-20261213T000001Z.json",
+            false
+        ))
+    );
+    for (index, value) in [
+        (1, "daemon"),
+        (3, "relative"),
+        (3, "/state/../other"),
+        (3, "/tmp/a/target/release"),
+        (5, "../pin"),
+        (6, "--force"),
+    ] {
+        let mut invalid = good;
+        invalid[index] = value;
+        assert!(upgrade_recovery_args(&args(&invalid)).is_none());
+    }
+    assert!(dispatch_installed(Path::new("/tmp/nmd-recovery"), &args(&good)).is_none());
+}
+
+fn run_upgrade_recovery(exe: &Path, args: &[OsString]) -> i32 {
+    if let Err(code) = verify_installed(exe) {
+        return error_line(code);
+    }
+    if current_euid() != Some(0) {
+        return error_line("not_authorized");
+    }
+    if !cfg!(target_os = "macos") {
+        return error_line("unsupported_platform");
+    }
+    let Some((state, snapshot, apply)) = upgrade_recovery_args(args) else {
+        return error_line("invalid_arguments");
+    };
+    let sup = match super::session::upgrade_recovery(state, 0, snapshot, apply, |name| {
+        restore_session(state, name, true)
+    }) {
+        Ok(sup) => sup,
+        Err(code) => return error_line(code),
+    };
+    let complete = sup.phase == super::phase::PHASE_ROLLED_BACK;
+    let result = if apply {
+        sup.last_rollback
+            .as_deref()
+            .unwrap_or("rollback_incomplete")
+    } else {
+        "upgrade_recovery_ready"
+    };
+    let report = Json::object([
+        ("revision", Json::String(env!("NMD_BUILD_REVISION").into())),
+        ("snapshot", Json::String(snapshot.into())),
+        ("phase", Json::String(sup.phase)),
+        ("result", Json::String(result.into())),
+        (
+            "rollback_checks",
+            Json::Array(sup.rollback_checks.into_iter().map(Json::String).collect()),
+        ),
+    ]);
+    match dumps(&report, Some(2))
+        .ok()
+        .and_then(|text| writeln!(std::io::stdout(), "{text}").ok())
+    {
+        Some(()) if !apply || complete => 0,
+        _ => 1,
+    }
 }
 
 fn run_installed(exe: &Path, args: &[OsString]) -> i32 {

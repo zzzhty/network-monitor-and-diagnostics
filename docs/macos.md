@@ -271,6 +271,22 @@ nmd macos daemon start
 
 `start` 也要 sudo。它会先按需补齐地理数据，再做只读预检，通过后才加载。它同样不改 `on_boot`。
 
+#### 升级遇到未完成的旧回退
+
+正常升级不变：先让旧守护回退并停止，再经受管入口安装同提交的候选。仅当旧守护停在 `needs_rollback`、候选包含所需的恢复修复时，才使用下面的独立入口。它不会加载或停止 launchd，不会替换运行中的二进制，也不会启动新的接管。
+
+1. 在本地控制台保留独立联网和恢复手段。备份旧二进制、分别命名的两份 plist、配置、旧会话、pin 与快照。以系统 plist 的 `--state-dir` 为准，从原会话取得明确的快照名。不要使用最新快照代替。
+2. 以普通用户在干净检出构建候选，核对完整提交和 SHA-256。仅在已确认安装目录及其祖先由 root 控制、且不存在同名暂存文件（包括符号链接）时，管理员可用 `sudo /usr/bin/install -S -o root -g wheel -m 755 "$CANDIDATE" "/Library/Application Support/nmd/nmd-recovery"` 暂存候选。再核对暂存副本的 SHA-256。不要从 checkout 或临时目录直接 sudo 执行候选。
+3. 单独执行 `--check`，确认输出的提交、阶段、快照都对，且结果是 `upgrade_recovery_ready`。这是会话和文件检查，不验证网络已恢复。随后才用同样的参数改为 `--apply`。两个模式都会在会话锁下核对旧会话、操作员指定的快照名与原 pin 一致。失败不得换 pin、清会话或强制停旧守护。
+
+```sh
+sudo -- "/Library/Application Support/nmd/nmd-recovery" macos upgrade-recovery \
+  --state-dir "$STATE_DIR" --snapshot "$SNAPSHOT" --check
+# 核对输出后，才执行同一命令并将 --check 改为 --apply。
+```
+
+4. `--apply` 必须返回退出码 0 和 `rollback_restored`。失败时用 `rollback_checks` 定位，不继续升级。成功后检查原出口、DNS、代理、路由和真实 HTTPS，再用旧 CLI 正常执行 `nmd macos daemon stop`。它会读到同一会话已经回退完成，不再用旧逻辑重复回退。再按现有安装流程安装，并核对实际运行的版本和开机策略；不要把安装成功当作新版本的网络验收。完成后可由管理员移除暂存副本，备份留到实机验收结束。
+
 #### 独立恢复
 
 在本地控制台使用原会话的绝对状态目录（内含 `rollback-pin.json` 和原始快照）。常规入口可用时执行 `nmd macos rollback --state-dir "$STATE_DIR"`；即使检出、Git 或守护套接字不可用，也可直接调用受信的已安装副本：

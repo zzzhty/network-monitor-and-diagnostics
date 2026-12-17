@@ -512,6 +512,43 @@ pub(super) fn recover(
     Ok(supervisor)
 }
 
+/// Explicit upgrade recovery for a pending generation only. The old daemon
+/// rereads this same record under this lock before retrying or stopping.
+pub(super) fn upgrade_recovery(
+    state: &Path,
+    owner: u32,
+    expected: &str,
+    apply: bool,
+    restore: impl FnOnce(&str) -> super::rollback::Outcome,
+) -> Result<Supervisor, &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("daemon_session_missing")?;
+    let (doc, mut sup) = read_session(state, owner)?.ok_or("daemon_session_missing")?;
+    if sup.phase != PHASE_NEEDS_ROLLBACK {
+        return Err("upgrade_recovery_not_pending");
+    }
+    let snapshot = pinned_snapshot(&doc)?;
+    if snapshot != expected {
+        return Err("upgrade_recovery_snapshot_changed");
+    }
+    let pin = super::rollback::read_pin(state).map_err(|_| "upgrade_recovery_pin_unavailable")?;
+    if pin != snapshot {
+        return Err("upgrade_recovery_pin_mismatch");
+    }
+    super::rollback::check_named_snapshot(state, snapshot)
+        .map_err(|_| "upgrade_recovery_snapshot_untrusted")?;
+    if apply {
+        let outcome = restore(snapshot);
+        let reason = sup
+            .result
+            .clone()
+            .unwrap_or_else(|| "upgrade_recovery".into());
+        sup.finish(&reason, &outcome.result);
+        sup.rollback_checks = outcome.checks;
+        save_outcome(state, doc, &sup)?;
+    }
+    Ok(sup)
+}
+
 pub(super) fn stop(
     state: &Path,
     owner: u32,
@@ -756,6 +793,69 @@ mod tests {
         assert_eq!(recovered.result.as_deref(), Some("critical_failures"));
         assert_eq!(recovered.health_failure, saved.health_failure);
         assert!(recovered.rollback_checks.is_empty());
+    }
+
+    #[test]
+    fn staged_upgrade_only_recovers_the_verified_pending_generation() {
+        use std::cell::Cell;
+        let state = Fixture::new();
+        let uid = unsafe { libc::geteuid() };
+        let snapshot = "pre-start-20261213T000001Z.json";
+        let pin = state.0.join("rollback-pin.json");
+        let check = |name, apply| {
+            upgrade_recovery(&state.0, uid, name, apply, |_| {
+                panic!("must not run network recovery")
+            })
+        };
+        state.seed(PHASE_ACTIVE, "critical_failures", 10);
+        assert_eq!(check(snapshot, true), Err("upgrade_recovery_not_pending"));
+        state.seed(PHASE_NEEDS_ROLLBACK, "critical_failures", 10);
+        assert_eq!(
+            check("pre-start-20261213T000002Z.json", true),
+            Err("upgrade_recovery_snapshot_changed")
+        );
+        assert_eq!(
+            check(snapshot, true),
+            Err("upgrade_recovery_pin_unavailable")
+        );
+        write_fixture(&pin, r#"{"snapshot":"pre-start-20261213T000002Z.json"}"#).unwrap();
+        assert_eq!(check(snapshot, true), Err("upgrade_recovery_pin_mismatch"));
+        write_fixture(&pin, format!(r#"{{"snapshot":"{snapshot}"}}"#)).unwrap();
+        assert_eq!(
+            check(snapshot, true),
+            Err("upgrade_recovery_snapshot_untrusted")
+        );
+        write_fixture(state.0.join(snapshot), r#"{"schema_version":1,"kind":"macos_pre_start_snapshot","tailscale":{"prefs":{"status":"observed"}},"dns":{"services":[]}}"#).unwrap();
+        let before = fs::read(state.file()).unwrap();
+        let pin_before = fs::read(&pin).unwrap();
+        assert_eq!(check(snapshot, false).unwrap().phase, PHASE_NEEDS_ROLLBACK);
+        assert_eq!(fs::read(state.file()).unwrap(), before);
+
+        let runs = Cell::new(0);
+        let mut old_daemon = current(&state.0, uid).unwrap();
+        for (result, phase) in [
+            ("rollback_incomplete", PHASE_NEEDS_ROLLBACK),
+            ("rollback_restored", PHASE_ROLLED_BACK),
+        ] {
+            let sup = upgrade_recovery(&state.0, uid, snapshot, true, |name| {
+                assert_eq!(name, snapshot);
+                runs.set(runs.get() + 1);
+                result.into()
+            })
+            .unwrap();
+            assert_eq!(sup.phase, phase);
+            assert_eq!(sup.result.as_deref(), Some("critical_failures"));
+        }
+        assert_eq!(runs.get(), 2);
+        assert_eq!(fs::read(&pin).unwrap(), pin_before);
+        assert_eq!(check(snapshot, true), Err("upgrade_recovery_not_pending"));
+        assert_eq!(
+            stop(&state.0, uid, &mut old_daemon, |_| panic!(
+                "old daemon must not restore again"
+            )),
+            Ok("rollback_restored".into())
+        );
+        assert_eq!(old_daemon.phase, PHASE_ROLLED_BACK);
     }
 
     #[test]
