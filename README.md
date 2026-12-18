@@ -11,9 +11,11 @@ Linux 可显式添加 Tailnet SOCKS5、普通路径 SOCKS5 或订阅通道。通
 显式刷新订阅、编辑策略和选择已部署节点。添加、刷新、部署和选择是独立操作。
 配置、测速和切换边界见 [出口通道](docs/egress-sources.md)。
 
+[应用架构与迁移范围](docs/rust-single-binary.md#应用架构与迁移范围)说明 Rust 核心、回环面板和桌面壳的分工。Linux 当前布局的应用运行时无需 Python。迁移重点是 macOS 前台接管，测试和工具可继续使用 Python。
+
 ## macOS 实验性只读诊断
 
-普通命令要求匹配当前提交的 Rust 产物。缺失、错版或权限不安全时，入口会提示重新构建。用 `cargo build --locked --manifest-path apps/nmd/Cargo.toml` 构建后，采集、快照和浏览器面板可独立运行。普通用户也可直接运行 Rust 版 `onboard`、`macos preflight` 和 `macos geodata ensure`。管理安装中的桌面壳管理命令和 `nmd update --check` 也已迁到 Rust。从[已校验的 macOS 发布版](docs/macos.md#1-管理安装)可直接安装个人管理器和更新指定检出。常驻守护管理和重载已接入 Rust。发布构建、历史布局、前台实验和独立恢复工具仍需 Python 3.9+，详见 [macOS 迁移进度](docs/rust-single-binary.md#阶段-12-macos-执行顺序)。下面仅查看合成数据，采集和实验性接管都需要另行启动。可选的用户级桌面壳安装为 `~/Applications/NMD.app`。
+普通命令要求匹配当前提交的 Rust 产物。缺失、错版或权限不安全时，入口会提示重新构建。用 `cargo build --locked --manifest-path apps/nmd/Cargo.toml` 构建后，采集、快照和浏览器面板可独立运行。普通用户也可直接运行 Rust 版 `onboard`、`macos preflight` 和 `macos geodata ensure`。管理安装中的桌面壳管理命令和 `nmd update --check` 也已迁到 Rust。从[已校验的 macOS 发布版](docs/macos.md#1-管理安装)可直接安装个人管理器和更新指定检出。常驻守护管理和重载已接入 Rust。[独立恢复](docs/macos.md#独立恢复)使用受信的已安装 Rust 程序。发布构建、历史布局、前台实验和旧版显式恢复工具仍需 Python 3.9+，详见 [macOS 迁移进度](docs/rust-single-binary.md#阶段-12-macos-执行顺序)。下面仅查看合成数据，采集和实验性接管都需要另行启动。可选的用户级桌面壳安装为 `~/Applications/NMD.app`。
 
 ```bash
 cd ~/Projects/network-monitor-and-diagnostics
@@ -101,7 +103,7 @@ gh api repos/zzzhty/network-monitor-and-diagnostics/contents/install.sh --jq .co
 
 ### Linux Rust CLI
 
-构建机需要 Rust 工具链、C 编译器和 CMake。迁移期间，制作可跨检出安装的 release 还要用 Python 3 检查仓库中保留的旧脚本。构建前确保源码检出干净且提交与安装目标的 `origin/main` 一致。日常开发可使用 `./scripts/build-nmd.sh --debug`。
+构建机需要 Rust 工具链、C 编译器和 CMake。制作可跨检出安装的 release 还要用 Python 3 检查仓库中保留的旧脚本。构建前确保源码检出干净且提交与安装目标的 `origin/main` 一致。日常开发可使用 `./scripts/build-nmd.sh --debug`。
 
 ```bash
 ./scripts/build-nmd.sh

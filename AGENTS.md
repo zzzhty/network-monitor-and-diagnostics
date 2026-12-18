@@ -2,15 +2,16 @@
 
 ## 实现方向
 
-- 在 `apps/nmd` 用 Rust 实现 CLI、采集、面板后端和平台管理逻辑。桌面壳在 `apps/desktop/src-tauri`，面板资源在 `web/`。新增测试跟随被测模块，Rust 行为优先用 Rust 测试覆盖。
-- 面板逻辑在 `web/src/`，`web/app.js` 是随仓库交付的构建产物。保留同源回环 API 和静态资源白名单。Tauri 只嵌入独立错误页，桌面壳不直接读取凭据或写入业务状态。
-- 按[全仓库移除 Python 依赖](docs/rust-single-binary.md#全仓库移除-python-依赖)推进。先迁移产品，再等价替换测试、CI 和工具。不要新增产品对 Python 的依赖，包括内嵌脚本、子进程和失败时的回退。
+- 在 `apps/nmd` 用 Rust 实现 CLI、采集、面板后端和平台管理。CLI 与面板共用配置校验、权限检查、状态读写和恢复逻辑。平台差异放在对应模块，Bash 与 PowerShell 保留启动、安装和系统工具调用。新增测试跟随被测模块，Rust 行为优先用 Rust 测试覆盖。
+- Tauri 2 桌面壳在 `apps/desktop/src-tauri`。面板在 `web/src/`，新增组件沿用 Svelte 5 和 TypeScript，`web/app.js` 是随仓库交付的构建产物。保留同源回环 API 和静态资源白名单。Tauri 只嵌入独立错误页，桌面壳不直接读取凭据或写入业务状态。
+- 按[应用架构与迁移范围](docs/rust-single-binary.md#应用架构与迁移范围)推进。Linux 当前布局已完成应用迁移，优先处理 [macOS 前台接管与恢复验收](docs/rust-single-binary.md#阶段-12-macos-执行顺序)，Windows 后续推进。不要新增产品对 Python 的依赖，包括内嵌脚本、子进程和失败时的回退。
+- 测试、夹具、架构检查、构建校验、CI 和独立验收工具可继续使用 Python。按实际调用路径划分职责，应用启动或恢复必经的脚本也属于产品。
 - 迁移时保持 CLI、JSON、私有状态、权限和故障恢复行为兼容。替换调用方后，在无 Python 环境验证正常路径和失败路径，检查实际结果和子进程。采集器显示 `fresh` 不能证明探针成功。
 - 保留仍有调用方或承担回退职责的旧实现。root 不得执行用户检出目录里的构建产物。
 
 ## 当前验证要求
 
-迁移期间保留现行检查。用通过和拒绝用例证明替代检查等价后，同步更新本文件、[CI 工作流](.github/workflows/offline-tests.yml)和使用说明。不得放宽[架构基线](scripts/architecture_baseline.json)或跳过平台来消除失败。
+保留现行检查。如需替换，先用通过和拒绝用例证明等价，再同步更新本文件、[CI 工作流](.github/workflows/offline-tests.yml)和使用说明。不得放宽[架构基线](scripts/architecture_baseline.json)或跳过平台来消除失败。
 
 - 改完代码后，在仓库根目录运行 `python3 scripts/check_architecture.py`。Windows CI 使用 `python scripts/check_architecture.py`。有错误时退出码为 1，修复后再结束。
 - 改动 Rust 时，在受影响的 crate 目录运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings` 和 `cargo test --locked`。修改图标工具或故障演练时，另跑 `cargo test --locked --examples`，只运行离线用例。涉及 macOS 常驻接管时，核对 CI 的 `nmd-cli` 特性组合与授权边界测试。
