@@ -12,7 +12,7 @@
 ## 管理安装与 monitor 范围
 
 源码仓库通常位于 `~/Projects/network-monitor-and-diagnostics`，日常管理使用安装器独立
-克隆的 checkout。安装前按 [Linux Rust CLI](README.md#linux-rust-cli) 备好目标版本的产物。唯一入口是 `nmd`；安装 scope 写入安装凭据，后续命令不会根据 sudo 猜测。
+克隆的 checkout。安装前按 [Linux Rust CLI](docs/linux.md#linux-rust-cli) 备好目标版本的产物。唯一入口是 `nmd`；安装 scope 写入安装凭据，后续命令不会根据 sudo 猜测。
 
 | 项目 | user（默认） | system（显式） |
 |---|---|---|

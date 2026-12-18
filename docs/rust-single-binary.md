@@ -43,7 +43,7 @@
 
 **当时的检查**　在 `dac2c0c` 基础上的本地工作树重建并测试，未提交的改动不体现在 `version --build` 中。按 [AGENTS.md](../AGENTS.md#当前验证要求) 执行，架构检查 0 错误，CLI 默认组合 206 项、桌面壳 37 项通过。Linux 上另跑 macOS 特性组合 91 项和授权边界 1 项。前端从锁文件干净安装，类型检查、构建和 Playwright 通过。现有 unittest 共 969 项，968 项通过，原生 Windows PowerShell 选择测试在 Linux 上跳过。没有发布或远程 CI 结果。
 
-**复验与后续**　从干净的 Linux 目标提交运行 `./scripts/build-nmd.sh` 和 [发布回归](../tests/linux-release.sh)。该测试用本地 Git 远端和解释器替身检查安装、错误路径与恢复，另需用确实没有解释器的环境检查运行过程。安装与恢复步骤见 [Linux Rust CLI](../README.md#linux-rust-cli) 和 [运维手册](../runbook.md#linux-管理员程序)。后续优先验证 macOS，保留旧版回退窗口。
+**复验与后续**　从干净的 Linux 目标提交运行 `./scripts/build-nmd.sh` 和 [发布回归](../tests/linux-release.sh)。该测试用本地 Git 远端和解释器替身检查安装、错误路径与恢复，另需用确实没有解释器的环境检查运行过程。安装与恢复步骤见 [Linux Rust CLI](linux.md#linux-rust-cli) 和 [运维手册](../runbook.md#linux-管理员程序)。后续优先验证 macOS，保留旧版回退窗口。
 
 ### 阶段 7 执行入口
 
