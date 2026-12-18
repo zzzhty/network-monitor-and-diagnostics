@@ -314,6 +314,49 @@ sudo systemctl kill --kill-whom=main --signal=SIGCONT mihomo
 外网、Tailscale 官方服务、第三方身份提供商或设备认证自身故障不属于本配置能保证的范围。
 浏览器旧 DNS 缓存可能需刷新；不通过注销当前设备来验证，以免影响已有远程会话。
 
+## Linux Tailscale 断联检测与受控恢复
+
+[独立 systemd 服务](systemd/nmd-tailscale-watch.service)默认不安装。它不改变 monitor 的权限。
+进程崩溃仍由发行版的 tailscaled 单元处理，先用 `systemctl show tailscaled -p Restart` 核对。
+需要本机控制台或备用管理通道才能试用恢复模式，重启 tailscaled 会中断尾网连接。
+
+先按上文部署同版本的受信管理二进制。管理员核对单元后，将其放在
+`/root/releases/nmd-tailscale-watch.service`。确认没有遗留的 recover 覆盖配置，
+并确认本机有 `/usr/bin/systemctl`、`/usr/bin/tailscale` 和 `/usr/bin/ip`。先只观察。
+
+```bash
+sudo install -o root -g root -m 0644 /root/releases/nmd-tailscale-watch.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now nmd-tailscale-watch.service
+sudo journalctl -u nmd-tailscale-watch.service -f
+```
+
+每 20 秒采样，慢探针串行执行。日志只记状态变化。检查主表 IPv4 默认路由和网卡载波、
+Tailscale 后端和本机在线状态、tailscale0 及表 52。多来源部署按控制器当前选择读取
+已部署的节点。对 Tailnet IP 还检查实际路由和 TCP 连接。公网 IP 跳过此项。
+旧模板、域名节点或无法核对当前选择时记为 `target_unknown`，不确认恢复。
+`ready` 只代表以上检查通过，不能证明代理认证、DNS 或业务请求成功。
+
+在隔离机验证后，如需启用恢复，用 `sudo systemctl edit nmd-tailscale-watch.service`
+写入下列覆盖并执行 `sudo systemctl restart nmd-tailscale-watch.service`。
+
+```ini
+[Service]
+Environment=NMD_WATCH_MODE=recover
+```
+
+只有同一 active 实例连续三轮的 `tailscale status --json` 和 `tailscale ip -4`
+都超过各自 4 秒时限，且每轮前后都看到可用的默认链路，才请求 systemd
+`try-restart`。观察模式仅报告 `hung_observe_only`。主动停止、登录失效、后端报告离线、
+路由或节点探测失败都不会单独触发重启。服务不改登录、Exit Node、Mihomo 或出口选择。
+
+每次开机最多请求两次，间隔至少 10 分钟。计数保存在 `/run/nmd-tailscale-watch`，
+重启观察服务不会清零。请求失败也消耗一次。超限或无法记录时报告 `restart_suppressed`。
+`restart_requested` 只表示请求已提交，之后连续三次检查通过才记 `recovered`。
+用 `journalctl -u tailscaled` 核对进程是否真的重启，并用 `nmd verify` 验证实际出口。
+关闭恢复可将覆盖值改回 `observe` 后重启观察服务。完全停用执行
+`sudo systemctl disable --now nmd-tailscale-watch.service`。
+
 ## 仓库验证
 
 ```bash

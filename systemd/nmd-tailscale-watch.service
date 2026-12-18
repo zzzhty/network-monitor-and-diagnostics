@@ -1,0 +1,23 @@
+[Unit]
+Description=NMD Tailscale health watch
+After=network-online.target tailscaled.service
+
+[Service]
+Type=exec
+Environment=NMD_WATCH_MODE=observe
+ExecStart=/usr/local/libexec/nmd --nmd-tailscale-watch ${NMD_WATCH_MODE}
+RuntimeDirectory=nmd-tailscale-watch
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

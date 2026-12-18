@@ -222,6 +222,11 @@ pub fn execute(args: &[OsString]) -> i32 {
     let admin = crate::linux::admin_binary();
     #[cfg(target_os = "linux")]
     if admin {
+        if let [op, mode] = args {
+            if op == "--nmd-tailscale-watch" {
+                return crate::linux::recovery::run(mode);
+            }
+        }
         if let [op, checkout, rest @ ..] = args {
             if op == "--nmd-source-backend" && Path::new(checkout).is_absolute() {
                 return crate::egress::deployment::run(Path::new(checkout), rest);

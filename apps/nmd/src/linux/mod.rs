@@ -2,6 +2,7 @@
 //! invalid command to an interpreter or pass it through to a shell.
 mod desktop;
 mod onboard;
+pub(super) mod recovery;
 
 use crate::usage::{help, invalid};
 use crate::{

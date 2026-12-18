@@ -209,6 +209,98 @@ pub(crate) fn run(root: &Path, args: &[OsString]) -> i32 {
     }
 }
 
+/// Inspect only providers referenced by the deployed config. A user's desired
+/// selection may differ from the live controller, particularly during apply.
+pub(crate) fn tailnet_target() -> Result<Option<std::net::SocketAddr>> {
+    let dir = Path::new("/etc/mihomo");
+    let config: Value = serde_json::from_slice(&super::registry::input_file(
+        &dir.join("config.yaml"),
+        true,
+    )?)
+    .map_err(|_| FAILED)?;
+    let settings = json!({"controller":{
+        "url":format!("http://{}",config["external-controller"].as_str().ok_or(FAILED)?),
+        "secret":config["secret"]
+    }});
+    let controller = Controller::new(&settings)?;
+    let selector = controller.current()?;
+    let active = selector["now"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(FAILED)?;
+    let target = deployed_target(&config, active, |name| {
+        let bytes = super::registry::input_file(&dir.join("providers").join(name), true)?;
+        serde_json::from_slice(&bytes).map_err(|_| FAILED)
+    })?;
+    if controller.current()?["now"] != active {
+        return Err(FAILED);
+    }
+    Ok(target)
+}
+
+fn deployed_target(
+    config: &Value,
+    active: &str,
+    read: impl Fn(&str) -> Result<Value>,
+) -> Result<Option<std::net::SocketAddr>> {
+    let mut found = None;
+    for entry in config["proxy-providers"]
+        .as_object()
+        .ok_or(FAILED)?
+        .values()
+    {
+        let name = entry["path"]
+            .as_str()
+            .and_then(|p| p.strip_prefix("./providers/"))
+            .filter(|n| n.starts_with("nmd-") && n.ends_with(".json") && !n.contains('/'))
+            .ok_or(FAILED)?;
+        let data = read(name)?;
+        for node in data["proxies"].as_array().ok_or(FAILED)? {
+            if node["name"] == active && found.replace(node.clone()).is_some() {
+                return Err(FAILED);
+            }
+        }
+    }
+    let node = found.ok_or(FAILED)?;
+    let server = node["server"].as_str().ok_or(FAILED)?;
+    let Ok(ip) = server.parse::<IpAddr>() else {
+        return Err(FAILED);
+    };
+    let tailnet = match ip {
+        IpAddr::V4(v) => {
+            u32::from(v) >> 22 == u32::from(std::net::Ipv4Addr::new(100, 64, 0, 0)) >> 22
+        }
+        IpAddr::V6(v) => v.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    };
+    let port = node["port"]
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or(FAILED)?;
+    Ok(tailnet.then_some((ip, port).into()))
+}
+
+#[test]
+fn deployed_probe_follows_active_node_and_rejects_ambiguous_or_escaping_paths() {
+    let mut config = json!({"proxy-providers":{"a":{"path":"./providers/nmd-a.json"}}});
+    let read = |_: &str| {
+        Ok(json!({"proxies":[
+            {"name":"other","server":"192.0.2.1","port":80},
+            {"name":"live","server":"100.64.1.2","port":1080}
+        ]}))
+    };
+    assert_eq!(
+        deployed_target(&config, "live", read).unwrap(),
+        Some("100.64.1.2:1080".parse().unwrap())
+    );
+    assert_eq!(deployed_target(&config, "other", read).unwrap(), None);
+    assert!(deployed_target(&config, "missing", read).is_err());
+    config["proxy-providers"]["b"] = config["proxy-providers"]["a"].clone();
+    assert!(deployed_target(&config, "live", read).is_err());
+    config["proxy-providers"] = json!({"a":{"path":"./providers/nmd-a/../secret.json"}});
+    assert!(deployed_target(&config, "live", |_| panic!()).is_err());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
