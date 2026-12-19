@@ -26,6 +26,10 @@ use super::plist::{
     is_checkout_build, is_installed_daemon_path, launch_verdict, BinaryMeta, DirMeta, SOCKET_PATH,
 };
 use super::rollback::{rollback, rollback_snapshot, Host, RollbackReport};
+use super::session::RearmCause;
+
+mod requests;
+use requests::{Gate, Server};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -162,8 +166,10 @@ fn run_installed(exe: &Path, args: &[OsString]) -> i32 {
     }
     #[cfg(target_os = "macos")]
     if let [platform, daemon, action, rest @ ..] = args {
-        if platform == "macos" && daemon == "daemon" && action == "takeover-start" {
-            return super::control::privileged_start(rest);
+        if platform == "macos" && daemon == "daemon" {
+            if let Some(name @ ("takeover-start" | "rearm-on-boot")) = action.to_str() {
+                return super::control::privileged_request(name, rest);
+            }
         }
     }
     match parse_command(args) {
@@ -364,12 +370,12 @@ fn supervise(config: &Path, state: &Path, home: &Path) -> i32 {
         restore_session(state, snapshot, true)
     });
     match recovery {
-        Ok(supervisor) => serve_socket(config, state, &Mutex::new(supervisor)),
+        Ok(supervisor) => serve_socket(config, state, supervisor),
         Err(error) => error_line(error),
     }
 }
 
-fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> i32 {
+fn serve_socket(config: &Path, state: &Path, mut supervisor: Supervisor) -> i32 {
     let path = Path::new(SOCKET_PATH);
     if let Ok(meta) = fs::symlink_metadata(path) {
         let kind = meta.file_type();
@@ -385,7 +391,10 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
     };
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o660));
     chown_admin(path);
-    let _ = listener.set_nonblocking(true);
+    if listener.set_nonblocking(true).is_err() {
+        let _ = fs::remove_file(path);
+        return error_line("socket_nonblocking_failed");
+    }
     STOP.store(false, Ordering::SeqCst);
     unsafe {
         let handler = on_signal as *const () as usize;
@@ -394,17 +403,27 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
     }
     let on_boot = read_on_boot(config);
     let mut live: Option<Live> = None;
-    let claimed = super::live::enabled()
+    let resident_session = super::live::resident_enabled()
+        .then(super::power::boot_session)
+        .flatten();
+    let claimed = (super::live::enabled() || supervisor.boot_rearm_pending)
         && super::session::claim_boot(
             state,
             0,
             super::power::boot_id(),
             on_boot && super::live::boot_enabled(),
+            resident_session.as_deref(),
         )
         .unwrap_or_else(|code| {
             let _ = error_line(code);
             false
         });
+    if supervisor.boot_rearm_pending {
+        // claim_boot consumes the grant before a new boot can begin waiting.
+        supervisor.boot_rearm_pending =
+            super::session::current(state, 0).is_ok_and(|saved| saved.boot_rearm_pending);
+    }
+    let supervisor = &Mutex::new(supervisor);
     let mut boot = Boot::new(on_boot, claimed, Instant::now());
     let boot_peer = if boot.waiting() {
         match super::prepare::load_config(config)
@@ -419,97 +438,134 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
     } else {
         None
     };
-    let mut retry_at = Instant::now() + Duration::from_secs(20);
-    while !STOP.load(Ordering::SeqCst) {
-        if let Some(active) = live.as_mut() {
-            let Ok(mut guard) = supervisor.lock() else {
-                break;
-            };
-            if !super::phase::recoverable(&guard.phase) {
-                live.take();
-            } else if let Err(outcome) =
-                active.tick(state, &mut guard, &first_tailscale(), &mut ShellHost::new())
-            {
-                if let Some(active) = live.take() {
-                    match active.finish(state, outcome, |pin| restore_session(state, pin, true)) {
-                        Ok(saved) => *guard = saved,
-                        Err(code) => {
-                            let _ = error_line(code);
+    let initial = status_json(&supervisor.lock().unwrap(), &boot, &LiveStatus::default());
+    requests::serve(&listener, initial, |server| {
+        let mut retry_at = Instant::now() + Duration::from_secs(20);
+        while !STOP.load(Ordering::SeqCst) {
+            if let Some(active) = live.as_mut() {
+                let Ok(mut guard) = supervisor.lock() else {
+                    break;
+                };
+                if !super::phase::recoverable(&guard.phase) {
+                    live.take();
+                } else if let Err(outcome) =
+                    active.tick(state, &mut guard, &first_tailscale(), &mut ShellHost::new())
+                {
+                    if let Some(active) = live.take() {
+                        let trigger = Some((outcome, active.status()));
+                        let saved = during_restore(server, &boot, &guard, trigger, || {
+                            active.finish(state, outcome, |pin| restore_session(state, pin, true))
+                        });
+                        match saved {
+                            Ok(saved) => *guard = saved,
+                            Err(code) => {
+                                let _ = error_line(code);
+                            }
                         }
                     }
                 }
             }
-        }
-        if live.is_none() && Instant::now() >= retry_at {
-            if let Ok(mut guard) = supervisor.lock() {
-                if guard.phase == super::phase::PHASE_NEEDS_ROLLBACK {
-                    let now = super::watch::wall().unwrap_or(i64::MAX);
-                    if let Ok(recovery) = super::session::recover(state, now, 0, |pin| {
-                        restore_session(state, pin, true)
-                    }) {
-                        *guard = recovery;
+            if live.is_none() && Instant::now() >= retry_at {
+                if let Ok(mut guard) = supervisor.lock() {
+                    if guard.phase == super::phase::PHASE_NEEDS_ROLLBACK {
+                        let now = super::watch::wall().unwrap_or(i64::MAX);
+                        let result = during_restore(server, &boot, &guard, None, || {
+                            super::session::recover(state, now, 0, |pin| {
+                                restore_session(state, pin, true)
+                            })
+                        });
+                        if let Ok(recovery) = result {
+                            *guard = recovery;
+                        }
                     }
                 }
+                retry_at = Instant::now() + Duration::from_secs(20);
             }
-            retry_at = Instant::now() + Duration::from_secs(20);
-        }
-        match listener.accept() {
-            Ok((stream, _)) => answer(stream, supervisor, config, state, &mut boot, &mut live),
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(200));
+            publish(server, supervisor, &boot, live.as_ref());
+            match server.next() {
+                Ok(request) => {
+                    let message = &request.message;
+                    let response = dispatch_ipc(
+                        message,
+                        request.uid,
+                        supervisor,
+                        &mut boot,
+                        live.as_ref().map_or_else(LiveStatus::default, Live::status),
+                        |guard, boot| stop_with_status(server, boot, guard, state),
+                        |guard, boot, action| match action {
+                            AdminRequest::Takeover => start_request(
+                                config, state, message, guard, &mut live, server, boot,
+                            ),
+                            AdminRequest::Rearm(_) if live.is_some() => Err("takeover_busy"),
+                            AdminRequest::Rearm(cause) => {
+                                rearm_request(config, state, guard, cause)
+                            }
+                        },
+                    );
+                    publish(server, supervisor, &boot, live.as_ref());
+                    request.reply(response);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            Err(_) => break,
-        }
-        // Process an already queued operator stop before acting on readiness.
-        let Some(peer) = boot_peer.filter(|_| boot.waiting()) else {
-            continue;
-        };
-        let window = boot.window;
-        let trial_state = state.to_owned();
-        if boot.poll(
-            Instant::now(),
-            move || {
-                let uid = fs::metadata("/dev/console").ok().map(|meta| meta.uid());
-                super::boot::observe(&mut ShellHost::new(), &first_tailscale(), uid)
-                    .and_then(|ready| {
-                        ready.with_peer(
-                            peer,
-                            window.remaining(Instant::now()),
-                            super::boot::tcp_reachable,
-                        )
-                    })
-                    .and_then(|ready| ready.after_baseline(&trial_state))
-            },
-            |vpn| connect_tailscale(config, vpn, peer),
-        ) {
-            let Ok(mut guard) = supervisor.lock() else {
-                break;
+            // Process an already queued operator stop before acting on readiness.
+            let Some(peer) = boot_peer.filter(|_| boot.waiting()) else {
+                continue;
             };
-            if STOP.load(Ordering::SeqCst) {
-                break;
+            let window = boot.window;
+            let trial_state = state.to_owned();
+            if boot.poll(
+                Instant::now(),
+                move || {
+                    let uid = fs::metadata("/dev/console").ok().map(|meta| meta.uid());
+                    super::boot::observe(&mut ShellHost::new(), &first_tailscale(), uid)
+                        .and_then(|ready| {
+                            ready.with_peer(
+                                peer,
+                                window.remaining(Instant::now()),
+                                super::boot::tcp_reachable,
+                            )
+                        })
+                        .and_then(|ready| ready.after_baseline(&trial_state))
+                },
+                |vpn| connect_tailscale(config, vpn, peer),
+            ) {
+                let Ok(mut guard) = supervisor.lock() else {
+                    break;
+                };
+                if STOP.load(Ordering::SeqCst) {
+                    break;
+                }
+                let started = super::prepare::load_config(config).and_then(|doc| {
+                    begin_live(
+                        state,
+                        &doc,
+                        super::live::Intent::Boot { peer, window },
+                        &mut guard,
+                        &mut live,
+                        server,
+                        &mut boot,
+                    )
+                });
+                boot.finish_handoff(started.err());
+                drop(guard);
+                publish(server, supervisor, &boot, live.as_ref());
+                if let Err(code) = started {
+                    let _ = error_line(code);
+                }
             }
-            let started = super::prepare::load_config(config).and_then(|doc| {
-                begin_live(
-                    state,
-                    &doc,
-                    super::live::Intent::Boot { peer, window },
-                    &mut guard,
-                    &mut live,
-                )
-            });
-            boot.finish_handoff(started.err());
-            if let Err(code) = started {
+        }
+        if let Some(active) = live.take() {
+            let pending = Supervisor::new(super::phase::PHASE_NEEDS_ROLLBACK);
+            if let Err(code) = during_restore(server, &boot, &pending, None, || {
+                active.finish(state, "supervisor_stopping", |pin| {
+                    restore_session(state, pin, true)
+                })
+            }) {
                 let _ = error_line(code);
             }
         }
-    }
-    if let Some(active) = live.take() {
-        if let Err(code) = active.finish(state, "supervisor_stopping", |pin| {
-            restore_session(state, pin, true)
-        }) {
-            let _ = error_line(code);
-        }
-    }
+    });
     let _ = fs::remove_file(path);
     0
 }
@@ -530,71 +586,43 @@ fn chown_admin(path: &Path) {
     }
 }
 
-fn answer(
-    mut stream: UnixStream,
-    supervisor: &Mutex<Supervisor>,
-    config: &Path,
-    state: &Path,
-    boot: &mut Boot,
-    live: &mut Option<Live>,
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let mut buf = [0u8; 4097];
-    let mut total = Vec::new();
-    loop {
-        if total.len() > 4096 {
-            break;
-        }
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(count) => {
-                total.extend_from_slice(&buf[..count]);
-                if total.contains(&b'\n') || total.len() > 4096 {
-                    break;
-                }
+fn publish(server: &Server<'_>, supervisor: &Mutex<Supervisor>, boot: &Boot, live: Option<&Live>) {
+    let guard = supervisor.lock().unwrap();
+    let starting = guard.phase == super::phase::PHASE_STARTING;
+    let status = live
+        .filter(|_| starting || guard.phase == super::phase::PHASE_ACTIVE)
+        .map_or_else(LiveStatus::default, Live::status);
+    server.publish(
+        status_json(&guard, boot, &status),
+        if starting { Gate::Starting } else { Gate::Open },
+    );
+}
+
+fn authorize(message: &Json, uid: i32) -> Result<&str, &'static str> {
+    match ipc_command(message) {
+        Some(cmd @ ("status" | "takeover.stop")) => Ok(cmd),
+        Some(
+            cmd @ ("takeover.start"
+            | "boot.rearm"
+            | "boot.rearm_after_manual_stop"
+            | "boot.cancel_rearm"),
+        ) => {
+            if uid == 0 {
+                Ok(cmd)
+            } else {
+                Err("not_authorized")
             }
-            Err(_) => return,
         }
-    }
-    let reply = if total.is_empty() || total.len() > 4096 {
-        Json::object([("error", Json::String("invalid_payload".into()))])
-    } else {
-        let text = String::from_utf8_lossy(&total);
-        match parse_json(text.trim(), false) {
-            Ok(message) => dispatch_ipc(
-                &message,
-                peer_uid(&stream),
-                supervisor,
-                state,
-                boot,
-                live.as_ref().map_or_else(LiveStatus::default, Live::status),
-                |supervisor| start_request(config, state, &message, supervisor, live),
-            ),
-            Err(_) => Json::object([("error", Json::String("invalid_payload".into()))]),
-        }
-    };
-    if let Ok(text) = dumps(&reply, None) {
-        let _ = stream.write_all(text.as_bytes());
-        let _ = stream.write_all(b"\n");
+        _ => Err("invalid_command"),
     }
 }
 
-fn dispatch_ipc(
-    message: &Json,
-    uid: i32,
-    supervisor: &Mutex<Supervisor>,
-    state: &Path,
-    boot: &mut Boot,
-    live_status: LiveStatus,
-    prepare: impl FnOnce(&mut Supervisor) -> Result<&'static str, &'static str>,
-) -> Json {
-    let Some(cmd) = object_get(message, "cmd").and_then(Json::as_str) else {
-        return Json::object([("error", Json::String("invalid_command".into()))]);
-    };
+fn ipc_command(message: &Json) -> Option<&str> {
+    let cmd = object_get(message, "cmd")?.as_str()?;
     let extra_ok = match message.as_object() {
         Some(pairs) => {
             let keys: Vec<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
-            keys.iter().all(|key| *key == "cmd")
+            keys == ["cmd"]
                 || (cmd == "takeover.start"
                     && keys.len() == 2
                     && keys.contains(&"cmd")
@@ -602,30 +630,140 @@ fn dispatch_ipc(
         }
         None => false,
     };
-    if !extra_ok {
-        return Json::object([("error", Json::String("invalid_command".into()))]);
+    extra_ok.then_some(cmd)
+}
+
+fn stop_with_status(
+    server: &Server<'_>,
+    boot: &Boot,
+    guard: &mut Supervisor,
+    state: &Path,
+) -> Json {
+    if !super::phase::recoverable(&guard.phase) {
+        return stop_json(guard, state);
     }
+    let prior = guard.clone();
+    during_restore(server, boot, &prior, None, || stop_json(guard, state))
+}
+
+// Keep recovery on the controller under the existing session locks.
+// The reader serves this view until the controller publishes the outcome.
+fn during_restore<T>(
+    server: &Server<'_>,
+    boot: &Boot,
+    prior: &Supervisor,
+    trigger: Option<(&str, LiveStatus)>,
+    restore: impl FnOnce() -> T,
+) -> T {
+    let mut pending = prior.clone();
+    // The first restore has no persisted outcome yet. Expose its cause
+    // without advertising a stale child, timer or successful rollback.
+    if prior.phase != super::phase::PHASE_NEEDS_ROLLBACK {
+        if let Some((outcome, live)) = trigger {
+            pending.result = Some(outcome.to_owned());
+            pending.health_failure = live.health_failure.map(str::to_owned);
+        }
+    }
+    pending.phase = super::phase::PHASE_NEEDS_ROLLBACK.to_owned();
+    server.publish(
+        status_json(&pending, boot, &LiveStatus::default()),
+        Gate::Restoring,
+    );
+    restore()
+}
+
+enum AdminRequest {
+    Takeover,
+    Rearm(Option<RearmCause>),
+}
+
+fn rearm_request(
+    config: &Path,
+    state: &Path,
+    guard: &mut Supervisor,
+    cause: Option<RearmCause>,
+) -> Result<&'static str, &'static str> {
+    if !super::live::resident_enabled() {
+        return Err("resident_required");
+    }
+    let Some(cause) = cause else {
+        super::session::set_rearm(state, 0, guard, None)?;
+        return Ok("boot_rearm_cancelled");
+    };
+
+    // This daemon may have started with the policy off during installation.
+    // Validate the saved policy and current network without staging a takeover.
+    let doc = super::prepare::load_config(config)?;
+    let takeover = super::prepare::takeover_config(&doc)?;
+    if object_get(takeover, "on_boot") != Some(&Json::Bool(true)) {
+        return Err("on_boot_disabled");
+    }
+    if object_get(takeover, "state_dir")
+        .and_then(Json::as_str)
+        .is_some_and(|dir| Path::new(dir) != state)
+    {
+        return Err("daemon_state_path_changed");
+    }
+    let mut host = ShellHost::new();
+    let tailscale = first_tailscale();
+    super::boot::probe(&mut host, &tailscale)?;
+    super::prepare::preflight(&doc, &mut host, &tailscale)?;
+    if super::prepare::load_config(config)? != doc {
+        return Err("config_changed");
+    }
+    let boot = super::power::boot_id().ok_or("boot_identity_unavailable")?;
+    let session = super::power::boot_session().ok_or("boot_identity_unavailable")?;
+    super::session::set_rearm(state, 0, guard, Some((boot, &session, cause)))?;
+    Ok("boot_rearmed")
+}
+
+fn dispatch_ipc(
+    message: &Json,
+    uid: i32,
+    supervisor: &Mutex<Supervisor>,
+    boot: &mut Boot,
+    live_status: LiveStatus,
+    stop: impl FnOnce(&mut Supervisor, &Boot) -> Json,
+    admin: impl FnOnce(&mut Supervisor, &mut Boot, AdminRequest) -> Result<&'static str, &'static str>,
+) -> Json {
+    let cmd = match authorize(message, uid) {
+        Ok(cmd) => cmd,
+        Err(code) => return Json::object([("error", Json::String(code.into()))]),
+    };
     let Ok(mut guard) = supervisor.lock() else {
         return Json::object([("error", Json::String("internal_error".into()))]);
     };
+    let privileged =
+        |guard: &mut Supervisor, boot: &mut Boot, action| match admin(guard, boot, action) {
+            Ok(result) => Json::object([("result", Json::String(result.into()))]),
+            Err(code) => Json::object([("error", Json::String(code.into()))]),
+        };
     match cmd {
         "status" => status_json(&guard, boot, &live_status),
         "takeover.stop" => {
             boot.cancel();
-            stop_json(&mut guard, state)
+            stop(&mut guard, boot)
         }
-        "takeover.start" if uid != 0 => {
-            Json::object([("error", Json::String("not_authorized".into()))])
+        "boot.rearm" | "boot.rearm_after_manual_stop" | "boot.cancel_rearm" => {
+            if boot.waiting() {
+                return Json::object([("error", Json::String("boot_pending".into()))]);
+            }
+            if super::phase::recoverable(&guard.phase) {
+                return Json::object([("error", Json::String("rollback_pending".into()))]);
+            }
+            let cause = match cmd {
+                "boot.rearm" => Some(RearmCause::TailscaleFailure),
+                "boot.rearm_after_manual_stop" => Some(RearmCause::ManualStop),
+                _ => None,
+            };
+            privileged(&mut guard, boot, AdminRequest::Rearm(cause))
         }
         "takeover.start" => {
             // A deliberate operator start supersedes pending automatic work.
             boot.cancel();
             let mut mutated = false;
             match guard.start(&mut || mutated = true) {
-                Err("prepare_unavailable") => match prepare(&mut guard) {
-                    Ok(result) => Json::object([("result", Json::String(result.into()))]),
-                    Err(code) => Json::object([("error", Json::String(code.into()))]),
-                },
+                Err("prepare_unavailable") => privileged(&mut guard, boot, AdminRequest::Takeover),
                 Err(code) => Json::object([("error", Json::String(code.into()))]),
                 Ok(result) => {
                     let _ = mutated;
@@ -643,6 +781,8 @@ fn start_request(
     request: &Json,
     supervisor: &mut Supervisor,
     live: &mut Option<Live>,
+    server: &Server<'_>,
+    boot: &mut Boot,
 ) -> Result<&'static str, &'static str> {
     super::prepare::rollback_window(request)?;
     if live.is_some() || supervisor.phase == super::phase::PHASE_STARTING {
@@ -663,7 +803,38 @@ fn start_request(
         super::live::Intent::Manual(request),
         supervisor,
         live,
+        server,
+        boot,
     )
+}
+
+pub(super) fn validate_mihomo(argv: &[String]) -> Result<(i32, String), &'static str> {
+    bounded(argv).map_err(|_| "mihomo_t_failed")
+}
+
+fn report_start(
+    server: &Server<'_>,
+    boot: &mut Boot,
+    supervisor: &mut Supervisor,
+    event: super::live::StartEvent,
+) {
+    let mut status = LiveStatus::default();
+    let gate = match event {
+        super::live::StartEvent::Staged(remaining) => {
+            if boot.waiting() {
+                boot.finish_handoff(None);
+            }
+            *supervisor = Supervisor::new(super::phase::PHASE_STARTING);
+            status.deadline_remaining = remaining;
+            Gate::Starting
+        }
+        super::live::StartEvent::Restoring(reason) => {
+            *supervisor = Supervisor::new(super::phase::PHASE_NEEDS_ROLLBACK);
+            supervisor.result = Some(reason.into());
+            Gate::Restoring
+        }
+    };
+    server.publish(status_json(supervisor, boot, &status), gate);
 }
 
 fn begin_live(
@@ -672,24 +843,31 @@ fn begin_live(
     intent: super::live::Intent<'_>,
     supervisor: &mut Supervisor,
     live: &mut Option<Live>,
+    server: &Server<'_>,
+    boot: &mut Boot,
 ) -> Result<&'static str, &'static str> {
     let tailscale = first_tailscale();
     if !super::mihomo::trusted_root_executable(Path::new(&tailscale)) {
         return Err("native_tailscale_untrusted");
     }
+    // Keep the last confirmed phase during preflight. The rollback clock
+    // and the starting phase both begin at durable session staging.
+    server.publish(
+        status_json(supervisor, boot, &LiveStatus::default()),
+        Gate::Starting,
+    );
     let started = super::live::start(
         state,
         document,
         intent,
         &tailscale,
         &mut ShellHost::new(),
-        |argv| bounded(argv).map_err(|_| "mihomo_t_failed"),
+        |event| report_start(server, boot, supervisor, event),
         |pin| restore_session(state, pin, true),
     );
     match started {
         Ok(started) => {
             *live = Some(started);
-            *supervisor = Supervisor::new(super::phase::PHASE_STARTING);
             Ok("takeover_starting")
         }
         Err(error) => {
@@ -724,6 +902,10 @@ fn status_json(supervisor: &Supervisor, boot: &Boot, live: &LiveStatus) -> Json 
             Json::Bool(super::live::resident_enabled()),
         ),
         ("boot_waiting", Json::Bool(boot.waiting())),
+        (
+            "boot_rearm_pending",
+            Json::Bool(supervisor.boot_rearm_pending),
+        ),
         ("boot_connect", Json::String(boot.connect_status().into())),
         (
             "boot_connect_method",
@@ -1021,6 +1203,31 @@ const COMMAND_OUTPUT_LIMIT: usize = 1024 * 1024;
 
 fn bounded(argv: &[String]) -> Result<(i32, String), super::trust::TakeoverError> {
     bounded_until(argv, Duration::from_secs(10))
+}
+
+// The supervisor only needs the status code. Keep credentials, proxy settings,
+// curlrc, redirects and the response body out of the privileged probe.
+pub(super) fn start_ipv4_https() -> std::io::Result<std::process::Child> {
+    let argv = [
+        "/usr/bin/curl",
+        "-q",
+        "-4",
+        "--noproxy",
+        "*",
+        "--max-time",
+        "5",
+        "--silent",
+        "--output",
+        "/dev/null",
+        "--write-out",
+        "%{http_code}",
+        "https://www.cloudflare.com/cdn-cgi/trace",
+    ]
+    .map(String::from);
+    tool_command(&argv)
+        .map_err(|_| std::io::Error::other("invalid probe command"))?
+        .stdout(std::process::Stdio::piped())
+        .spawn()
 }
 
 fn tool_command(argv: &[String]) -> Result<Command, super::trust::TakeoverError> {
@@ -1645,7 +1852,6 @@ mod tests {
     fn ipc_only_runs_readonly_prepare_for_an_authorized_start_and_never_starts() {
         use super::super::phase::{PHASE_DIRECT, PHASE_NEEDS_ROLLBACK};
         let request = Json::object([("cmd", Json::String("takeover.start".into()))]);
-        let state = Path::new("/not-a-real-state-dir");
         let direct = Mutex::new(Supervisor::new(PHASE_DIRECT));
         let pending = Mutex::new(Supervisor::new(PHASE_NEEDS_ROLLBACK));
         for (uid, supervisor, error) in [
@@ -1656,10 +1862,10 @@ mod tests {
                 &request,
                 uid,
                 supervisor,
-                state,
                 &mut Boot::new(false, false, Instant::now()),
                 LiveStatus::default(),
-                |_| panic!("start gate bypassed"),
+                |_, _| panic!("unexpected stop"),
+                |_, _, _| panic!("start gate bypassed"),
             );
             assert_eq!(
                 object_get(&reply, "error").and_then(Json::as_str),
@@ -1674,16 +1880,256 @@ mod tests {
                 &request,
                 0,
                 &direct,
-                state,
                 &mut Boot::new(false, false, Instant::now()),
                 LiveStatus::default(),
-                |_| result,
+                |_, _| panic!("unexpected stop"),
+                |_, _, _| result,
             );
             assert_eq!(
                 object_get(&reply, "error").and_then(Json::as_str),
                 Some(error)
             );
             assert_eq!(direct.lock().unwrap().phase, PHASE_DIRECT);
+        }
+    }
+
+    #[test]
+    fn ipc_waits_for_a_fragmented_request_on_a_nonblocking_socket() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client.write_all(br#"{"cmd":"sta"#).unwrap();
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                client.write_all(b"tus\"}\n").unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).unwrap();
+                reply
+            });
+            let mut server = server;
+            let message = requests::read_frame(&mut server).unwrap();
+            assert_eq!(ipc_command(&message), Some("status"));
+            requests::reply(server, Json::Bool(true));
+            assert_eq!(peer.join().unwrap(), "true\n");
+        });
+    }
+
+    #[test]
+    fn blocked_start_serves_complete_status_without_the_supervisor_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("start.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut previous = Supervisor::new(super::super::phase::PHASE_ROLLED_BACK);
+        previous.finish("manual_stop", "rollback_restored");
+        let supervisor = Mutex::new(previous);
+        let mut boot = Boot::new(true, true, Instant::now());
+        boot.ready_streak = 3;
+        let mut guard = supervisor.lock().unwrap();
+        let preflight = status_json(&guard, &boot, &LiveStatus::default());
+        let request = |cmd: &str| {
+            super::super::ipc::call(
+                &path,
+                &Json::object([("cmd", Json::String(cmd.into()))]),
+                Duration::from_millis(1500),
+            )
+            .unwrap()
+        };
+        requests::serve(&listener, preflight.clone(), |server| {
+            // Neither preflight nor readiness can finish until we get replies.
+            assert_eq!(request("status"), preflight);
+            report_start(
+                server,
+                &mut boot,
+                &mut guard,
+                super::super::live::StartEvent::Staged(None),
+            );
+            let reply = request("status");
+            assert_eq!(reply, status_json(&guard, &boot, &LiveStatus::default()));
+            assert_eq!(
+                object_get(&reply, "phase").and_then(Json::as_str),
+                Some("starting")
+            );
+            for k in ["boot_waiting", "takeover_active", "boot_rearm_pending"] {
+                assert_eq!(object_get(&reply, k), Some(&Json::Bool(false)));
+            }
+            for k in [
+                "result",
+                "last_rollback_result",
+                "mihomo_pid",
+                "boot_reason",
+            ] {
+                assert_eq!(object_get(&reply, k), Some(&Json::Null));
+            }
+            let denied = if current_euid() == Some(0) {
+                "takeover_starting"
+            } else {
+                "not_authorized"
+            };
+            assert_eq!(
+                object_get(&request("takeover.start"), "error").and_then(Json::as_str),
+                Some(denied)
+            );
+            // A stop waits for the controller. A full queue must not block reads
+            // or report that the network has already been restored.
+            let mut stop = UnixStream::connect(&path).unwrap();
+            stop.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            stop.write_all(b"{\"cmd\":\"takeover.stop\"}\n").unwrap();
+            assert_eq!(request("status"), reply);
+            assert_eq!(
+                object_get(&request("takeover.stop"), "error").and_then(Json::as_str),
+                Some("takeover_busy")
+            );
+            let pending = server.next().unwrap();
+            assert_eq!(ipc_command(&pending.message), Some("takeover.stop"));
+            report_start(
+                server,
+                &mut boot,
+                &mut guard,
+                super::super::live::StartEvent::Restoring("mihomo_gate_closed"),
+            );
+            let recovering = request("status");
+            assert_eq!(
+                object_get(&recovering, "phase").and_then(Json::as_str),
+                Some("needs_rollback")
+            );
+            assert_eq!(
+                object_get(&recovering, "result").and_then(Json::as_str),
+                Some("mihomo_gate_closed")
+            );
+            let outcome = Json::object([("error", Json::String("rollback_incomplete".into()))]);
+            pending.reply(outcome.clone());
+            let mut text = String::new();
+            stop.read_to_string(&mut text).unwrap();
+            assert_eq!(parse_json(text.trim(), true).unwrap(), outcome);
+        });
+    }
+
+    #[test]
+    fn blocked_restore_serves_status_without_admitting_mutations() {
+        use super::super::phase::{PHASE_ACTIVE, PHASE_NEEDS_ROLLBACK};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let boot = Boot::new(true, false, Instant::now());
+        let supervisor = Mutex::new(Supervisor::new(PHASE_ACTIVE));
+        let mut guard = supervisor.lock().unwrap();
+        let request = |cmd: &str| {
+            let started = Instant::now();
+            super::super::ipc::call(
+                &path,
+                &Json::object([("cmd", Json::String(cmd.into()))]),
+                Duration::from_millis(1500),
+            )
+            .unwrap_or_else(|err| panic!("{cmd} failed after {:?} with {err:?}", started.elapsed()))
+        };
+        // Recovery cannot finish until the client gets its response. Holding
+        // the real mutex here catches any attempt to consult it in the reader.
+        let live = LiveStatus {
+            health_failure: Some("tailscale_stopped"),
+            ..LiveStatus::default()
+        };
+        let trigger = Some(("critical_failures", live));
+        let initial = status_json(&guard, &boot, &LiveStatus::default());
+        requests::serve(&listener, initial, |server| {
+            let result = during_restore(server, &boot, &guard, trigger, || {
+                let _slow_client = UnixStream::connect(&path).unwrap();
+                let status = request("status");
+                assert_eq!(
+                    object_get(&status, "phase").and_then(Json::as_str),
+                    Some(PHASE_NEEDS_ROLLBACK)
+                );
+                assert_eq!(
+                    object_get(&status, "result").and_then(Json::as_str),
+                    Some("critical_failures")
+                );
+                assert_eq!(
+                    object_get(&status, "last_health_failure").and_then(Json::as_str),
+                    Some("tailscale_stopped")
+                );
+                assert_eq!(
+                    object_get(&status, "last_rollback_result"),
+                    Some(&Json::Null)
+                );
+                assert_eq!(object_get(&status, "on_boot"), Some(&Json::Bool(true)));
+                assert_eq!(
+                    object_get(&status, "takeover_active"),
+                    Some(&Json::Bool(false))
+                );
+                let denied = if current_euid() == Some(0) {
+                    "rollback_pending"
+                } else {
+                    "not_authorized"
+                };
+                for (cmd, error) in [
+                    ("takeover.start", denied),
+                    ("boot.rearm", denied),
+                    ("boot.rearm_after_manual_stop", denied),
+                    ("boot.cancel_rearm", denied),
+                    ("takeover.stop", "rollback_pending"),
+                    ("unknown", "invalid_command"),
+                ] {
+                    assert_eq!(
+                        object_get(&request(cmd), "error").and_then(Json::as_str),
+                        Some(error)
+                    );
+                }
+                assert_eq!(request("status"), status);
+                "rollback_incomplete"
+            });
+            assert_eq!(guard.phase, PHASE_ACTIVE);
+            guard.finish("critical_failures", result);
+            assert_eq!(
+                guard.start(&mut || panic!("rollback bypassed")),
+                Err("rollback_pending")
+            );
+            server.publish(
+                status_json(&guard, &boot, &LiveStatus::default()),
+                Gate::Open,
+            );
+            let final_status = request("status");
+            assert_eq!(
+                object_get(&final_status, "last_rollback_result").and_then(Json::as_str),
+                Some("rollback_incomplete")
+            );
+        });
+    }
+
+    #[test]
+    fn boot_rearm_needs_a_root_peer_and_never_interrupts_a_boot_or_rollback() {
+        use super::super::phase::{PHASE_NEEDS_ROLLBACK, PHASE_ROLLED_BACK};
+        for cmd in [
+            "boot.rearm",
+            "boot.rearm_after_manual_stop",
+            "boot.cancel_rearm",
+        ] {
+            for (uid, phase, waiting, error) in [
+                (501, PHASE_ROLLED_BACK, false, "not_authorized"),
+                (0, PHASE_NEEDS_ROLLBACK, false, "rollback_pending"),
+                (0, PHASE_ROLLED_BACK, true, "boot_pending"),
+            ] {
+                let mut boot = Boot::new(true, waiting, Instant::now());
+                let request = Json::object([("cmd", Json::String(cmd.into()))]);
+                let supervisor = Mutex::new(Supervisor::new(phase));
+                let response = dispatch_ipc(
+                    &request,
+                    uid,
+                    &supervisor,
+                    &mut boot,
+                    LiveStatus::default(),
+                    |_, _| panic!("unexpected stop"),
+                    |_, _, _| panic!("unauthorized mutation"),
+                );
+                assert_eq!(
+                    object_get(&response, "error").and_then(Json::as_str),
+                    Some(error)
+                );
+                assert_eq!(boot.waiting(), waiting);
+            }
         }
     }
 
@@ -1696,10 +2142,10 @@ mod tests {
                 &Json::object([("cmd", Json::String(cmd.into()))]),
                 501,
                 &direct,
-                Path::new("/not-a-real-state-dir"),
                 &mut boot,
                 LiveStatus::default(),
-                |_| panic!("no takeover during IPC test"),
+                |guard, _| stop_json(guard, Path::new("/not-a-real-state-dir")),
+                |_, _, _| panic!("no takeover during IPC test"),
             )
         };
         let denied = request("takeover.start");

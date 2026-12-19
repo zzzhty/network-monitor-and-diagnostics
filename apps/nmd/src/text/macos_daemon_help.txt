@@ -1,6 +1,8 @@
 usage: nmd macos daemon install|uninstall|start|stop|restart|status|takeover-start [--rollback-after DURATION]|takeover-stop
        nmd macos daemon init --inputs INPUTS.json [--mihomo PATH]
        nmd macos daemon on-boot [on|off|status]
+       nmd macos daemon rearm-on-boot [--cancel]
+       nmd macos daemon rearm-on-boot --after-manual-stop
 
 init writes a private daemon.json from a tailnet inputs file. on_boot is
 JSON false. It does not install, load, or start launchd, and it does not
@@ -17,6 +19,15 @@ and apply do not change this field.
 
 Do not run init or on-boot as root. A missing or invalid daemon.json is
 an error: on-boot does not create one.
+
+After a Tailscale health failure, rearm-on-boot asks the installed resident
+daemon for one attempt on the next real boot. It requires administrator
+authentication, on_boot=true, a verified rollback and a healthy preflight.
+After a verified manual stop with no health failure, explicitly use
+--after-manual-stop. Both forms preserve the previous outcome and wait
+for a new boot. Read
+daemon.boot_rearm_pending with daemon status. Use --cancel to revoke it
+before rebooting. A new takeover replaces the current session and grant.
 
 stop and takeover-stop succeed only when rollback finished
 (rollback_restored) or no takeover was in progress (not_active, or stopped

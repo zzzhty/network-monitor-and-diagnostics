@@ -76,7 +76,7 @@ pub(crate) fn run(root: &Path, args: &[OsString]) -> i32 {
         Some("install" | "uninstall") if rest.is_empty() => {
             return super::deploy::run(root, action == "uninstall")
         }
-        Some(name @ ("start" | "stop" | "restart" | "takeover-start")) => {
+        Some(name @ ("start" | "stop" | "restart" | "takeover-start" | "rearm-on-boot")) => {
             return super::control::run(root, name, rest)
         }
         Some("init" | "on-boot" | "status" | "takeover-stop") => {}
@@ -462,6 +462,9 @@ fn supervisor_text(reply: Result<Json, Failure>) -> String {
         _ => "回复里没有布尔，不读 daemon.json。".into(),
     };
     let mut result = format!("套接字: 有应答\n接管: {state}\n守护启动时读取的 on_boot: {boot}");
+    if get(&doc, "boot_rearm_pending") == Some(&Bool(true)) {
+        result.push_str("\n已记录下次开机的一次性授权。仍须启用 on_boot 并通过启动检查。");
+    }
     if let Some(phase @ ("direct" | "starting" | "active" | "needs_rollback" | "rolled_back")) =
         get(&doc, "phase").and_then(Json::as_str)
     {

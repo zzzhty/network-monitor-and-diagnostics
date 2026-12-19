@@ -309,7 +309,7 @@ fn checks_for_action(root: &Path, tier: &str, report: &mut Report, prepare: impl
     }
 }
 pub(super) fn gate(root: &Path, action: &str) -> Option<i32> {
-    let tier = if action == "takeover-start" {
+    let tier = if matches!(action, "takeover-start" | "rearm-on-boot") {
         "takeover"
     } else {
         "daemon"
@@ -317,7 +317,11 @@ pub(super) fn gate(root: &Path, action: &str) -> Option<i32> {
     let mut report = Report::default();
     let mut prepared = None;
     checks_for_action(root, tier, &mut report, || {
-        prepared = Some(geodata::prepare_daemon(root))
+        // Rearming validates the existing installation without downloading
+        // or changing assets. Cancellation never goes through this gate.
+        if action != "rearm-on-boot" {
+            prepared = Some(geodata::prepare_daemon(root));
+        }
     });
     let (mut body, mut code) = report.finish(tier);
     if code == 0 {

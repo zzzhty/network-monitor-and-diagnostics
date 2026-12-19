@@ -1,7 +1,7 @@
 //! Single request per connection. Bound the full reply, including fragments.
 use crate::jsonutil::{dumps, parse_json, Json};
 use std::io::{self, Read, Write};
-use std::os::unix::{fs::FileTypeExt, net::UnixStream};
+use std::os::unix::{fs::FileTypeExt, io::AsRawFd, net::UnixStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,12 @@ pub(crate) enum Failure {
 }
 impl From<io::Error> for Failure {
     fn from(e: io::Error) -> Self {
+        #[cfg(test)]
+        eprintln!(
+            "daemon IPC failed with {:?} (errno {:?})",
+            e.kind(),
+            e.raw_os_error()
+        );
         match e.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Self::Absent,
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Self::Timeout,
@@ -31,6 +37,19 @@ pub(crate) fn call(socket: &Path, message: &Json, timeout: Duration) -> Result<J
     stream.set_write_timeout(Some(timeout))?;
     writeln!(stream, "{text}")?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
+    read_reply(stream, deadline)
+}
+
+fn read_reply(mut stream: UnixStream, deadline: Instant) -> Result<Json, Failure> {
+    // macOS can reject SO_RCVTIMEO with EINVAL after the daemon has
+    // replied and closed, even with a full frame still in the receive buffer.
+    // Poll to the original deadline and drain readable bytes even on HUP.
+    stream.set_nonblocking(true)?;
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
     let mut data = Vec::new();
     let mut buf = [0; 1024];
     loop {
@@ -38,8 +57,30 @@ pub(crate) fn call(socket: &Path, message: &Json, timeout: Duration) -> Result<J
         if remaining.is_zero() {
             return Err(Failure::Timeout);
         }
-        stream.set_read_timeout(Some(remaining))?;
-        let count = stream.read(&mut buf)?;
+        let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+        // SAFETY: one valid pollfd, owned by stream for the whole call.
+        match unsafe { libc::poll(&mut fd, 1, millis) } {
+            -1 => {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err.into());
+            }
+            0 => continue,
+            _ => {}
+        }
+        let count = match stream.read(&mut buf) {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
+            result => result?,
+        };
         if count == 0 {
             break;
         }
@@ -57,4 +98,40 @@ pub(crate) fn call(socket: &Path, message: &Json, timeout: Duration) -> Result<J
         return Err(Failure::Invalid);
     }
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_a_buffered_reply_after_the_daemon_has_closed_its_socket() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let expected = Json::object([
+            ("phase", Json::String("starting".into())),
+            ("payload", Json::String("x".repeat(1800))),
+        ]);
+        writeln!(server, "{}", dumps(&expected, None).unwrap()).unwrap();
+        drop(server);
+        assert_eq!(
+            read_reply(client, Instant::now() + Duration::from_millis(1500)),
+            Ok(expected)
+        );
+    }
+
+    #[test]
+    fn partial_and_oversized_replies_remain_bounded() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server.write_all(b"{").unwrap();
+        assert_eq!(
+            read_reply(client, Instant::now() + Duration::from_millis(25)),
+            Err(Failure::Timeout)
+        );
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server.write_all(&[b' '; 4097]).unwrap();
+        assert_eq!(
+            read_reply(client, Instant::now() + Duration::from_secs(1)),
+            Err(Failure::Invalid)
+        );
+    }
 }

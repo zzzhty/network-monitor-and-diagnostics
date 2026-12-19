@@ -12,8 +12,124 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
+import macos_resident_evidence as evidence
+
 OFFSETS = (5, 15, 30, 60)
 HOST = "www.apple.com"
+
+
+def proxy_services(key, run=evidence.command):
+    """Retain the trial's existing service comparison, including bypass and DNS."""
+    def read(*args):
+        value = evidence.view(run, ["/usr/sbin/networksetup", *args])
+        if not value or not value.strip():
+            raise ValueError("service_settings_unavailable")
+        return value.strip()
+
+    names = read("-listallnetworkservices").splitlines()[1:]
+    verbs = ("dnsservers", "webproxy", "securewebproxy", "socksfirewallproxy",
+             "proxybypassdomains", "autoproxyurl", "proxyautodiscovery")
+    settings = {}
+    off = True
+    for name in names:
+        service = name.lstrip("*")
+        if not service or service.startswith("-") or name in settings:
+            raise ValueError("invalid_network_service")
+        values = {v: read("-get" + v, service) for v in verbs}
+        settings[name] = list(values.values())
+        for verb in ("webproxy", "securewebproxy", "socksfirewallproxy", "autoproxyurl"):
+            flags = [line.partition(":")[2].strip() for line in values[verb].splitlines()
+                     if line.strip().startswith("Enabled:")]
+            off &= flags == ["No"]
+        off &= values["proxyautodiscovery"] == "Auto Proxy Discovery: Off"
+    if not settings:
+        raise ValueError("missing_network_services")
+    return dict(service_count=len(settings), service_settings=evidence.tag(key, "services", settings),
+                service_proxies_off=off)
+
+
+def _disabled_scope(lines):
+    # A VPN can expose only FTPPassive. Require independent negative service
+    # readings too. Reject other empty, malformed or ambiguous dictionaries.
+    if not lines or lines[0] != "<dictionary> {" or lines[-1] != "}":
+        return False
+    if lines[1:-1] == ["FTPPassive : 1"]:
+        return True
+    seen = set()
+    in_list = False
+    for line in lines[1:-1]:
+        if in_list:
+            if line == "}":
+                in_list = False
+            elif not re.fullmatch(r"\d+ : .+", line):
+                return False
+            continue
+        name, _, value = line.partition(" : ")
+        if name in seen:
+            return False
+        seen.add(name)
+        if line == "ExceptionsList : <array> {":
+            in_list = True
+        elif line != "FTPPassive : 1" and not (
+                re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*Enable", name) and value == "0"):
+            return False
+    return not in_list and any(name.endswith("Enable") for name in seen)
+
+
+def _defaults(sample):
+    rows = evidence.obj(sample.get("tables")).get("inet")
+    if not isinstance(rows, list):
+        return {}
+    defaults = {}
+    for row in rows:
+        if not isinstance(row, (tuple, list)) or len(row) != 4:
+            return {}
+        dest, _, dev, scoped = row
+        if dest != "default":
+            continue
+        if (not isinstance(dev, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,14}", dev)
+                or dev in defaults or type(scoped) is not bool):
+            return {}
+        defaults[dev] = scoped
+    return defaults
+
+
+def proxy_scopes(before, key, run=evidence.command):
+    """Capture eligible interfaces while the original network is still in use."""
+    scopes = {}
+    for dev in _defaults(before):
+        text = evidence.view(run, ["/usr/sbin/scutil", "--proxy", "interface", dev])
+        header, sep, raw = (text or "").partition("proxy #1\n")
+        if not sep or header.strip() != "interface = " + dev or "proxy #" in raw:
+            continue
+        lines = evidence.scutil(lambda _: (0, raw), "--proxy")
+        if _disabled_scope(lines):
+            scopes[dev] = evidence.tag(key, "proxy", lines)
+    return scopes
+
+
+def active_proxy_check(before, active, scopes):
+    """Only the active observation can be compared to a different default interface."""
+    old = evidence.obj(before.get("paths")).get("default")
+    new = evidence.obj(active.get("paths")).get("default")
+    count = before.get("service_count")
+    settings = before.get("service_settings")
+    same_services = (type(count) is int and count > 0 and type(active.get("service_count")) is int
+                     and count == active["service_count"] and isinstance(settings, str)
+                     and bool(settings) and settings == active.get("service_settings"))
+    a, b = before.get("proxy"), active.get("proxy")
+    known = all(isinstance(v, str) and v for v in (a, b))
+    same_dictionary = known and a == b
+    off = before.get("service_proxies_off") is True and active.get("service_proxies_off") is True
+    originals, current = _defaults(before), _defaults(active)
+    switched = ([dev for dev, scoped in originals.items() if not scoped] == [old]
+                and [dev for dev, scoped in current.items() if not scoped] == [new]
+                and old != new and new in originals)
+    matched = (switched and known and off and isinstance(scopes, dict)
+               and scopes.get(old) == a and scopes.get(new) == b)
+    return dict(same_proxy=same_services and (same_dictionary or matched),
+                same_dictionary=same_dictionary, same_services=same_services,
+                services_off=off, switched_default=switched, matched_original_scopes=matched)
 
 
 def _routes(tables):

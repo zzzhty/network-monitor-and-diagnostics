@@ -60,6 +60,43 @@ pub(super) fn boot_id() -> Option<i64> {
     }
 }
 
+pub(super) fn valid_boot_session(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+        && id.bytes().any(|b| b != b'0' && b != b'-')
+}
+
+// The wall clock can be corrected without rebooting. A one-use grant
+// additionally requires a change in the kernel's boot session UUID.
+pub(super) fn boot_session() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 37];
+        let mut len = buf.len();
+        let status = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 || !(36..=37).contains(&len) || buf[36] != 0 {
+            return None;
+        }
+        let id = std::str::from_utf8(&buf[..36]).ok()?;
+        valid_boot_session(id).then(|| id.to_ascii_lowercase())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

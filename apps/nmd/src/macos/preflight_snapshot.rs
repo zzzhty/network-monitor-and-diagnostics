@@ -234,6 +234,45 @@ fn pinned_exit_token(
     Ok(Json::String(ip.to_string()))
 }
 
+fn prefs_observed(prefs: &Json) -> bool {
+    object_get(prefs, "status").and_then(Json::as_str) == Some("observed")
+        && ["ExitNodeID", "ExitNodeIP"].iter().all(|key| {
+            matches!(
+                object_get(prefs, key),
+                None | Some(Json::Null | Json::String(_))
+            )
+        })
+        && ["CorpDNS", "ExitNodeAllowLANAccess"]
+            .iter()
+            .all(|key| matches!(object_get(prefs, key), Some(Json::Bool(_))))
+}
+
+// A native rollback must have collected preferences and DNS for the
+// enabled services. Keep the legacy recovery reader permissive.
+pub(super) fn has_rearm_evidence(snapshot: &Json) -> bool {
+    let Some(services) = object_get(snapshot, "dns")
+        .and_then(|dns| object_get(dns, "services"))
+        .and_then(Json::as_array)
+    else {
+        return false;
+    };
+    object_get(snapshot, "kind").and_then(Json::as_str) == Some("macos_pre_start_snapshot")
+        && object_get(snapshot, "schema_version") == Some(&Json::Int(1))
+        && object_get(snapshot, "tailscale")
+            .and_then(|tail| object_get(tail, "prefs"))
+            .is_some_and(prefs_observed)
+        && !services.is_empty()
+        && services.iter().all(|row| {
+            object_get(row, "status").and_then(Json::as_str) == Some("observed")
+                && object_get(row, "service")
+                    .and_then(Json::as_str)
+                    .is_some_and(super::allow::service_name_ok)
+                && object_get(row, "dnsservers")
+                    .and_then(Json::as_array)
+                    .is_some_and(|servers| servers.iter().all(|item| item.as_str().is_some()))
+        })
+}
+
 pub(super) fn collect(
     host: &mut dyn Host,
     tailscale: &str,
@@ -251,17 +290,7 @@ pub(super) fn collect(
             "snapshot_prefs_unavailable",
         )?,
     );
-    if object_get(&prefs, "status").and_then(Json::as_str) != Some("observed")
-        || ["ExitNodeID", "ExitNodeIP"].iter().any(|key| {
-            !matches!(
-                object_get(&prefs, key),
-                None | Some(Json::Null | Json::String(_))
-            )
-        })
-        || ["CorpDNS", "ExitNodeAllowLANAccess"]
-            .iter()
-            .any(|key| !matches!(object_get(&prefs, key), Some(Json::Bool(_))))
-    {
+    if !prefs_observed(&prefs) {
         return Err("snapshot_prefs_unavailable");
     }
     let exit_token = pinned_exit_token(host, tailscale, &prefs)?;

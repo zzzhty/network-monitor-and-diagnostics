@@ -77,9 +77,15 @@ macOS 支持 `bootstrap --manager-only`、`update`、`apply` / `refresh` 与 `de
 它不下载 Linux 的 mihomo 安装包，也不调用 `takeover-start`。下载失败或预检失败时不会 stop，也不会 sudo，待应用状态保留。
 若当时有进行中的接管，stop 会先按快照回退，路由、DNS 或 Tailscale exit node 会变。
 恢复检查通过后，回退流程会[清理本机 DNS 缓存](macos-mihomo-tailscale.md#回退时清理-dns-缓存)，避免沿用接管期间的解析结果。清理失败时保留快照，按回退未完成处理。只读预检不会清缓存。
+已运行的 Rust 守护在回退或等待独立守卫释放会话锁时，仍通过原套接字回答 `nmd macos daemon status`。此时阶段为 `needs_rollback`，`takeover_active=false` 只表示接管已不在活动阶段。并发启动或重复停止接管会收到 `rollback_pending`，未获授权的启动请求仍会被拒绝。等阶段变为 `rolled_back`、`last_rollback_result` 为 `rollback_restored` 且 `rollback_checks` 为空，再核对原网。
+
 回退没有完成时，`nmd macos daemon stop` 和 `takeover-stop` 失败，并且不会 bootout 仍在恢复的管理器。
 `on_boot` 只由 `nmd macos daemon on-boot` 修改。`apply` 不改这个字段。若它已经是 true，且这次启动被管理器当成新的一次开机，它可能开始接管。
 会话若停在 `active`、`starting` 或 `needs_rollback`，启动会先把那次回退做完。
+
+Rust 常驻守护在手动或开机接管时先进入 `starting`。此时路由和 DNS 可能已经改变。原有健康检查通过后，守护用系统 curl 经 IPv4 请求 `https://www.cloudflare.com/cdn-cgi/trace`，校验证书，忽略环境代理和 curl 配置，不跟随重定向，不保存响应正文。单次请求限时 5 秒。请求完整结束、返回 HTTP 200 且本机健康检查仍通过，守护才进入 `active`。Mihomo 可以使用虚拟 IPv4 地址。这项检查只确认该站点可访问，不验证出口身份或原生 IPv6。
+
+探测失败时，`last_health_failure` 可显示 `takeover_ipv4_https_unavailable`。守护在原有 60 秒启动窗口内重试，超时按 `ready_timeout` 回退。探测不延长 `--rollback-after` 的期限。进入 `active` 后不再周期性请求该站点。
 
 Tailscale 更新或重启时，接管健康检查会区分后端未就绪、Tailnet 路由、Exit Node 偏好、DNS 和代理问题。短暂失联在现有故障阈值内恢复时继续接管；超过阈值则退出接管。自动回退先停止受管 Mihomo，再等待两个间隔 2 秒的采样都确认 Tailscale 在线、存在默认路由且 Tailnet 接口一致，之后才恢复原快照中的网络设置并读回校验。等待期间保持 `needs_rollback`，不会启动 VPN、切换到新的 Exit Node 或重新接管；手动回退仍保留原行为。
 
@@ -310,6 +316,8 @@ sudo -- "/Library/Application Support/nmd/nmd" macos rollback --state-dir "$STAT
 
 只回传提交、机型/系统版本、结果、失败步骤和脱敏的前后差异。原始快照、tailnet 名称和地址、日志留在私有验收目录。没有故障注入条件时，把第三、四步的独立恢复结论记为未验证。
 
+[保存策略、开机连接和故障回退的只读实机证据工具](macos-resident-evidence.md)可在上述独立验证之外取样并离线判定，不负责执行任何状态变更。
+
 ### 5. 开机是否接管
 
 ```bash
@@ -324,7 +332,28 @@ nmd macos daemon on-boot on
 
 接管验收是另一件事：在本地控制台执行 `takeover-start --rollback-after 5m` 后，以 2 秒间隔查询 `daemon status`，最多等 30 秒；同时看到 `phase=active` 与 `takeover_active=true` 才继续测连通性。出现回退状态或超时就停止验收并核对网络，不重复启动接管。开机策略回读或同次开机的手动接管都不能代替实际重启验收。
 
-把标志改成 true 不会加载 LaunchDaemon，也不会开始接管，不改路由、DNS、代理或 Tailscale。默认构建只报告该配置。已启用的 Rust 常驻版在下一次真实开机检查网络后才自动接管。 对仍使用旧 Python 守护的安装，之后的 `nmd macos daemon start` 或 `nmd apply`，只有在管理器把这次启动当成新的一次开机时，才可能马上开始接管。同一次开机里已经跑过管理器时，再 `start` 或 `apply` 通常不会因此接管；下一次真正开机，且上次结果不在抑制名单里，才会按 `on_boot` 开始。若在第一次 `install` 或 `start` 之前就把标志设成 true，那次启动没有旧的开机记录，会被当成新的一次开机，可能马上接管。不想这样，就保持默认 false，等管理器已经起来再改。
+把标志改成 true 不会加载 LaunchDaemon，也不会开始接管，不改路由、DNS、代理或 Tailscale。默认构建只报告该配置。已启用的 Rust 常驻版还会检查上次结果。健康故障回退留下的 `critical_failures` 会持续抑制开机接管，重新开机、切换 `on-boot` 或在空闲时执行 `takeover-stop` 都不会解除。
+
+对仍使用旧 Python 守护的安装，之后的 `nmd macos daemon start` 或 `nmd apply`，只有在管理器把这次启动当成新的一次开机时，才可能马上开始接管。同一次开机里已经跑过管理器时，再 `start` 或 `apply` 通常不会因此接管；下一次真正开机，且上次结果不在抑制名单里，才会按 `on_boot` 开始。若在第一次 `install` 或 `start` 之前就把标志设成 true，那次启动没有旧的开机记录，会被当成新的一次开机，可能马上接管。不想这样，就保持默认 false，等管理器已经起来再改。
+
+#### 健康故障后授权下次开机
+
+确认原网已恢复、Tailscale 已在线，并核对上次故障原因后，普通用户可在本机终端执行以下命令。授权和撤销均通过已安装的受信程序请求管理员权限。
+
+```bash
+nmd macos daemon rearm-on-boot
+nmd macos daemon status
+```
+
+不带参数的授权只适用于 Tailscale 健康故障导致的 `critical_failures`。如果上次是主动执行 `takeover-stop`，请先确认原网恢复且仍希望下次开机接管。只有 `result=manual_stop` 并且 `last_health_failure=null` 时，才能显式执行 `nmd macos daemon rearm-on-boot --after-manual-stop`。两种授权不能互换。限时到期、Mihomo 退出等其他抑制原因仍然生效。
+
+仅已启用的 Rust 常驻版接受授权。必须已保存 `on_boot=true`，当前无接管、开机等待或待完成的回退，且接管预检通过。上次会话须同时满足 `phase=rolled_back`、`last_rollback_result=rollback_restored` 和 `rollback_checks=[]`。守护还会核对本次启动标识、会话凭证、固定快照及其 Tailscale 偏好和服务 DNS 记录。不要删除或手改会话、pin 或快照。
+
+成功返回 `boot_rearmed`，随后应读到 `daemon.boot_rearm_pending=true`。命令保留上次停止原因和回退结果，不改开机策略，不切网。同一次开机重载不会启动接管。要撤销，执行 `nmd macos daemon rearm-on-boot --cancel` 并确认该字段为 `false`。撤销无需网络在线。另一次接管写入新会话后，旧授权也会失效。
+
+只有开机时间和内核启动会话 UUID 均变化，守护才可使用这次授权。它在进入等待前就会消耗授权。新一次开机未启用策略、启动身份无法确认或恢复证据不再匹配时，守护拒绝接管。等待超时、取消或同次开机再次启动守护都不会重试。15 分钟内仍须满足登录、Tailscale 在线、代理 TCP 和连续三次就绪要求。进入 `active` 前仍要通过真实 IPv4 HTTPS 检查。开机接管没有 5 分钟试运行倒计时，如需停止用 `nmd macos daemon takeover-stop` 并核对原网。
+
+启动和回退期间可以随时查询 `nmd macos daemon status`。预检期间仍显示最近确认的会话，启动记录落盘后才显示 `starting`。此时 `takeover_active=false`，即使 Mihomo 已启动，也要等所有就绪检查通过后才能视为接管成功。启动中请求停止会等待守护处理，原网恢复以回退结果和网络复查为准。
 
 ### 6. 记录版本
 
@@ -333,6 +362,8 @@ nmd apply
 ```
 
 `refresh` 同义。它记录当前版本，不改 `on_boot`。还没安装守护时不执行 sudo。已经安装时，若这次重载需要地理数据，先补齐，再做只读预检，通过后才 `nmd macos daemon restart`（先 stop 再 start）。下载或预检失败则不 stop、不 sudo。进行中的接管会被这次 stop 回退。旧 Python 守护或已启用的 Rust 常驻版可按 `on_boot` 在真正的新一次开机开始接管；重启不会替换已安装的二进制。
+
+Rust CLI 在回退检查通过并请求 `bootout` 后，会用 `launchctl print` 等待旧系统作业从 launchd 移除，最多等待 5 秒。作业仍在退出时不能直接 `bootstrap`。超时或状态不明时，`restart` 会报错并停止。先核对 `nmd macos daemon status` 和 `launchctl print system/io.github.zzzhty.nmd-daemon`。确认原网已恢复、旧作业已移除且安装仍有效后，才可用 `nmd macos daemon start` 加载已安装的守护。
 
 Linux 的 `apply` / `refresh` 仍是原来的资源下载和网络部署，不受这些 macOS 子命令影响。
 

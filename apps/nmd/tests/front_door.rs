@@ -331,6 +331,37 @@ fn macos_preparation_rejects_invalid_inputs_without_an_interpreter_or_side_effec
             "invalid_rollback_after",
         ),
         (&["macos", "daemon", "restart", "extra"], 2, "usage:"),
+        (
+            &["macos", "daemon", "rearm-on-boot", "--force"],
+            2,
+            "usage:",
+        ),
+        (
+            &["macos", "daemon", "rearm-on-boot"],
+            1,
+            "daemon_invalid_receipt",
+        ),
+        (
+            &["macos", "daemon", "rearm-on-boot", "--cancel"],
+            1,
+            "daemon_invalid_receipt",
+        ),
+        (
+            &["macos", "daemon", "rearm-on-boot", "--after-manual-stop"],
+            1,
+            "daemon_invalid_receipt",
+        ),
+        (
+            &[
+                "macos",
+                "daemon",
+                "rearm-on-boot",
+                "--after-manual-stop",
+                "--cancel",
+            ],
+            2,
+            "usage:",
+        ),
         (&["macos", "daemon", "stop", "--force"], 2, "usage:"),
         (&["macos", "daemon", "install", "--force"], 2, "usage:"),
         (&["macos", "daemon", "uninstall", "--force"], 2, "usage:"),
@@ -414,6 +445,11 @@ fn macos_rejects_unsafe_or_invalid_operations_without_delegating() {
     for (args, expected, reason) in [
         (&["macos"][..], 0, "nmd macos 子命令"),
         (&["macos", "daemon", "--help"], 0, "takeover-start"),
+        (
+            &["macos", "daemon", "--help"],
+            0,
+            "rearm-on-boot [--cancel]",
+        ),
         (&["macos", "status"], 2, "nmd macos daemon status"),
         (&["macos", "takeover-typo"], 2, "nmd macos 子命令"),
         (&["daemon"], 1, "没有顶层 daemon"),

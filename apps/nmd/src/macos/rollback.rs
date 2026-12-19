@@ -223,8 +223,8 @@ fn select_snapshot(state: &Path, name: &str) -> Result<PathBuf, TakeoverError> {
     }
 }
 
-pub(super) fn check_named_snapshot(state: &Path, name: &str) -> Result<(), TakeoverError> {
-    load_snapshot(&select_snapshot(state, name)?).map(|_| ())
+pub(super) fn check_named_snapshot(state: &Path, name: &str) -> Result<Json, TakeoverError> {
+    load_snapshot(&select_snapshot(state, name)?)
 }
 
 fn load_snapshot(path: &Path) -> Result<Json, TakeoverError> {

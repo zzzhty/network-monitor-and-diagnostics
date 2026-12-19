@@ -6,7 +6,7 @@ use crate::{
     output::{print_line, write_stderr},
 };
 use serde_json::{json, Value};
-use std::{ffi::OsString, path::Path, process::Command};
+use std::{ffi::OsString, path::Path, process::Command, time::Duration};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -47,15 +47,29 @@ fn timer(args: &[OsString]) -> Result<Option<i64>> {
     }
 }
 
-pub(super) fn privileged_start(args: &[OsString]) -> i32 {
+fn rearm_command(args: &[OsString]) -> Result<&'static str> {
+    match args {
+        [] => Ok("boot.rearm"),
+        [flag] if flag == "--cancel" => Ok("boot.cancel_rearm"),
+        [flag] if flag == "--after-manual-stop" => Ok("boot.rearm_after_manual_stop"),
+        _ => Err("invalid_arguments"),
+    }
+}
+
+pub(super) fn privileged_request(action: &str, args: &[OsString]) -> i32 {
     if crate::output::current_euid() != Some(0) {
         return error("not_authorized");
     }
-    let seconds = match timer(args) {
-        Ok(s) => s,
+    let request = match action {
+        "takeover-start" => timer(args).map(|seconds| ("takeover.start", seconds)),
+        "rearm-on-boot" => rearm_command(args).map(|cmd| (cmd, None)),
+        _ => Err("invalid_arguments"),
+    };
+    let (cmd, seconds) = match request {
+        Ok(request) => request,
         Err(e) => return error(e),
     };
-    let mut fields = vec![("cmd".to_owned(), Json::String("takeover.start".into()))];
+    let mut fields = vec![("cmd".to_owned(), Json::String(cmd.into()))];
     if let Some(seconds) = seconds {
         fields.push(("rollback_after_seconds".into(), Json::Int(seconds)));
     }
@@ -134,20 +148,77 @@ pub(super) fn launchctl(args: &[&str]) -> Result<()> {
         .output()
         .map_err(|_| "launchctl_unavailable")?;
     let detail = String::from_utf8_lossy(&out.stderr);
-    let absent = ["Could not find service", "No such process", "not loaded"]
+    launch_result(
+        args[0],
+        out.status.success(),
+        &detail,
+        Duration::from_secs(5),
+        system_job_loaded,
+    )
+}
+
+fn job_absent(detail: &str) -> bool {
+    ["Could not find service", "No such process", "not loaded"]
         .iter()
-        .any(|v| detail.contains(v));
-    if out.status.success()
-        || (args[0] == "bootout" && absent)
-        || (args[0] == "bootstrap" && detail.contains("already"))
-    {
-        return Ok(());
-    }
-    Err(if args[0] == "bootout" {
-        "launchctl_stop_failed"
+        .any(|v| detail.contains(v))
+}
+
+fn system_job_loaded(timeout: Duration) -> Result<bool> {
+    let (code, _, detail) = installed::bounded_capture(
+        &[
+            "/bin/launchctl".into(),
+            "print".into(),
+            format!("system/{}", plist::LABEL),
+        ],
+        timeout,
+        65536,
+        true,
+    )
+    .map_err(|_| "launchctl_unavailable")?;
+    if code == 0 {
+        Ok(true)
+    } else if job_absent(&detail) {
+        Ok(false)
     } else {
-        "launchctl_start_failed"
-    })
+        Err("launchctl_status_unavailable")
+    }
+}
+
+fn launch_result(
+    action: &str,
+    success: bool,
+    detail: &str,
+    budget: Duration,
+    mut loaded: impl FnMut(Duration) -> Result<bool>,
+) -> Result<()> {
+    if action != "bootout" {
+        return if success
+            || (action == "bootstrap"
+                && detail.contains("already")
+                && !detail.contains("in progress")
+                && loaded(budget)?)
+        {
+            Ok(())
+        } else {
+            Err("launchctl_start_failed")
+        };
+    }
+    if !success && !job_absent(detail) {
+        return Err("launchctl_stop_failed");
+    }
+    // launchd acknowledges bootout before removing the job. A new
+    // bootstrap during this interval can fail with error 37.
+    let start = std::time::Instant::now();
+    loop {
+        let remaining = budget.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err("launchctl_stop_timeout");
+        }
+        if !loaded(remaining)? {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50).min(budget.saturating_sub(start.elapsed())));
+    }
 }
 
 fn service(start: bool) -> Result<Value> {
@@ -174,6 +245,24 @@ fn service(start: bool) -> Result<Value> {
 }
 
 pub(super) fn run(root: &Path, action: &str, args: &[OsString]) -> i32 {
+    if action == "rearm-on-boot" {
+        let Ok(cmd) = rearm_command(args) else {
+            return cli::usage();
+        };
+        match cli::receipt(root) {
+            Ok(Some(_)) => {}
+            Ok(None) => return error("daemon_not_installed"),
+            Err(e) => return error(e),
+        }
+        let mut request = vec!["macos".as_ref(), "daemon".as_ref(), action.as_ref()];
+        if cmd != "boot.cancel_rearm" {
+            if let Some(code) = setup::mutation_gate(root, action) {
+                return code;
+            }
+        }
+        request.extend(args.iter().map(OsString::as_os_str));
+        return installed::elevate(&request);
+    }
     let seconds = if action == "takeover-start" {
         match timer(args) {
             Ok(v) => v,
@@ -224,6 +313,54 @@ pub(super) fn run(root: &Path, action: &str, args: &[OsString]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_waits_for_removal_and_never_reloads_an_uncertain_job() {
+        let mut checks = [Ok(true), Ok(true), Ok(false)].into_iter();
+        let stopped = launch_result("bootout", true, "", Duration::from_secs(2), |_| {
+            checks.next().expect("poll after confirmed removal")
+        });
+        assert_eq!(stopped, Ok(()));
+        assert_eq!(
+            checks.len(),
+            0,
+            "bootout returned before launchd removed the old job"
+        );
+        for result in [
+            launch_result("bootout", true, "", Duration::ZERO, |_| Ok(true)),
+            launch_result("bootout", true, "", Duration::from_secs(1), |_| {
+                Err("launchctl_unavailable")
+            }),
+            launch_result(
+                "bootout",
+                false,
+                "Not permitted",
+                Duration::from_secs(1),
+                |_| Ok(false),
+            ),
+        ] {
+            let report = sequence(
+                "restart",
+                || json!({"error":result.unwrap_err()}),
+                || panic!("premature start"),
+            );
+            assert!(report.get("start").is_none());
+        }
+        for (detail, loaded, ok) in [
+            ("37: Operation already in progress", true, false),
+            ("Service already loaded", false, false),
+            ("Service already loaded", true, true),
+        ] {
+            assert_eq!(
+                launch_result("bootstrap", false, detail, Duration::from_secs(1), |_| Ok(
+                    loaded
+                ))
+                .is_ok(),
+                ok
+            );
+        }
+    }
+
     #[test]
     fn timed_start_only_accepts_bounded_ordered_units() {
         for (raw, n) in [("60", 60), ("1m30s", 90), ("1h10s", 3610), ("8h", 28800)] {

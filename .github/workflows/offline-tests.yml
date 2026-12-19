@@ -58,7 +58,7 @@ jobs:
       - name: Build the native entry for macOS diagnostics
         run: cargo build --locked --manifest-path apps/nmd/Cargo.toml
       - name: Synthetic macOS diagnostics and loopback API
-        run: PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="tests:scripts:$RUNNER_TEMP/nmd-source-deps" python3 -m unittest test_macos test_monitor test_socket_probe test_observability test_dashboard test_review_regressions test_desktop test_auto_event_retention test_channels test_auto_state test_architecture_check test_channel_policy_state test_timeline_metrics test_egress_diagnose test_egress_bench test_windows test_macos_coexist test_macos_boot_acceptance test_macos_readonly test_macos_prepare test_macos_takeover test_macos_preflight test_macos_geodata test_nmd_daemon test_nmd_onboard test_nmd_rust_front_door -v
+        run: PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="tests:scripts:$RUNNER_TEMP/nmd-source-deps" python3 -m unittest test_macos test_monitor test_socket_probe test_observability test_dashboard test_review_regressions test_desktop test_auto_event_retention test_channels test_auto_state test_architecture_check test_channel_policy_state test_timeline_metrics test_egress_diagnose test_egress_bench test_windows test_macos_coexist test_macos_boot_acceptance test_macos_resident_evidence test_macos_readonly test_macos_prepare test_macos_takeover test_macos_preflight test_macos_geodata test_nmd_daemon test_nmd_onboard test_nmd_rust_front_door -v
         # Tests use synthetic fixtures and loopback; no host metadata, real sources or service installs.
   windows-tests:
     runs-on: windows-latest
