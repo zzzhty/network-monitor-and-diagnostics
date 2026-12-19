@@ -310,6 +310,8 @@ sudo -- "/Library/Application Support/nmd/nmd" macos rollback --state-dir "$STAT
 
 只回传提交、机型/系统版本、结果、失败步骤和脱敏的前后差异。原始快照、tailnet 名称和地址、日志留在私有验收目录。没有故障注入条件时，把第三、四步的独立恢复结论记为未验证。
 
+[保存策略、开机连接和故障回退的只读实机证据工具](macos-resident-evidence.md)可在上述独立验证之外取样并离线判定，不负责执行任何状态变更。
+
 ### 5. 开机是否接管
 
 ```bash
