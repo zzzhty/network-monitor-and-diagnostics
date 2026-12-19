@@ -244,15 +244,26 @@ fn deployed_target(
     read: impl Fn(&str) -> Result<Value>,
 ) -> Result<Option<std::net::SocketAddr>> {
     let mut found = None;
-    for entry in config["proxy-providers"]
-        .as_object()
-        .ok_or(FAILED)?
-        .values()
-    {
+    for (key, entry) in config["proxy-providers"].as_object().ok_or(FAILED)? {
+        // The renderer prefixes the provider key, not the filename.
+        let id = key
+            .strip_prefix("nmd-")
+            .filter(|id| super::registry::identifier(id))
+            .ok_or(FAILED)?;
         let name = entry["path"]
             .as_str()
             .and_then(|p| p.strip_prefix("./providers/"))
-            .filter(|n| n.starts_with("nmd-") && n.ends_with(".json") && !n.contains('/'))
+            .filter(|name| {
+                name.strip_suffix(".json")
+                    .and_then(|stem| stem.rsplit_once('-'))
+                    .is_some_and(|(source, suffix)| {
+                        source == id
+                            && suffix.len() == 20
+                            && suffix
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+            })
             .ok_or(FAILED)?;
         let data = read(name)?;
         for node in data["proxies"].as_array().ok_or(FAILED)? {
@@ -280,30 +291,97 @@ fn deployed_target(
     Ok(tailnet.then_some((ip, port).into()))
 }
 
-#[test]
-fn deployed_probe_follows_active_node_and_rejects_ambiguous_or_escaping_paths() {
-    let mut config = json!({"proxy-providers":{"a":{"path":"./providers/nmd-a.json"}}});
-    let read = |_: &str| {
-        Ok(json!({"proxies":[
-            {"name":"other","server":"192.0.2.1","port":80},
-            {"name":"live","server":"100.64.1.2","port":1080}
-        ]}))
-    };
-    assert_eq!(
-        deployed_target(&config, "live", read).unwrap(),
-        Some("100.64.1.2:1080".parse().unwrap())
-    );
-    assert_eq!(deployed_target(&config, "other", read).unwrap(), None);
-    assert!(deployed_target(&config, "missing", read).is_err());
-    config["proxy-providers"]["b"] = config["proxy-providers"]["a"].clone();
-    assert!(deployed_target(&config, "live", read).is_err());
-    config["proxy-providers"] = json!({"a":{"path":"./providers/nmd-a/../secret.json"}});
-    assert!(deployed_target(&config, "live", |_| panic!()).is_err());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deployed_probe_reads_rendered_multi_source_providers() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(stage.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dest = stage.path().join("config.yaml");
+        std::fs::write(
+            root.path().join("config.yaml"),
+            "rules: [\"MATCH,DIRECT\"]\n",
+        )
+        .unwrap();
+        let v4 = "nmd-tail-a-11111111111111111111";
+        let v6 = "nmd-tail-b-22222222222222222222";
+        let other = "nmd-tail-b-33333333333333333333";
+        let data = json!({
+            "controller": {"url": "http://127.0.0.1:9090", "secret": "x".repeat(32)},
+            "sources": {"tail-a": {}, "tail-b": {}},
+            "selected": v6,
+            "cache": {
+                "tail-a": {"nodes": [{"name": v4, "server": "100.64.1.2", "port": 1080}]},
+                "tail-b": {"nodes": [
+                    {"name": v6, "server": "fd7a:115c:a1e0::2", "port": 2080},
+                    {"name": other, "server": "192.0.2.1", "port": 80}
+                ]}
+            }
+        });
+        render(root.path(), &data, &dest).unwrap();
+        let config = serde_json::from_slice(&std::fs::read(dest).unwrap()).unwrap();
+        let providers = stage.path().join("providers");
+        let read = |name: &str| {
+            let bytes = super::super::registry::input_file(&providers.join(name), true)?;
+            serde_json::from_slice(&bytes).map_err(|_| FAILED)
+        };
+        assert_eq!(
+            deployed_target(&config, v4, read).unwrap(),
+            Some("100.64.1.2:1080".parse().unwrap())
+        );
+        assert_eq!(
+            deployed_target(&config, v6, read).unwrap(),
+            Some("[fd7a:115c:a1e0::2]:2080".parse().unwrap())
+        );
+        assert_eq!(deployed_target(&config, other, read).unwrap(), None);
+        assert!(deployed_target(&config, "missing", read).is_err());
+
+        // A duplicate active node across providers is ambiguous even with valid paths.
+        let b = config["proxy-providers"]["nmd-tail-b"]["path"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("./providers/")
+            .unwrap();
+        let mut payload = read(b).unwrap();
+        payload["proxies"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": v4, "server": "100.64.1.3", "port": 1080}));
+        write_private(
+            &providers.join(b),
+            encode(&payload, None).unwrap().as_bytes(),
+        )
+        .unwrap();
+        assert!(deployed_target(&config, v4, read).is_err());
+
+        // A well-formed provider path still cannot follow a file symlink.
+        let outside = root.path().join("outside.json");
+        write_private(&outside, encode(&payload, None).unwrap().as_bytes()).unwrap();
+        std::fs::remove_file(providers.join(b)).unwrap();
+        std::os::unix::fs::symlink(outside, providers.join(b)).unwrap();
+        assert!(deployed_target(&config, v6, read).is_err());
+    }
+
+    #[test]
+    fn deployed_probe_rejects_non_renderer_paths_before_reading() {
+        for path in [
+            "/etc/mihomo/providers/tail-a-0123456789abcdef0123.json",
+            "./providers/../tail-a-0123456789abcdef0123.json",
+            "./providers/nested/tail-a-0123456789abcdef0123.json",
+            "./providers/tail-a\\outside-0123456789abcdef0123.json",
+            "./providers/nmd-tail-a-0123456789abcdef0123.json",
+            "./providers/tail-b-0123456789abcdef0123.json",
+            "./providers/tail-a-0123456789abcdef012G.json",
+            "./providers/tail-a-0123456789abcdef012.json",
+        ] {
+            let config = json!({"proxy-providers":{"nmd-tail-a":{"type":"file","path":path}}});
+            assert!(deployed_target(&config, "live", |_| panic!("read {path}")).is_err());
+        }
+    }
+
     #[test]
     fn selection_changes_take_precedence_and_only_configured_identity_is_verified() {
         let node = "nmd-a-11111111111111111111";
