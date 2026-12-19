@@ -335,6 +335,12 @@ pub(super) fn mark_active(
 
 const REARM: &str = "next_boot_rearm";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RearmCause {
+    TailscaleFailure,
+    ManualStop,
+}
+
 // An override belongs to one completed, pinned generation. A subsequent
 // stage_start replaces this document, so it cannot inherit the grant.
 fn rearm_record(
@@ -343,24 +349,37 @@ fn rearm_record(
     supervisor: &Supervisor,
     boot: i64,
     session: &str,
+    cause: RearmCause,
 ) -> Result<Json, &'static str> {
-    if supervisor.phase != PHASE_ROLLED_BACK
-        || supervisor.result.as_deref() != Some("critical_failures")
-        || !matches!(
-            supervisor.health_failure.as_deref(),
-            Some(
-                "tailscale_stopped"
-                    | "tailscale_not_ready"
-                    | "tailscale_status_unavailable"
-                    | "tailnet_interface_unavailable"
-            )
-        )
+    let matches_cause = match cause {
+        RearmCause::TailscaleFailure => {
+            supervisor.result.as_deref() == Some("critical_failures")
+                && matches!(
+                    supervisor.health_failure.as_deref(),
+                    Some(
+                        "tailscale_stopped"
+                            | "tailscale_not_ready"
+                            | "tailscale_status_unavailable"
+                            | "tailnet_interface_unavailable"
+                    )
+                )
+        }
+        RearmCause::ManualStop => {
+            supervisor.result.as_deref() == Some("manual_stop")
+                && object_get(doc, "last_health_failure") == Some(&Json::Null)
+        }
+    };
+    if !matches_cause
+        || supervisor.phase != PHASE_ROLLED_BACK
         || supervisor.last_rollback.as_deref() != Some("rollback_restored")
         || !matches!(object_get(doc, "rollback_checks"), Some(Json::Array(checks)) if checks.is_empty())
         || object_get(doc, "mutation_eligible") != Some(&Json::Bool(true))
         || object_get(doc, "rollback_deadline_unix") != Some(&Json::Null)
     {
-        return Err("boot_rearm_requires_restored_failure");
+        return Err(match cause {
+            RearmCause::TailscaleFailure => "boot_rearm_requires_restored_failure",
+            RearmCause::ManualStop => "boot_rearm_requires_restored_manual_stop",
+        });
     }
     if boot <= 0
         || object_get(doc, "boot_id") != Some(&Json::Int(boot))
@@ -381,12 +400,19 @@ fn rearm_record(
     if !super::preflight_snapshot::has_rearm_evidence(&snapshot) {
         return Err("boot_rearm_snapshot_untrusted");
     }
-    Ok(Json::object([
-        ("boot_id", Json::Int(boot)),
-        ("boot_session", Json::String(session.into())),
-        ("snapshot_name", Json::String(name.into())),
-        ("watch_ticket", Json::String(ticket.into())),
-    ]))
+    // Preserve the existing health grant format. An explicit manual-stop
+    // grant cannot be replayed against a different suppression reason.
+    let mut fields = Vec::new();
+    if cause == RearmCause::ManualStop {
+        fields.push(("after_manual_stop".into(), Json::Bool(true)));
+    }
+    fields.extend([
+        ("boot_id".into(), Json::Int(boot)),
+        ("boot_session".into(), Json::String(session.into())),
+        ("snapshot_name".into(), Json::String(name.into())),
+        ("watch_ticket".into(), Json::String(ticket.into())),
+    ]);
+    Ok(Json::Object(fields))
 }
 
 fn valid_rearm(state: &Path, doc: &Json, sup: &Supervisor) -> bool {
@@ -399,25 +425,31 @@ fn valid_rearm(state: &Path, doc: &Json, sup: &Supervisor) -> bool {
     let Some(uuid) = object_get(record, "boot_session").and_then(Json::as_str) else {
         return false;
     };
-    rearm_record(state, doc, sup, *boot, uuid).is_ok_and(|expected| sort_keys(record) == expected)
+    let cause = match object_get(record, "after_manual_stop") {
+        None => RearmCause::TailscaleFailure,
+        Some(Json::Bool(true)) => RearmCause::ManualStop,
+        _ => return false,
+    };
+    rearm_record(state, doc, sup, *boot, uuid, cause)
+        .is_ok_and(|expected| sort_keys(record) == expected)
 }
 
 pub(super) fn set_rearm(
     state: &Path,
     owner: u32,
     current: &mut Supervisor,
-    request: Option<(i64, &str)>,
+    request: Option<(i64, &str, RearmCause)>,
 ) -> Result<(), &'static str> {
     let _lock = lock_session(state, owner)?.ok_or("daemon_session_missing")?;
     let (mut doc, saved) = read_session(state, owner)?.ok_or("daemon_session_missing")?;
     if recoverable(&saved.phase) || saved.phase != current.phase {
         return Err("rollback_pending");
     }
-    let record = if let Some((boot, session)) = request {
+    let record = if let Some((boot, session, cause)) = request {
         if saved != *current {
             return Err("daemon_session_conflict");
         }
-        Some(rearm_record(state, &doc, &saved, boot, session)?)
+        Some(rearm_record(state, &doc, &saved, boot, session, cause)?)
     } else {
         None
     };
@@ -1064,7 +1096,13 @@ mod tests {
             Ok("not_active".into())
         );
         let before = saved.clone();
-        set_rearm(&state.0, uid, &mut saved, Some((42, CURRENT))).unwrap();
+        set_rearm(
+            &state.0,
+            uid,
+            &mut saved,
+            Some((42, CURRENT, RearmCause::TailscaleFailure)),
+        )
+        .unwrap();
         assert!(saved.boot_rearm_pending);
         assert_eq!(claim(42, CURRENT), Ok(false));
         assert_eq!(claim(43, CURRENT), Ok(false)); // clock change, same kernel session
@@ -1072,6 +1110,96 @@ mod tests {
         assert_eq!(claim(44, NEXT), Ok(false));
         assert_eq!(claim(45, "cccccccc-cccc-4ccc-8ccc-cccccccccccc"), Ok(false));
         assert_eq!(current(&state.0, uid).unwrap(), before);
+    }
+
+    #[test]
+    fn manual_stop_requires_explicit_single_use_rearm_and_a_clean_generation() {
+        let uid = unsafe { libc::geteuid() };
+        for case in [
+            "valid",
+            "wrong_cause",
+            "missing_health",
+            "pin_changed",
+            "incomplete",
+            "stale_failure",
+            "changed_result",
+        ] {
+            let state = restored_failure();
+            let manual = Some((41, CURRENT, RearmCause::ManualStop));
+            let mut guard = current(&state.0, uid).unwrap();
+            assert!(set_rearm(&state.0, uid, &mut guard, manual).is_err());
+            let (mut doc, _) = read_session(&state.0, uid).unwrap().unwrap();
+            let Json::Object(ref mut pairs) = doc else {
+                unreachable!()
+            };
+            upsert(pairs, "result", Json::String("manual_stop".into()));
+            upsert(pairs, "last_health_failure", Json::Null);
+            match case {
+                "wrong_cause" => upsert(pairs, "result", Json::String("rollback_after".into())),
+                "missing_health" => pairs.retain(|(k, _)| k != "last_health_failure"),
+                "pin_changed" => write_fixture(state.0.join("rollback-pin.json"), "{}").unwrap(),
+                "incomplete" => upsert(
+                    pairs,
+                    "rollback_checks",
+                    Json::Array(vec![Json::String("dns".into())]),
+                ),
+                "stale_failure" => upsert(
+                    pairs,
+                    "last_health_failure",
+                    Json::String("tailscale_stopped".into()),
+                ),
+                _ => {}
+            }
+            write_fixture(state.file(), dumps(&doc, None).unwrap()).unwrap();
+            let mut guard = current(&state.0, uid).unwrap();
+            assert!(set_rearm(
+                &state.0,
+                uid,
+                &mut guard,
+                Some((41, CURRENT, RearmCause::TailscaleFailure))
+            )
+            .is_err());
+            if !matches!(case, "valid" | "changed_result") {
+                assert!(
+                    set_rearm(&state.0, uid, &mut guard, manual).is_err(),
+                    "{case}"
+                );
+                assert_eq!(read_session(&state.0, uid).unwrap().unwrap().0, doc);
+                continue;
+            }
+            let original = guard.clone();
+            set_rearm(&state.0, uid, &mut guard, manual).unwrap();
+            assert_eq!(
+                claim_boot(&state.0, uid, Some(41), true, Some(CURRENT)),
+                Ok(false)
+            );
+            assert!(current(&state.0, uid).unwrap().boot_rearm_pending);
+            if case == "changed_result" {
+                let (mut doc, _) = read_session(&state.0, uid).unwrap().unwrap();
+                let Json::Object(ref mut pairs) = doc else {
+                    unreachable!()
+                };
+                upsert(pairs, "result", Json::String("critical_failures".into()));
+                upsert(
+                    pairs,
+                    "last_health_failure",
+                    Json::String("tailscale_stopped".into()),
+                );
+                write_fixture(state.file(), dumps(&doc, None).unwrap()).unwrap();
+            }
+            assert_eq!(
+                claim_boot(&state.0, uid, Some(42), true, Some(NEXT)),
+                Ok(case == "valid")
+            );
+            assert_eq!(
+                claim_boot(&state.0, uid, Some(42), true, Some(NEXT)),
+                Ok(false)
+            );
+            assert!(!current(&state.0, uid).unwrap().boot_rearm_pending);
+            if case == "valid" {
+                assert_eq!(current(&state.0, uid).unwrap(), original);
+            }
+        }
     }
 
     #[test]
@@ -1108,7 +1236,13 @@ mod tests {
             write_fixture(state.file(), dumps(&doc, None).unwrap()).unwrap();
             let mut guard = current(&state.0, uid).unwrap();
             assert!(
-                set_rearm(&state.0, uid, &mut guard, Some((41, CURRENT))).is_err(),
+                set_rearm(
+                    &state.0,
+                    uid,
+                    &mut guard,
+                    Some((41, CURRENT, RearmCause::TailscaleFailure))
+                )
+                .is_err(),
                 "{key}"
             );
             assert_eq!(read_session(&state.0, uid).unwrap().unwrap().0, doc);
@@ -1133,7 +1267,13 @@ mod tests {
         ] {
             let state = restored_failure();
             let mut guard = current(&state.0, uid).unwrap();
-            set_rearm(&state.0, uid, &mut guard, Some((41, CURRENT))).unwrap();
+            set_rearm(
+                &state.0,
+                uid,
+                &mut guard,
+                Some((41, CURRENT, RearmCause::TailscaleFailure)),
+            )
+            .unwrap();
             assert!(current(&state.0, uid).unwrap().boot_rearm_pending);
             match case {
                 "cancel" => set_rearm(&state.0, uid, &mut guard, None).unwrap(),
@@ -1181,7 +1321,13 @@ mod tests {
             ) {
                 let mut guard = current(&state.0, uid).unwrap();
                 assert!(
-                    set_rearm(&state.0, uid, &mut guard, Some((41, CURRENT))).is_err(),
+                    set_rearm(
+                        &state.0,
+                        uid,
+                        &mut guard,
+                        Some((41, CURRENT, RearmCause::TailscaleFailure))
+                    )
+                    .is_err(),
                     "{case}"
                 );
             }

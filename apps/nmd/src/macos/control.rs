@@ -51,6 +51,7 @@ fn rearm_command(args: &[OsString]) -> Result<&'static str> {
     match args {
         [] => Ok("boot.rearm"),
         [flag] if flag == "--cancel" => Ok("boot.cancel_rearm"),
+        [flag] if flag == "--after-manual-stop" => Ok("boot.rearm_after_manual_stop"),
         _ => Err("invalid_arguments"),
     }
 }
@@ -254,11 +255,12 @@ pub(super) fn run(root: &Path, action: &str, args: &[OsString]) -> i32 {
             Err(e) => return error(e),
         }
         let mut request = vec!["macos".as_ref(), "daemon".as_ref(), action.as_ref()];
-        if cmd == "boot.cancel_rearm" {
-            request.push("--cancel".as_ref());
-        } else if let Some(code) = setup::mutation_gate(root, action) {
-            return code;
+        if cmd != "boot.cancel_rearm" {
+            if let Some(code) = setup::mutation_gate(root, action) {
+                return code;
+            }
         }
+        request.extend(args.iter().map(OsString::as_os_str));
         return installed::elevate(&request);
     }
     let seconds = if action == "takeover-start" {

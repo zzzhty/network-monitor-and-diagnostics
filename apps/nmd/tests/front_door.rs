@@ -346,6 +346,22 @@ fn macos_preparation_rejects_invalid_inputs_without_an_interpreter_or_side_effec
             1,
             "daemon_invalid_receipt",
         ),
+        (
+            &["macos", "daemon", "rearm-on-boot", "--after-manual-stop"],
+            1,
+            "daemon_invalid_receipt",
+        ),
+        (
+            &[
+                "macos",
+                "daemon",
+                "rearm-on-boot",
+                "--after-manual-stop",
+                "--cancel",
+            ],
+            2,
+            "usage:",
+        ),
         (&["macos", "daemon", "stop", "--force"], 2, "usage:"),
         (&["macos", "daemon", "install", "--force"], 2, "usage:"),
         (&["macos", "daemon", "uninstall", "--force"], 2, "usage:"),

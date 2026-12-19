@@ -150,13 +150,18 @@ fn existing_live_owner(state: &Path) -> Result<(), &'static str> {
     }
 }
 
+pub(super) enum StartEvent {
+    Staged(Option<i64>),
+    Restoring(&'static str),
+}
+
 pub(super) fn start(
     state: &Path,
     doc: &Json,
     intent: Intent<'_>,
     tailscale: &str,
     host: &mut dyn Host,
-    validate: impl FnOnce(&[String]) -> Result<(i32, String), &'static str>,
+    mut report: impl FnMut(StartEvent),
     restore: impl FnOnce(&str) -> super::rollback::Outcome,
 ) -> Result<Live, &'static str> {
     let takeover = object_get(doc, "takeover").ok_or("invalid_takeover")?;
@@ -186,7 +191,12 @@ pub(super) fn start(
         return Err("rollback_pending");
     }
     let candidate = prepare::preflight(doc, host, tailscale)?;
-    let staged = mihomo::stage(state, doc, candidate.config.clone(), validate)?;
+    let staged = mihomo::stage(
+        state,
+        doc,
+        candidate.config.clone(),
+        super::installed::validate_mihomo,
+    )?;
     // Capture fresh rollback material after validation, not before it.
     let fresh = prepare::preflight(doc, host, tailscale)?;
     if fresh.config != candidate.config {
@@ -215,6 +225,7 @@ pub(super) fn start(
     let name = snapshot_name(now)?;
     session::stage_start(state, ROOT, &ticket, &name, &fresh.snapshot, deadline)?;
 
+    report(StartEvent::Staged(seconds));
     let mut helper = Command::new(plist::INSTALLED_DAEMON);
     helper
         .args(["macos", "daemon", "watch", "--state-dir"])
@@ -279,6 +290,7 @@ pub(super) fn start(
             })
         }
         Err(error) => {
+            report(StartEvent::Restoring(error));
             let _ = session::watch_restore(state, ROOT, &ticket, error, None, restore);
             drop(guard);
             Err(error)

@@ -6,6 +6,7 @@ nmd macos 子命令。这是实验路径，不是默认监控。总览见 nmd he
   daemon init --inputs FILE [--mihomo PATH]
   daemon on-boot [on|off|status]
   daemon rearm-on-boot [--cancel]
+  daemon rearm-on-boot --after-manual-stop
   daemon install|uninstall|start|stop|restart|status|takeover-start [--rollback-after DURATION]|takeover-stop
   accept --inputs FILE --state-dir DIR
   takeover --inputs FILE

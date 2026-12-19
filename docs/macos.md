@@ -345,11 +345,15 @@ nmd macos daemon rearm-on-boot
 nmd macos daemon status
 ```
 
-仅已启用的 Rust 常驻版接受授权。必须已保存 `on_boot=true`，当前无接管、开机等待或待完成的回退，且接管预检通过。上次会话须为 Tailscale 健康故障引起的 `critical_failures`，同时满足 `phase=rolled_back`、`last_rollback_result=rollback_restored` 和 `rollback_checks=[]`。守护还会核对本次启动标识、会话凭证、固定快照及其 Tailscale 偏好和服务 DNS 记录。手动停止、限时到期、Mihomo 退出等其他抑制原因不能用此命令解除。不要删除或手改会话、pin 或快照。
+不带参数的授权只适用于 Tailscale 健康故障导致的 `critical_failures`。如果上次是主动执行 `takeover-stop`，请先确认原网恢复且仍希望下次开机接管。只有 `result=manual_stop` 并且 `last_health_failure=null` 时，才能显式执行 `nmd macos daemon rearm-on-boot --after-manual-stop`。两种授权不能互换。限时到期、Mihomo 退出等其他抑制原因仍然生效。
 
-成功返回 `boot_rearmed`，随后应读到 `daemon.boot_rearm_pending=true`。命令保留故障原因和回退结果，不改开机策略，不切网。同一次开机重载不会启动接管。要撤销，执行 `nmd macos daemon rearm-on-boot --cancel` 并确认该字段为 `false`。撤销无需网络在线。另一次接管写入新会话后，旧授权也会失效。
+仅已启用的 Rust 常驻版接受授权。必须已保存 `on_boot=true`，当前无接管、开机等待或待完成的回退，且接管预检通过。上次会话须同时满足 `phase=rolled_back`、`last_rollback_result=rollback_restored` 和 `rollback_checks=[]`。守护还会核对本次启动标识、会话凭证、固定快照及其 Tailscale 偏好和服务 DNS 记录。不要删除或手改会话、pin 或快照。
+
+成功返回 `boot_rearmed`，随后应读到 `daemon.boot_rearm_pending=true`。命令保留上次停止原因和回退结果，不改开机策略，不切网。同一次开机重载不会启动接管。要撤销，执行 `nmd macos daemon rearm-on-boot --cancel` 并确认该字段为 `false`。撤销无需网络在线。另一次接管写入新会话后，旧授权也会失效。
 
 只有开机时间和内核启动会话 UUID 均变化，守护才可使用这次授权。它在进入等待前就会消耗授权。新一次开机未启用策略、启动身份无法确认或恢复证据不再匹配时，守护拒绝接管。等待超时、取消或同次开机再次启动守护都不会重试。15 分钟内仍须满足登录、Tailscale 在线、代理 TCP 和连续三次就绪要求。进入 `active` 前仍要通过真实 IPv4 HTTPS 检查。开机接管没有 5 分钟试运行倒计时，如需停止用 `nmd macos daemon takeover-stop` 并核对原网。
+
+启动和回退期间可以随时查询 `nmd macos daemon status`。预检期间仍显示最近确认的会话，启动记录落盘后才显示 `starting`。此时 `takeover_active=false`，即使 Mihomo 已启动，也要等所有就绪检查通过后才能视为接管成功。启动中请求停止会等待守护处理，原网恢复以回退结果和网络复查为准。
 
 ### 6. 记录版本
 
