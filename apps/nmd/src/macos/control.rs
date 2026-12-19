@@ -47,15 +47,28 @@ fn timer(args: &[OsString]) -> Result<Option<i64>> {
     }
 }
 
-pub(super) fn privileged_start(args: &[OsString]) -> i32 {
+fn rearm_command(args: &[OsString]) -> Result<&'static str> {
+    match args {
+        [] => Ok("boot.rearm"),
+        [flag] if flag == "--cancel" => Ok("boot.cancel_rearm"),
+        _ => Err("invalid_arguments"),
+    }
+}
+
+pub(super) fn privileged_request(action: &str, args: &[OsString]) -> i32 {
     if crate::output::current_euid() != Some(0) {
         return error("not_authorized");
     }
-    let seconds = match timer(args) {
-        Ok(s) => s,
+    let request = match action {
+        "takeover-start" => timer(args).map(|seconds| ("takeover.start", seconds)),
+        "rearm-on-boot" => rearm_command(args).map(|cmd| (cmd, None)),
+        _ => Err("invalid_arguments"),
+    };
+    let (cmd, seconds) = match request {
+        Ok(request) => request,
         Err(e) => return error(e),
     };
-    let mut fields = vec![("cmd".to_owned(), Json::String("takeover.start".into()))];
+    let mut fields = vec![("cmd".to_owned(), Json::String(cmd.into()))];
     if let Some(seconds) = seconds {
         fields.push(("rollback_after_seconds".into(), Json::Int(seconds)));
     }
@@ -174,6 +187,23 @@ fn service(start: bool) -> Result<Value> {
 }
 
 pub(super) fn run(root: &Path, action: &str, args: &[OsString]) -> i32 {
+    if action == "rearm-on-boot" {
+        let Ok(cmd) = rearm_command(args) else {
+            return cli::usage();
+        };
+        match cli::receipt(root) {
+            Ok(Some(_)) => {}
+            Ok(None) => return error("daemon_not_installed"),
+            Err(e) => return error(e),
+        }
+        let mut request = vec!["macos".as_ref(), "daemon".as_ref(), action.as_ref()];
+        if cmd == "boot.cancel_rearm" {
+            request.push("--cancel".as_ref());
+        } else if let Some(code) = setup::mutation_gate(root, action) {
+            return code;
+        }
+        return installed::elevate(&request);
+    }
     let seconds = if action == "takeover-start" {
         match timer(args) {
             Ok(v) => v,

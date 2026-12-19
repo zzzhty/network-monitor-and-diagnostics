@@ -162,8 +162,10 @@ fn run_installed(exe: &Path, args: &[OsString]) -> i32 {
     }
     #[cfg(target_os = "macos")]
     if let [platform, daemon, action, rest @ ..] = args {
-        if platform == "macos" && daemon == "daemon" && action == "takeover-start" {
-            return super::control::privileged_start(rest);
+        if platform == "macos" && daemon == "daemon" {
+            if let Some(name @ ("takeover-start" | "rearm-on-boot")) = action.to_str() {
+                return super::control::privileged_request(name, rest);
+            }
         }
     }
     match parse_command(args) {
@@ -364,12 +366,12 @@ fn supervise(config: &Path, state: &Path, home: &Path) -> i32 {
         restore_session(state, snapshot, true)
     });
     match recovery {
-        Ok(supervisor) => serve_socket(config, state, &Mutex::new(supervisor)),
+        Ok(supervisor) => serve_socket(config, state, supervisor),
         Err(error) => error_line(error),
     }
 }
 
-fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> i32 {
+fn serve_socket(config: &Path, state: &Path, mut supervisor: Supervisor) -> i32 {
     let path = Path::new(SOCKET_PATH);
     if let Ok(meta) = fs::symlink_metadata(path) {
         let kind = meta.file_type();
@@ -397,17 +399,27 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
     }
     let on_boot = read_on_boot(config);
     let mut live: Option<Live> = None;
-    let claimed = super::live::enabled()
+    let resident_session = super::live::resident_enabled()
+        .then(super::power::boot_session)
+        .flatten();
+    let claimed = (super::live::enabled() || supervisor.boot_rearm_pending)
         && super::session::claim_boot(
             state,
             0,
             super::power::boot_id(),
             on_boot && super::live::boot_enabled(),
+            resident_session.as_deref(),
         )
         .unwrap_or_else(|code| {
             let _ = error_line(code);
             false
         });
+    if supervisor.boot_rearm_pending {
+        // claim_boot consumes the grant before a new boot can begin waiting.
+        supervisor.boot_rearm_pending =
+            super::session::current(state, 0).is_ok_and(|saved| saved.boot_rearm_pending);
+    }
+    let supervisor = &Mutex::new(supervisor);
     let mut boot = Boot::new(on_boot, claimed, Instant::now());
     let boot_peer = if boot.waiting() {
         match super::prepare::load_config(config)
@@ -472,7 +484,13 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
                     &mut boot,
                     live.as_ref().map_or_else(LiveStatus::default, Live::status),
                     |guard, boot| stop_with_status(&listener, boot, guard, state),
-                    |guard| start_request(config, state, message, guard, &mut live),
+                    |guard, action| match action {
+                        AdminRequest::Takeover => {
+                            start_request(config, state, message, guard, &mut live)
+                        }
+                        AdminRequest::Rearm(_) if live.is_some() => Err("takeover_busy"),
+                        AdminRequest::Rearm(allow) => rearm_request(config, state, guard, allow),
+                    },
                 )
             }),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -601,7 +619,7 @@ fn ipc_command(message: &Json) -> Option<&str> {
     let extra_ok = match message.as_object() {
         Some(pairs) => {
             let keys: Vec<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
-            keys.iter().all(|key| *key == "cmd")
+            keys == ["cmd"]
                 || (cmd == "takeover.start"
                     && keys.len() == 2
                     && keys.contains(&"cmd")
@@ -655,8 +673,15 @@ fn during_restore<T>(
                         answer(stream, Duration::from_millis(200), |message, uid| {
                             let reason = match ipc_command(message) {
                                 Some("status") => return status.clone(),
-                                Some("takeover.start") if uid != 0 => "not_authorized",
-                                Some("takeover.start" | "takeover.stop") => "rollback_pending",
+                                Some("takeover.start" | "boot.rearm" | "boot.cancel_rearm")
+                                    if uid != 0 =>
+                                {
+                                    "not_authorized"
+                                }
+                                Some(
+                                    "takeover.start" | "takeover.stop" | "boot.rearm"
+                                    | "boot.cancel_rearm",
+                                ) => "rollback_pending",
                                 _ => "invalid_command",
                             };
                             Json::object([("error", Json::String(reason.into()))])
@@ -682,6 +707,51 @@ fn during_restore<T>(
     })
 }
 
+enum AdminRequest {
+    Takeover,
+    Rearm(bool),
+}
+
+fn rearm_request(
+    config: &Path,
+    state: &Path,
+    guard: &mut Supervisor,
+    allow: bool,
+) -> Result<&'static str, &'static str> {
+    if !super::live::resident_enabled() {
+        return Err("resident_required");
+    }
+    if !allow {
+        super::session::set_rearm(state, 0, guard, None)?;
+        return Ok("boot_rearm_cancelled");
+    }
+
+    // This daemon may have started with the policy off during installation.
+    // Validate the saved policy and current network without staging a takeover.
+    let doc = super::prepare::load_config(config)?;
+    let takeover = super::prepare::takeover_config(&doc)?;
+    if object_get(takeover, "on_boot") != Some(&Json::Bool(true)) {
+        return Err("on_boot_disabled");
+    }
+    if object_get(takeover, "state_dir")
+        .and_then(Json::as_str)
+        .is_some_and(|dir| Path::new(dir) != state)
+    {
+        return Err("daemon_state_path_changed");
+    }
+    let mut host = ShellHost::new();
+    let tailscale = first_tailscale();
+    super::boot::probe(&mut host, &tailscale)?;
+    super::prepare::preflight(&doc, &mut host, &tailscale)?;
+    if super::prepare::load_config(config)? != doc {
+        return Err("config_changed");
+    }
+    let boot = super::power::boot_id().ok_or("boot_identity_unavailable")?;
+    let session = super::power::boot_session().ok_or("boot_identity_unavailable")?;
+    super::session::set_rearm(state, 0, guard, Some((boot, &session)))?;
+    Ok("boot_rearmed")
+}
+
 fn dispatch_ipc(
     message: &Json,
     uid: i32,
@@ -689,7 +759,7 @@ fn dispatch_ipc(
     boot: &mut Boot,
     live_status: LiveStatus,
     stop: impl FnOnce(&mut Supervisor, &Boot) -> Json,
-    prepare: impl FnOnce(&mut Supervisor) -> Result<&'static str, &'static str>,
+    admin: impl FnOnce(&mut Supervisor, AdminRequest) -> Result<&'static str, &'static str>,
 ) -> Json {
     let Some(cmd) = ipc_command(message) else {
         return Json::object([("error", Json::String("invalid_command".into()))]);
@@ -697,24 +767,34 @@ fn dispatch_ipc(
     let Ok(mut guard) = supervisor.lock() else {
         return Json::object([("error", Json::String("internal_error".into()))]);
     };
+    let privileged = |guard: &mut Supervisor, action| match admin(guard, action) {
+        Ok(result) => Json::object([("result", Json::String(result.into()))]),
+        Err(code) => Json::object([("error", Json::String(code.into()))]),
+    };
     match cmd {
         "status" => status_json(&guard, boot, &live_status),
         "takeover.stop" => {
             boot.cancel();
             stop(&mut guard, boot)
         }
-        "takeover.start" if uid != 0 => {
+        "takeover.start" | "boot.rearm" | "boot.cancel_rearm" if uid != 0 => {
             Json::object([("error", Json::String("not_authorized".into()))])
+        }
+        "boot.rearm" | "boot.cancel_rearm" => {
+            if boot.waiting() {
+                return Json::object([("error", Json::String("boot_pending".into()))]);
+            }
+            if super::phase::recoverable(&guard.phase) {
+                return Json::object([("error", Json::String("rollback_pending".into()))]);
+            }
+            privileged(&mut guard, AdminRequest::Rearm(cmd == "boot.rearm"))
         }
         "takeover.start" => {
             // A deliberate operator start supersedes pending automatic work.
             boot.cancel();
             let mut mutated = false;
             match guard.start(&mut || mutated = true) {
-                Err("prepare_unavailable") => match prepare(&mut guard) {
-                    Ok(result) => Json::object([("result", Json::String(result.into()))]),
-                    Err(code) => Json::object([("error", Json::String(code.into()))]),
-                },
+                Err("prepare_unavailable") => privileged(&mut guard, AdminRequest::Takeover),
                 Err(code) => Json::object([("error", Json::String(code.into()))]),
                 Ok(result) => {
                     let _ = mutated;
@@ -813,6 +893,10 @@ fn status_json(supervisor: &Supervisor, boot: &Boot, live: &LiveStatus) -> Json 
             Json::Bool(super::live::resident_enabled()),
         ),
         ("boot_waiting", Json::Bool(boot.waiting())),
+        (
+            "boot_rearm_pending",
+            Json::Bool(supervisor.boot_rearm_pending),
+        ),
         ("boot_connect", Json::String(boot.connect_status().into())),
         (
             "boot_connect_method",
@@ -1772,7 +1856,7 @@ mod tests {
                 &mut Boot::new(false, false, Instant::now()),
                 LiveStatus::default(),
                 |_, _| panic!("unexpected stop"),
-                |_| panic!("start gate bypassed"),
+                |_, _| panic!("start gate bypassed"),
             );
             assert_eq!(
                 object_get(&reply, "error").and_then(Json::as_str),
@@ -1790,7 +1874,7 @@ mod tests {
                 &mut Boot::new(false, false, Instant::now()),
                 LiveStatus::default(),
                 |_, _| panic!("unexpected stop"),
-                |_| result,
+                |_, _| result,
             );
             assert_eq!(
                 object_get(&reply, "error").and_then(Json::as_str),
@@ -1881,6 +1965,8 @@ mod tests {
             };
             for (cmd, error) in [
                 ("takeover.start", denied),
+                ("boot.rearm", denied),
+                ("boot.cancel_rearm", denied),
                 ("takeover.stop", "rollback_pending"),
                 ("unknown", "invalid_command"),
             ] {
@@ -1921,6 +2007,36 @@ mod tests {
     }
 
     #[test]
+    fn boot_rearm_needs_a_root_peer_and_never_interrupts_a_boot_or_rollback() {
+        use super::super::phase::{PHASE_NEEDS_ROLLBACK, PHASE_ROLLED_BACK};
+        for cmd in ["boot.rearm", "boot.cancel_rearm"] {
+            for (uid, phase, waiting, error) in [
+                (501, PHASE_ROLLED_BACK, false, "not_authorized"),
+                (0, PHASE_NEEDS_ROLLBACK, false, "rollback_pending"),
+                (0, PHASE_ROLLED_BACK, true, "boot_pending"),
+            ] {
+                let mut boot = Boot::new(true, waiting, Instant::now());
+                let request = Json::object([("cmd", Json::String(cmd.into()))]);
+                let supervisor = Mutex::new(Supervisor::new(phase));
+                let response = dispatch_ipc(
+                    &request,
+                    uid,
+                    &supervisor,
+                    &mut boot,
+                    LiveStatus::default(),
+                    |_, _| panic!("unexpected stop"),
+                    |_, _| panic!("unauthorized mutation"),
+                );
+                assert_eq!(
+                    object_get(&response, "error").and_then(Json::as_str),
+                    Some(error)
+                );
+                assert_eq!(boot.waiting(), waiting);
+            }
+        }
+    }
+
+    #[test]
     fn boot_wait_allows_status_and_stop_without_giving_an_unprivileged_start_control() {
         let direct = Mutex::new(Supervisor::new(super::super::phase::PHASE_DIRECT));
         let mut boot = Boot::new(true, true, Instant::now());
@@ -1932,7 +2048,7 @@ mod tests {
                 &mut boot,
                 LiveStatus::default(),
                 |guard, _| stop_json(guard, Path::new("/not-a-real-state-dir")),
-                |_| panic!("no takeover during IPC test"),
+                |_, _| panic!("no takeover during IPC test"),
             )
         };
         let denied = request("takeover.start");

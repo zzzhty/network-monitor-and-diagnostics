@@ -50,6 +50,9 @@ NMD macOS：默认只做监控和诊断，不接管流量
                                        才可能马上接管。
                                        on-boot、init、onboard 成功 JSON 里的 loaded_daemon: false
                                        表示这条命令没有去加载守护，不表示守护处于未加载
+  macos daemon rearm-on-boot [--cancel]
+                                       Tailscale 健康故障恢复后，授权下一次开机尝试接管。
+                                       需要管理员认证。--cancel 撤销本次授权。命令不切网。
   macos daemon install|uninstall|start|stop|restart|status|takeover-start [--rollback-after DURATION]|takeover-stop
                                        root supervisor 与用户 daemon。这些动作不改 on_boot。
                                        takeover-start --rollback-after 5m 只给这一次接管定时，

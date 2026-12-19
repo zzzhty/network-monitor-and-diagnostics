@@ -22,6 +22,7 @@ pub struct Supervisor {
     pub last_rollback: Option<String>,
     pub health_failure: Option<String>,
     pub rollback_checks: Vec<String>,
+    pub boot_rearm_pending: bool,
 }
 
 impl Supervisor {
@@ -32,6 +33,7 @@ impl Supervisor {
             last_rollback: None,
             health_failure: None,
             rollback_checks: Vec::new(),
+            boot_rearm_pending: false,
         }
     }
 

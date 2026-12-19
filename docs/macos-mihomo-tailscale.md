@@ -306,7 +306,7 @@ LaunchAgent）监督采集线程（配置变更即重载）并常驻面板（复
 `rollback_restored`（native DNS 仍有 198.18、快照里没有可读 prefs、现场 prefs 读不到、exit node 无法
 安全写回、某一块网卡 DNS 失败、全局 nameserver 与快照不一致或读不到、清缓存失败等）时阶段留在 `needs_rollback`。管理器稍后重试
 这一次恢复，**不会**因此再开一轮接管，`takeover.start` 在此期间返回
-`rollback_pending`。恢复完成后也不自动再接管。原先的 `critical_failures` 等开机抑制结果在这次恢复里保留，不会被改写成 `recovered_leftovers`，因此 `on_boot` 不会在恢复刚完成时再开一轮接管。策略清单见
+`rollback_pending`。恢复完成后也不自动再接管。原先的 `critical_failures` 等开机抑制结果在这次恢复里保留，不会被改写成 `recovered_leftovers`，因此 `on_boot` 不会在恢复刚完成时再开一轮接管。Rust 常驻版仅允许管理员在 Tailscale 健康故障恢复并通过预检后，用 `nmd macos daemon rearm-on-boot` [授权下一次开机尝试接管](macos.md#健康故障后授权下次开机)。策略清单见
 `macos_coexist.DAEMON_POLICY`；单次路径的 `ROLLBACK_POLICY` 不变，两者互斥靠
 既有 preflight 双向失败关闭。`takeover-start --rollback-after 5m` 是这一次试运行的安全定时，到期走同一回退，结果记为 `rollback_after` 而不是 `manual_stop`。时长写进会话文件的 `rollback_deadline_unix`，状态里能看到剩余秒数。它不写入 `daemon.json`，不把 `on_boot` 改成 true，省略时以后的接管仍然无绝对截止。管理器重启仍按残留立即回退，不把接管续上；若保存的截止时间已经到了，这次回退的结果是 `rollback_after`。健康检查含 Tailscale status、配置里的 VPS SOCKS
 TCP 连接，以及 `mihomo_socks_dial`：新的 mihomo 日志里出现指向该 SOCKS 地址的 dial 超时/拒绝，或经 TUN 的海外探测失败，都算一次关键故障。裸 TCP 连到 SOCKS 地址仍保留，但不再是唯一的关键信号；那次连接不绑接口，路由排除会让它绕过 TUN，所以它成功不能证明 mihomo 自己拨得出去。TCP 成功只说明端口接受了握手，不是应用成功，HTTP 200 不在这项检查里。

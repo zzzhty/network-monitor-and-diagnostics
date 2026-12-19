@@ -35,7 +35,7 @@ FIELDS = {
     "last_rollback_result": {"rollback_restored", "rollback_incomplete",
                              "rollback_blocked_dirty_dns"},
 }
-BOOL_FIELDS = ("takeover_active", "boot_waiting")
+BOOL_FIELDS = ("takeover_active", "boot_waiting", "boot_rearm_pending")
 INT_FIELDS = ("boot_connect_attempts", "boot_ready_streak",
               "rollback_after_remaining_seconds")
 STEPS = ("policy_before", "policy_changed", "policy_restored", "connect_before",

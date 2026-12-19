@@ -130,7 +130,8 @@ class ResidentEvidence(unittest.TestCase):
                 "system/" + evidence.LABEL: "pid = 100\nruns = 2\n" + sensitive,
                 "status": json.dumps(dict(on_boot_configured=False, on_boot_at_daemon_start=False,
                     daemon=dict(schema_version=1, label=evidence.LABEL, phase="direct",
-                                takeover_active=False, on_boot=False, secret=sensitive))),
+                                takeover_active=False, boot_rearm_pending=True,
+                                on_boot=False, secret=sensitive, next_boot_rearm={"watch_ticket": sensitive}))),
                 "--build": "NMD_BUILD_REVISION=" + REV + ";",
                 "prefs": json.dumps({"ExitNodeID": sensitive, "ExitNodeIP": "", "ExitNodeAllowLANAccess": True, "CorpDNS": True}),
                 "inet": "Destination Gateway Flags Netif\ndefault 192.0.2.3 UGSc en0\n100.64/10 link#9 UCS utun2",
@@ -146,6 +147,8 @@ class ResidentEvidence(unittest.TestCase):
         self.assertNotIn(sensitive, json.dumps(result))
         self.assertNotIn("192.0.2.3", json.dumps(result))
         self.assertNotIn("mihomo_pid", result["status"])
+        self.assertIs(result["status"]["boot_rearm_pending"], True)
+        self.assertNotIn("next_boot_rearm", result["status"])
         self.assertEqual(result["network"]["backend"], "online")
         self.assertIsNone(result["network"]["https6"])
         self.assertNotIn("/usr/bin/curl", [x[0] for x in calls])
