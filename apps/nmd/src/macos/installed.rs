@@ -434,7 +434,8 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
                 active.tick(state, &mut guard, &first_tailscale(), &mut ShellHost::new())
             {
                 if let Some(active) = live.take() {
-                    let saved = during_restore(&listener, &boot, &guard, || {
+                    let trigger = Some((outcome, active.status()));
+                    let saved = during_restore(&listener, &boot, &guard, trigger, || {
                         active.finish(state, outcome, |pin| restore_session(state, pin, true))
                     });
                     match saved {
@@ -450,7 +451,7 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
             if let Ok(mut guard) = supervisor.lock() {
                 if guard.phase == super::phase::PHASE_NEEDS_ROLLBACK {
                     let now = super::watch::wall().unwrap_or(i64::MAX);
-                    let result = during_restore(&listener, &boot, &guard, || {
+                    let result = during_restore(&listener, &boot, &guard, None, || {
                         super::session::recover(state, now, 0, |pin| {
                             restore_session(state, pin, true)
                         })
@@ -524,7 +525,7 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
     }
     if let Some(active) = live.take() {
         let pending = Supervisor::new(super::phase::PHASE_NEEDS_ROLLBACK);
-        if let Err(code) = during_restore(&listener, &boot, &pending, || {
+        if let Err(code) = during_restore(&listener, &boot, &pending, None, || {
             active.finish(state, "supervisor_stopping", |pin| {
                 restore_session(state, pin, true)
             })
@@ -554,7 +555,9 @@ fn chown_admin(path: &Path) {
 
 fn answer(mut stream: UnixStream, budget: Duration, dispatch: impl FnOnce(&Json, i32) -> Json) {
     let deadline = Instant::now() + budget;
-    if stream.set_write_timeout(Some(budget)).is_err() {
+    // Only accept polls. An accepted socket may inherit nonblocking mode,
+    // so restore bounded blocking reads before waiting for the whole frame.
+    if stream.set_nonblocking(false).is_err() || stream.set_write_timeout(Some(budget)).is_err() {
         return;
     }
     let mut buf = [0u8; 4097];
@@ -619,7 +622,7 @@ fn stop_with_status(
         return stop_json(guard, state);
     }
     let prior = guard.clone();
-    during_restore(listener, boot, &prior, || stop_json(guard, state))
+    during_restore(listener, boot, &prior, None, || stop_json(guard, state))
 }
 
 // Keep recovery on the original thread under the existing session locks.
@@ -629,9 +632,18 @@ fn during_restore<T>(
     listener: &UnixListener,
     boot: &Boot,
     prior: &Supervisor,
+    trigger: Option<(&str, LiveStatus)>,
     restore: impl FnOnce() -> T,
 ) -> T {
     let mut pending = prior.clone();
+    // The first restore has no persisted outcome yet. Expose its cause
+    // without advertising a stale child, timer or successful rollback.
+    if prior.phase != super::phase::PHASE_NEEDS_ROLLBACK {
+        if let Some((outcome, live)) = trigger {
+            pending.result = Some(outcome.to_owned());
+            pending.health_failure = live.health_failure.map(str::to_owned);
+        }
+    }
     pending.phase = super::phase::PHASE_NEEDS_ROLLBACK.to_owned();
     let status = status_json(&pending, boot, &LiveStatus::default());
     std::thread::scope(|scope| {
@@ -1789,6 +1801,30 @@ mod tests {
     }
 
     #[test]
+    fn ipc_waits_for_a_fragmented_request_on_a_nonblocking_socket() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client.write_all(br#"{"cmd":"sta"#).unwrap();
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                client.write_all(b"tus\"}\n").unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).unwrap();
+                reply
+            });
+            answer(server, Duration::from_millis(200), |message, _| {
+                assert_eq!(ipc_command(message), Some("status"));
+                Json::Bool(true)
+            });
+            assert_eq!(peer.join().unwrap(), "true\n");
+        });
+    }
+
+    #[test]
     fn blocked_restore_serves_status_without_admitting_mutations() {
         use super::super::phase::{PHASE_ACTIVE, PHASE_NEEDS_ROLLBACK};
         let dir = tempfile::tempdir().unwrap();
@@ -1808,12 +1844,25 @@ mod tests {
         };
         // Recovery cannot finish until the client gets its response. Holding
         // the real mutex here catches any attempt to consult it in the reader.
-        let result = during_restore(&listener, &boot, &guard, || {
+        let live = LiveStatus {
+            health_failure: Some("tailscale_stopped"),
+            ..LiveStatus::default()
+        };
+        let trigger = Some(("critical_failures", live));
+        let result = during_restore(&listener, &boot, &guard, trigger, || {
             let _slow_client = UnixStream::connect(&path).unwrap();
             let status = request("status");
             assert_eq!(
                 object_get(&status, "phase").and_then(Json::as_str),
                 Some(PHASE_NEEDS_ROLLBACK)
+            );
+            assert_eq!(
+                object_get(&status, "result").and_then(Json::as_str),
+                Some("critical_failures")
+            );
+            assert_eq!(
+                object_get(&status, "last_health_failure").and_then(Json::as_str),
+                Some("tailscale_stopped")
             );
             assert_eq!(
                 object_get(&status, "last_rollback_result"),
