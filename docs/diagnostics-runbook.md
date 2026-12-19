@@ -194,7 +194,7 @@ macOS 的诊断命令包括 `nmd monitor config-check`、`run`、`status`、`nmd
 | 误切出口 | B/N：确认原节点仍可用且已部署，再 select --confirm；回读 active 并按需要 verify |
 | `node_not_deployed_apply_first` | 缓存节点未部署；先核对期望配置，再决定是否显式 apply，不能把 apply 当无条件重试 |
 | `selection_outcome_unknown_read_status_before_retry` | 先 source status 读实际选择，再决定下一动作；不直接连发 PUT |
-| apply 失败或中断 | 保留 pendingApply 和私有现场，按具体错误恢复；`.initial-deploy-pending` 的首次部署续接见 [README](../README.md#网络部署恢复与可选探测) |
+| apply 失败或中断 | 保留 pendingApply 和私有现场，按具体错误恢复；`.initial-deploy-pending` 的首次部署续接见 [Linux 指南](linux.md#网络部署恢复与可选探测) |
 | 错误部署配置 | 核对 root 私有 config.yaml.previous，修正来源期望后再显式校验/apply；备份可能含凭据，不公开 |
 | 代码更新后异常 | 无自动代码回滚；人工 Git 处理前保存改动和明确版本。回退代码不回退已部署网络配置；P02 索引可残留，旧读取器兼容 |
 | 卸载 monitor/desktop | 保留已有代码、配置、历史；只删除所属单元/链接或桌面产物，不撤销网络部署 |

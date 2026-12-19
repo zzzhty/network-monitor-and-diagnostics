@@ -1015,7 +1015,8 @@ _PLATFORM_SPLIT = "具体软件调研中，待定"
 _VERGE_CHECK = "Clash Verge Rev 配置校验（规划）"
 _PLATFORM_ROLE = ("Clash Verge Rev", "monitor", "diagnostics", _PLATFORM_SPLIT)
 _PLATFORM_DOCS = (
-    ("README.md", _PLATFORM_ROLE + ("platforms.md",)),
+    ("README.md", ("Clash Verge Rev", "monitor", "diagnostics",
+                   "long-term desktop client is still under evaluation", "docs/platforms.md")),
     ("docs/macos.md", _PLATFORM_ROLE + ("platforms.md", _VERGE_CHECK, "external-controller")),
     ("docs/windows.md", _PLATFORM_ROLE + ("platforms.md", _VERGE_CHECK, "external-controller")),
     ("docs/platforms.md", _PLATFORM_ROLE + (
