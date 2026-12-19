@@ -359,6 +359,8 @@ nmd apply
 
 `refresh` 同义。它记录当前版本，不改 `on_boot`。还没安装守护时不执行 sudo。已经安装时，若这次重载需要地理数据，先补齐，再做只读预检，通过后才 `nmd macos daemon restart`（先 stop 再 start）。下载或预检失败则不 stop、不 sudo。进行中的接管会被这次 stop 回退。旧 Python 守护或已启用的 Rust 常驻版可按 `on_boot` 在真正的新一次开机开始接管；重启不会替换已安装的二进制。
 
+Rust CLI 在回退检查通过并请求 `bootout` 后，会用 `launchctl print` 等待旧系统作业从 launchd 移除，最多等待 5 秒。作业仍在退出时不能直接 `bootstrap`。超时或状态不明时，`restart` 会报错并停止。先核对 `nmd macos daemon status` 和 `launchctl print system/io.github.zzzhty.nmd-daemon`。确认原网已恢复、旧作业已移除且安装仍有效后，才可用 `nmd macos daemon start` 加载已安装的守护。
+
 Linux 的 `apply` / `refresh` 仍是原来的资源下载和网络部署，不受这些 macOS 子命令影响。
 
 ## 可选：显式本机单次观测
