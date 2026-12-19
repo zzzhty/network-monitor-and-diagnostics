@@ -385,7 +385,10 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
     };
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o660));
     chown_admin(path);
-    let _ = listener.set_nonblocking(true);
+    if listener.set_nonblocking(true).is_err() {
+        let _ = fs::remove_file(path);
+        return error_line("socket_nonblocking_failed");
+    }
     STOP.store(false, Ordering::SeqCst);
     unsafe {
         let handler = on_signal as *const () as usize;
@@ -431,7 +434,10 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
                 active.tick(state, &mut guard, &first_tailscale(), &mut ShellHost::new())
             {
                 if let Some(active) = live.take() {
-                    match active.finish(state, outcome, |pin| restore_session(state, pin, true)) {
+                    let saved = during_restore(&listener, &boot, &guard, || {
+                        active.finish(state, outcome, |pin| restore_session(state, pin, true))
+                    });
+                    match saved {
                         Ok(saved) => *guard = saved,
                         Err(code) => {
                             let _ = error_line(code);
@@ -444,9 +450,12 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
             if let Ok(mut guard) = supervisor.lock() {
                 if guard.phase == super::phase::PHASE_NEEDS_ROLLBACK {
                     let now = super::watch::wall().unwrap_or(i64::MAX);
-                    if let Ok(recovery) = super::session::recover(state, now, 0, |pin| {
-                        restore_session(state, pin, true)
-                    }) {
+                    let result = during_restore(&listener, &boot, &guard, || {
+                        super::session::recover(state, now, 0, |pin| {
+                            restore_session(state, pin, true)
+                        })
+                    });
+                    if let Ok(recovery) = result {
                         *guard = recovery;
                     }
                 }
@@ -454,7 +463,17 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
             retry_at = Instant::now() + Duration::from_secs(20);
         }
         match listener.accept() {
-            Ok((stream, _)) => answer(stream, supervisor, config, state, &mut boot, &mut live),
+            Ok((stream, _)) => answer(stream, Duration::from_secs(3), |message, uid| {
+                dispatch_ipc(
+                    message,
+                    uid,
+                    supervisor,
+                    &mut boot,
+                    live.as_ref().map_or_else(LiveStatus::default, Live::status),
+                    |guard, boot| stop_with_status(&listener, boot, guard, state),
+                    |guard| start_request(config, state, message, guard, &mut live),
+                )
+            }),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -504,8 +523,11 @@ fn serve_socket(config: &Path, state: &Path, supervisor: &Mutex<Supervisor>) -> 
         }
     }
     if let Some(active) = live.take() {
-        if let Err(code) = active.finish(state, "supervisor_stopping", |pin| {
-            restore_session(state, pin, true)
+        let pending = Supervisor::new(super::phase::PHASE_NEEDS_ROLLBACK);
+        if let Err(code) = during_restore(&listener, &boot, &pending, || {
+            active.finish(state, "supervisor_stopping", |pin| {
+                restore_session(state, pin, true)
+            })
         }) {
             let _ = error_line(code);
         }
@@ -530,20 +552,20 @@ fn chown_admin(path: &Path) {
     }
 }
 
-fn answer(
-    mut stream: UnixStream,
-    supervisor: &Mutex<Supervisor>,
-    config: &Path,
-    state: &Path,
-    boot: &mut Boot,
-    live: &mut Option<Live>,
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+fn answer(mut stream: UnixStream, budget: Duration, dispatch: impl FnOnce(&Json, i32) -> Json) {
+    let deadline = Instant::now() + budget;
+    if stream.set_write_timeout(Some(budget)).is_err() {
+        return;
+    }
     let mut buf = [0u8; 4097];
     let mut total = Vec::new();
     loop {
         if total.len() > 4096 {
             break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return;
         }
         match stream.read(&mut buf) {
             Ok(0) => break,
@@ -561,15 +583,7 @@ fn answer(
     } else {
         let text = String::from_utf8_lossy(&total);
         match parse_json(text.trim(), false) {
-            Ok(message) => dispatch_ipc(
-                &message,
-                peer_uid(&stream),
-                supervisor,
-                state,
-                boot,
-                live.as_ref().map_or_else(LiveStatus::default, Live::status),
-                |supervisor| start_request(config, state, &message, supervisor, live),
-            ),
+            Ok(message) => dispatch(&message, peer_uid(&stream)),
             Err(_) => Json::object([("error", Json::String("invalid_payload".into()))]),
         }
     };
@@ -579,18 +593,8 @@ fn answer(
     }
 }
 
-fn dispatch_ipc(
-    message: &Json,
-    uid: i32,
-    supervisor: &Mutex<Supervisor>,
-    state: &Path,
-    boot: &mut Boot,
-    live_status: LiveStatus,
-    prepare: impl FnOnce(&mut Supervisor) -> Result<&'static str, &'static str>,
-) -> Json {
-    let Some(cmd) = object_get(message, "cmd").and_then(Json::as_str) else {
-        return Json::object([("error", Json::String("invalid_command".into()))]);
-    };
+fn ipc_command(message: &Json) -> Option<&str> {
+    let cmd = object_get(message, "cmd")?.as_str()?;
     let extra_ok = match message.as_object() {
         Some(pairs) => {
             let keys: Vec<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
@@ -602,9 +606,82 @@ fn dispatch_ipc(
         }
         None => false,
     };
-    if !extra_ok {
-        return Json::object([("error", Json::String("invalid_command".into()))]);
+    extra_ok.then_some(cmd)
+}
+
+fn stop_with_status(
+    listener: &UnixListener,
+    boot: &Boot,
+    guard: &mut Supervisor,
+    state: &Path,
+) -> Json {
+    if !super::phase::recoverable(&guard.phase) {
+        return stop_json(guard, state);
     }
+    let prior = guard.clone();
+    during_restore(listener, boot, &prior, || stop_json(guard, state))
+}
+
+// Keep recovery on the original thread under the existing session locks.
+// Only the scoped reader accepts IPC while that thread waits for the watchdog
+// or restores the snapshot. It cannot mutate state or claim success.
+fn during_restore<T>(
+    listener: &UnixListener,
+    boot: &Boot,
+    prior: &Supervisor,
+    restore: impl FnOnce() -> T,
+) -> T {
+    let mut pending = prior.clone();
+    pending.phase = super::phase::PHASE_NEEDS_ROLLBACK.to_owned();
+    let status = status_json(&pending, boot, &LiveStatus::default());
+    std::thread::scope(|scope| {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let reader = std::thread::Builder::new().spawn_scoped(scope, move || {
+            while wait.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        answer(stream, Duration::from_millis(200), |message, uid| {
+                            let reason = match ipc_command(message) {
+                                Some("status") => return status.clone(),
+                                Some("takeover.start") if uid != 0 => "not_authorized",
+                                Some("takeover.start" | "takeover.stop") => "rollback_pending",
+                                _ => "invalid_command",
+                            };
+                            Json::object([("error", Json::String(reason.into()))])
+                        })
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if wait.recv_timeout(Duration::from_millis(20))
+                            != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        if reader.is_err() {
+            let _ = error_line("rollback_status_unavailable");
+        }
+        let result = restore();
+        drop(done);
+        result
+    })
+}
+
+fn dispatch_ipc(
+    message: &Json,
+    uid: i32,
+    supervisor: &Mutex<Supervisor>,
+    boot: &mut Boot,
+    live_status: LiveStatus,
+    stop: impl FnOnce(&mut Supervisor, &Boot) -> Json,
+    prepare: impl FnOnce(&mut Supervisor) -> Result<&'static str, &'static str>,
+) -> Json {
+    let Some(cmd) = ipc_command(message) else {
+        return Json::object([("error", Json::String("invalid_command".into()))]);
+    };
     let Ok(mut guard) = supervisor.lock() else {
         return Json::object([("error", Json::String("internal_error".into()))]);
     };
@@ -612,7 +689,7 @@ fn dispatch_ipc(
         "status" => status_json(&guard, boot, &live_status),
         "takeover.stop" => {
             boot.cancel();
-            stop_json(&mut guard, state)
+            stop(&mut guard, boot)
         }
         "takeover.start" if uid != 0 => {
             Json::object([("error", Json::String("not_authorized".into()))])
@@ -1670,7 +1747,6 @@ mod tests {
     fn ipc_only_runs_readonly_prepare_for_an_authorized_start_and_never_starts() {
         use super::super::phase::{PHASE_DIRECT, PHASE_NEEDS_ROLLBACK};
         let request = Json::object([("cmd", Json::String("takeover.start".into()))]);
-        let state = Path::new("/not-a-real-state-dir");
         let direct = Mutex::new(Supervisor::new(PHASE_DIRECT));
         let pending = Mutex::new(Supervisor::new(PHASE_NEEDS_ROLLBACK));
         for (uid, supervisor, error) in [
@@ -1681,9 +1757,9 @@ mod tests {
                 &request,
                 uid,
                 supervisor,
-                state,
                 &mut Boot::new(false, false, Instant::now()),
                 LiveStatus::default(),
+                |_, _| panic!("unexpected stop"),
                 |_| panic!("start gate bypassed"),
             );
             assert_eq!(
@@ -1699,9 +1775,9 @@ mod tests {
                 &request,
                 0,
                 &direct,
-                state,
                 &mut Boot::new(false, false, Instant::now()),
                 LiveStatus::default(),
+                |_, _| panic!("unexpected stop"),
                 |_| result,
             );
             assert_eq!(
@@ -1713,6 +1789,88 @@ mod tests {
     }
 
     #[test]
+    fn blocked_restore_serves_status_without_admitting_mutations() {
+        use super::super::phase::{PHASE_ACTIVE, PHASE_NEEDS_ROLLBACK};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let boot = Boot::new(true, false, Instant::now());
+        let supervisor = Mutex::new(Supervisor::new(PHASE_ACTIVE));
+        let mut guard = supervisor.lock().unwrap();
+        let request = |cmd: &str| {
+            super::super::ipc::call(
+                &path,
+                &Json::object([("cmd", Json::String(cmd.into()))]),
+                Duration::from_millis(1500),
+            )
+            .unwrap()
+        };
+        // Recovery cannot finish until the client gets its response. Holding
+        // the real mutex here catches any attempt to consult it in the reader.
+        let result = during_restore(&listener, &boot, &guard, || {
+            let _slow_client = UnixStream::connect(&path).unwrap();
+            let status = request("status");
+            assert_eq!(
+                object_get(&status, "phase").and_then(Json::as_str),
+                Some(PHASE_NEEDS_ROLLBACK)
+            );
+            assert_eq!(
+                object_get(&status, "last_rollback_result"),
+                Some(&Json::Null)
+            );
+            assert_eq!(object_get(&status, "on_boot"), Some(&Json::Bool(true)));
+            assert_eq!(
+                object_get(&status, "takeover_active"),
+                Some(&Json::Bool(false))
+            );
+            let denied = if current_euid() == Some(0) {
+                "rollback_pending"
+            } else {
+                "not_authorized"
+            };
+            for (cmd, error) in [
+                ("takeover.start", denied),
+                ("takeover.stop", "rollback_pending"),
+                ("unknown", "invalid_command"),
+            ] {
+                assert_eq!(
+                    object_get(&request(cmd), "error").and_then(Json::as_str),
+                    Some(error)
+                );
+            }
+            assert_eq!(request("status"), status);
+            "rollback_incomplete"
+        });
+        assert_eq!(guard.phase, PHASE_ACTIVE);
+        guard.finish("critical_failures", result);
+        assert_eq!(
+            guard.start(&mut || panic!("rollback bypassed")),
+            Err("rollback_pending")
+        );
+        // The temporary reader has relinquished the socket to the supervisor.
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| request("status"));
+            let until = Instant::now() + Duration::from_secs(1);
+            let stream = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            answer(stream, Duration::from_secs(1), |_, _| {
+                status_json(&guard, &boot, &LiveStatus::default())
+            });
+            let final_status = client.join().unwrap();
+            assert_eq!(
+                object_get(&final_status, "last_rollback_result").and_then(Json::as_str),
+                Some("rollback_incomplete")
+            );
+        });
+    }
+
+    #[test]
     fn boot_wait_allows_status_and_stop_without_giving_an_unprivileged_start_control() {
         let direct = Mutex::new(Supervisor::new(super::super::phase::PHASE_DIRECT));
         let mut boot = Boot::new(true, true, Instant::now());
@@ -1721,9 +1879,9 @@ mod tests {
                 &Json::object([("cmd", Json::String(cmd.into()))]),
                 501,
                 &direct,
-                Path::new("/not-a-real-state-dir"),
                 &mut boot,
                 LiveStatus::default(),
+                |guard, _| stop_json(guard, Path::new("/not-a-real-state-dir")),
                 |_| panic!("no takeover during IPC test"),
             )
         };

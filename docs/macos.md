@@ -77,6 +77,8 @@ macOS 支持 `bootstrap --manager-only`、`update`、`apply` / `refresh` 与 `de
 它不下载 Linux 的 mihomo 安装包，也不调用 `takeover-start`。下载失败或预检失败时不会 stop，也不会 sudo，待应用状态保留。
 若当时有进行中的接管，stop 会先按快照回退，路由、DNS 或 Tailscale exit node 会变。
 恢复检查通过后，回退流程会[清理本机 DNS 缓存](macos-mihomo-tailscale.md#回退时清理-dns-缓存)，避免沿用接管期间的解析结果。清理失败时保留快照，按回退未完成处理。只读预检不会清缓存。
+已运行的 Rust 守护在回退或等待独立守卫释放会话锁时，仍通过原套接字回答 `nmd macos daemon status`。此时阶段为 `needs_rollback`，`takeover_active=false` 只表示接管已不在活动阶段。并发启动或重复停止接管会收到 `rollback_pending`，未获授权的启动请求仍会被拒绝。等阶段变为 `rolled_back`、`last_rollback_result` 为 `rollback_restored` 且 `rollback_checks` 为空，再核对原网。
+
 回退没有完成时，`nmd macos daemon stop` 和 `takeover-stop` 失败，并且不会 bootout 仍在恢复的管理器。
 `on_boot` 只由 `nmd macos daemon on-boot` 修改。`apply` 不改这个字段。若它已经是 true，且这次启动被管理器当成新的一次开机，它可能开始接管。
 会话若停在 `active`、`starting` 或 `needs_rollback`，启动会先把那次回退做完。
