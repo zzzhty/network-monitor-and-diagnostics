@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import macos_boot_acceptance as boot
+import macos_resident_evidence as evidence
 
 OLD = "11111111-1111-1111-1111-111111111111"
 NEW = "22222222-2222-2222-2222-222222222222"
@@ -23,6 +24,81 @@ def sample(session, index):
 
 
 class BootAcceptance(unittest.TestCase):
+    def test_proxy_switch_requires_the_original_scope_and_unchanged_disabled_services(self):
+        key = bytes(range(32))
+        vpn = "<dictionary> {\n  FTPPassive : 1\n}"
+        wifi = ("<dictionary> {\n  ExceptionsList : <array> {\n    0 : private.test\n  }\n"
+                "  FTPPassive : 1\n  HTTPEnable : 0\n  HTTPSEnable : 0\n"
+                "  ProxyAutoConfigEnable : 0\n  SOCKSEnable : 0\n}")
+
+        def observed(raw):
+            return evidence.tag(key, "proxy", evidence.scutil(lambda _: (0, raw), "--proxy"))
+
+        def scopes(raw=wifi, interface="en0"):
+            def run(argv):
+                self.assertEqual(argv[:3], ["/usr/sbin/scutil", "--proxy", "interface"])
+                if argv[-1] == "utun0":
+                    return 0, f"interface = utun0\n\nproxy #1\n{vpn}\n"
+                self.assertEqual(argv[-1], "en0")
+                return (0, f"interface = {interface}\n\nproxy #1\n{raw}\n") if raw else None
+            return boot.proxy_scopes(before, key, run)
+
+        before = dict(sample(NEW, 15), proxy=observed(vpn), service_count=3,
+                      service_settings="original", service_proxies_off=True)
+        live = copy.deepcopy(before)
+        live["paths"]["default"] = "en0"
+        live["tables"]["inet"][0][3] = True
+        live["tables"]["inet"][2][3] = False
+        live["proxy"] = observed(wifi)
+        original = scopes()
+        check = boot.active_proxy_check(before, live, original)
+        self.assertTrue(check["same_proxy"])
+        self.assertFalse(check["same_dictionary"])
+        self.assertTrue(boot.active_proxy_check(before, before, {})["same_proxy"])
+        self.assertNotIn("private.test", json.dumps([check, original]))
+        # Keep comparing the whole dictionary for recovery and the same default.
+        self.assertIn("proxy", boot.differences(before, live))
+        for change in ({"paths": before["paths"], "tables": before["tables"]},
+                       {"tables": before["tables"]}, {"service_proxies_off": False},
+                       {"service_count": 2}, {"service_settings": "changed"},
+                       {"service_settings": None}, {"proxy": None},
+                       {"proxy": observed(wifi.replace("private.test", "changed.test"))}):
+            with self.subTest(change=list(change)):
+                self.assertFalse(boot.active_proxy_check(before, dict(live, **change), original)["same_proxy"])
+        for raw in (None, wifi.replace("HTTPEnable : 0", "HTTPEnable : 1"),
+                    wifi.replace("HTTPEnable : 0", "HTTPEnable : ?"),
+                    wifi.replace("HTTPEnable : 0", "HTTPEnable : 0\nHTTPEnable : 0"),
+                    "<dictionary> {\n}", wifi + "\nproxy #2\n" + vpn):
+            self.assertFalse(boot.active_proxy_check(before, dict(live, proxy=observed(raw or wifi)),
+                                                     scopes(raw))["same_proxy"])
+        self.assertFalse(boot.active_proxy_check(before, live, scopes(interface="utun3"))["same_proxy"])
+        self.assertFalse(boot.active_proxy_check(before, live, {})["same_proxy"])
+
+    def test_all_services_need_explicit_negative_proxy_flags_without_logging_settings(self):
+        def service(override=None):
+            def run(argv):
+                if argv[1] == "-listallnetworkservices":
+                    return 0, "Header\nWi-Fi\nVPN\n"
+                if override and argv[1] == override[0] and argv[2] == "VPN":
+                    return override[1]
+                if argv[1] == "-getproxyautodiscovery":
+                    return 0, "Auto Proxy Discovery: Off\n"
+                return 0, "Enabled: No\nServer: private.test\n"
+            return boot.proxy_services(bytes(range(32)), run)
+        ok = service()
+        self.assertEqual(ok["service_count"], 2)
+        self.assertTrue(ok["service_proxies_off"])
+        self.assertNotIn("private.test", json.dumps(ok))
+        for verb in ("webproxy", "securewebproxy", "socksfirewallproxy", "autoproxyurl",
+                     "proxyautodiscovery"):
+            self.assertFalse(service(("-get" + verb, (0, "Enabled: Yes")))["service_proxies_off"])
+        for bad in ("Enabled: No\nEnabled: Yes", "Unknown"):
+            self.assertFalse(service(("-getwebproxy", (0, bad)))["service_proxies_off"])
+        self.assertNotEqual(ok["service_settings"],
+                            service(("-getproxybypassdomains", (0, "*.example.test")))["service_settings"])
+        with self.assertRaises(ValueError):
+            service(("-getsocksfirewallproxy", None))
+
     def test_reboot_only_excuses_link_numbers_not_the_apple_family_loss(self):
         pre, post = sample(OLD, 21), sample(NEW, 15)
         post["ordinary_family"] = [4]
