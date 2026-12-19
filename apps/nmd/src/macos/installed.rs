@@ -1023,6 +1023,31 @@ fn bounded(argv: &[String]) -> Result<(i32, String), super::trust::TakeoverError
     bounded_until(argv, Duration::from_secs(10))
 }
 
+// The supervisor only needs the status code. Keep credentials, proxy settings,
+// curlrc, redirects and the response body out of the privileged probe.
+pub(super) fn start_ipv4_https() -> std::io::Result<std::process::Child> {
+    let argv = [
+        "/usr/bin/curl",
+        "-q",
+        "-4",
+        "--noproxy",
+        "*",
+        "--max-time",
+        "5",
+        "--silent",
+        "--output",
+        "/dev/null",
+        "--write-out",
+        "%{http_code}",
+        "https://www.cloudflare.com/cdn-cgi/trace",
+    ]
+    .map(String::from);
+    tool_command(&argv)
+        .map_err(|_| std::io::Error::other("invalid probe command"))?
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+}
+
 fn tool_command(argv: &[String]) -> Result<Command, super::trust::TakeoverError> {
     use super::trust::TakeoverError;
     if argv.is_empty() || is_checkout_build(Path::new(&argv[0])) {

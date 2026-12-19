@@ -25,6 +25,7 @@ pub(super) struct Live {
     ticket: String,
     child: Option<Child>,
     guard: Guard,
+    https: StartupHttps,
     start: Instant,
     deadline: Option<i64>,
     next_health: Instant,
@@ -259,6 +260,7 @@ pub(super) fn start(
                 ticket,
                 child: Some(child),
                 guard,
+                https: StartupHttps::default(),
                 start: now,
                 deadline,
                 next_health: now,
@@ -343,6 +345,57 @@ pub(super) struct LiveStatus {
     pub deadline_remaining: Option<i64>,
 }
 
+// Poll without blocking IPC or watchdog heartbeats. The child writes only
+// three bytes, so we can read the pipe after observing its exit.
+#[derive(Default)]
+struct StartupHttps(Option<(Child, Instant)>);
+
+impl StartupHttps {
+    fn cancel(&mut self) {
+        if let Some((child, _)) = self.0.take() {
+            super::installed::terminate_command(child);
+        }
+    }
+
+    fn ready(
+        &mut self,
+        launch: impl FnOnce() -> std::io::Result<Child>,
+    ) -> Result<bool, &'static str> {
+        let failed = "takeover_ipv4_https_unavailable";
+        let Some((mut child, started)) = self.0.take() else {
+            self.0 = Some((launch().map_err(|_| failed)?, Instant::now()));
+            return Ok(false);
+        };
+        match child.try_wait() {
+            Ok(None) if started.elapsed() < Duration::from_secs(6) => {
+                self.0 = Some((child, started));
+                Ok(false)
+            }
+            Ok(Some(status)) => {
+                if status.success()
+                    && child
+                        .wait_with_output()
+                        .is_ok_and(|out| out.stdout == b"200")
+                {
+                    Ok(true)
+                } else {
+                    Err(failed)
+                }
+            }
+            _ => {
+                super::installed::terminate_command(child);
+                Err(failed)
+            }
+        }
+    }
+}
+
+impl Drop for StartupHttps {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 impl Drop for Live {
     fn drop(&mut self) {
         // Manual IPC stop bypasses finish(). Collect the direct child on
@@ -411,8 +464,16 @@ impl Live {
             if self.start.elapsed() >= STARTUP_WINDOW {
                 return Err("ready_timeout");
             }
+            if wake || check.is_err() {
+                // A response from before a network change cannot establish readiness.
+                self.https.cancel();
+            }
             if check.is_ok() && (!wake || native_dns(host)) {
-                *supervisor = session::mark_active(state, 0, &self.ticket)?;
+                match self.https.ready(super::installed::start_ipv4_https) {
+                    Ok(true) => *supervisor = session::mark_active(state, 0, &self.ticket)?,
+                    Ok(false) => {}
+                    Err(reason) => self.health_failure = Some(reason),
+                }
             }
         } else if check.is_ok() {
             self.failures = 0;
@@ -510,6 +571,57 @@ mod tests {
     }
 
     #[test]
+    fn startup_https_requires_a_complete_success_and_allows_retry() {
+        use std::process::Stdio;
+        let mut probe = StartupHttps::default();
+        for (reply, expected) in [
+            ("printf 302", false),
+            ("printf 503", false),
+            ("printf 200; exit 28", false),
+            ("printf 200", true),
+        ] {
+            assert_eq!(
+                probe.ready(|| Command::new("/bin/sh")
+                    .args(["-c", reply])
+                    .stdout(Stdio::piped())
+                    .spawn()),
+                Ok(false)
+            );
+            let (child, _) = probe.0.as_mut().unwrap();
+            child.wait().unwrap();
+            assert_eq!(
+                probe.ready(|| panic!("already running")),
+                if expected {
+                    Ok(true)
+                } else {
+                    Err("takeover_ipv4_https_unavailable")
+                }
+            );
+        }
+        assert!(probe
+            .ready(|| Err(std::io::Error::other("missing curl")))
+            .is_err());
+    }
+
+    #[test]
+    fn interrupted_startup_discards_the_old_response() {
+        let mut probe = StartupHttps::default();
+        assert_eq!(
+            probe.ready(|| Command::new("/bin/sleep").arg("30").spawn()),
+            Ok(false)
+        );
+        assert_eq!(probe.ready(|| panic!("duplicate request")), Ok(false));
+        probe.cancel();
+        assert_eq!(
+            probe.ready(|| Command::new("/usr/bin/printf")
+                .arg("200")
+                .stdout(std::process::Stdio::piped())
+                .spawn()),
+            Ok(false)
+        );
+    }
+
+    #[test]
     fn discarding_a_manually_stopped_session_reaps_its_child() {
         let child = Command::new("/usr/bin/true").spawn().unwrap();
         let pid = child.id() as libc::pid_t;
@@ -518,6 +630,7 @@ mod tests {
             ticket: String::new(),
             child: Some(child),
             guard: Guard::default(),
+            https: StartupHttps::default(),
             start: now,
             deadline: None,
             next_health: now,

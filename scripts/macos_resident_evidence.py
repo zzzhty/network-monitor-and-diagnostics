@@ -27,6 +27,7 @@ FIELDS = {
     "boot_connect_method": {"tailscale_up", "vpn_start"},
     "last_health_failure": {"tailscale_stopped", "tailscale_not_ready",
                             "tailscale_status_unavailable", "tailnet_interface_unavailable",
+                            "takeover_ipv4_https_unavailable",
                             "takeover_dns_unavailable", "takeover_exit_node_changed",
                             "takeover_tailscale_prefs_unavailable",
                             "takeover_proxy_changed_or_unavailable",

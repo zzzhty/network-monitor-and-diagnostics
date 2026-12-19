@@ -81,6 +81,10 @@ macOS 支持 `bootstrap --manager-only`、`update`、`apply` / `refresh` 与 `de
 `on_boot` 只由 `nmd macos daemon on-boot` 修改。`apply` 不改这个字段。若它已经是 true，且这次启动被管理器当成新的一次开机，它可能开始接管。
 会话若停在 `active`、`starting` 或 `needs_rollback`，启动会先把那次回退做完。
 
+Rust 常驻守护在手动或开机接管时先进入 `starting`。此时路由和 DNS 可能已经改变。原有健康检查通过后，守护用系统 curl 经 IPv4 请求 `https://www.cloudflare.com/cdn-cgi/trace`，校验证书，忽略环境代理和 curl 配置，不跟随重定向，不保存响应正文。单次请求限时 5 秒。请求完整结束、返回 HTTP 200 且本机健康检查仍通过，守护才进入 `active`。Mihomo 可以使用虚拟 IPv4 地址。这项检查只确认该站点可访问，不验证出口身份或原生 IPv6。
+
+探测失败时，`last_health_failure` 可显示 `takeover_ipv4_https_unavailable`。守护在原有 60 秒启动窗口内重试，超时按 `ready_timeout` 回退。探测不延长 `--rollback-after` 的期限。进入 `active` 后不再周期性请求该站点。
+
 Tailscale 更新或重启时，接管健康检查会区分后端未就绪、Tailnet 路由、Exit Node 偏好、DNS 和代理问题。短暂失联在现有故障阈值内恢复时继续接管；超过阈值则退出接管。自动回退先停止受管 Mihomo，再等待两个间隔 2 秒的采样都确认 Tailscale 在线、存在默认路由且 Tailnet 接口一致，之后才恢复原快照中的网络设置并读回校验。等待期间保持 `needs_rollback`，不会启动 VPN、切换到新的 Exit Node 或重新接管；手动回退仍保留原行为。
 
 默认 IPv4 路由比较只在原 Exit Node 偏好读回一致、旧与当前 Tailnet 接口可辨认时，容许该接口上唯一一条默认路由的数字 `link#` 编号变化。实际网关变化、路径缺失或额外路径仍算失败；路由读回通过不等于实际出口请求通过。
