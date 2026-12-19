@@ -14,6 +14,12 @@ pub(crate) enum Failure {
 }
 impl From<io::Error> for Failure {
     fn from(e: io::Error) -> Self {
+        #[cfg(test)]
+        eprintln!(
+            "daemon IPC failed with {:?} (errno {:?})",
+            e.kind(),
+            e.raw_os_error()
+        );
         match e.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Self::Absent,
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Self::Timeout,

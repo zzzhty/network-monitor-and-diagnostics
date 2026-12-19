@@ -1835,12 +1835,13 @@ mod tests {
         let supervisor = Mutex::new(Supervisor::new(PHASE_ACTIVE));
         let mut guard = supervisor.lock().unwrap();
         let request = |cmd: &str| {
+            let started = Instant::now();
             super::super::ipc::call(
                 &path,
                 &Json::object([("cmd", Json::String(cmd.into()))]),
                 Duration::from_millis(1500),
             )
-            .unwrap()
+            .unwrap_or_else(|err| panic!("{cmd} failed after {:?} with {err:?}", started.elapsed()))
         };
         // Recovery cannot finish until the client gets its response. Holding
         // the real mutex here catches any attempt to consult it in the reader.
