@@ -138,7 +138,9 @@ jobs:
         run: |
           cargo clippy --locked --features macos-resident --all-targets -- -D warnings
           cargo test --locked --features macos-resident --lib macos::
+          cargo test --locked --features isolated-cutover --lib macos::foreground_resources::tests
           cargo test --locked --all-features --lib resident_requires_its_own_trusted_marker
+          cargo test --locked --all-features --lib foreground_trial_is_manual_only
       - name: Built front door matches the Python CLI contract
         if: runner.os != 'Windows'
         working-directory: .

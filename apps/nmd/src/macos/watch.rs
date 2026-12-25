@@ -34,7 +34,11 @@ pub(super) fn run(
     run_with_lease(state, owner, ticket, input, output, LEASE, restore)
 }
 
-fn wait(mut pipe: impl Read + AsRawFd, limit: Option<i64>, lease: Duration) -> &'static str {
+pub(super) fn wait(
+    mut pipe: impl Read + AsRawFd,
+    limit: Option<i64>,
+    lease: Duration,
+) -> &'static str {
     let mut last = Instant::now();
     let mut bytes = [0u8; 32];
     let mut fd = libc::pollfd {
@@ -156,10 +160,21 @@ mod tests {
             fs::rename(pending, self.0.join("daemon-session.json")).unwrap();
         }
         fn spawn(&self, max_lease_ms: u64) -> Child {
+            self.spawn_named(max_lease_ms, "test-ready")
+        }
+        fn spawn_named(&self, max_lease_ms: u64, name: &str) -> Child {
+            self.spawn_with_interrupt(max_lease_ms, name, false)
+        }
+        fn spawn_with_interrupt(&self, max_lease_ms: u64, name: &str, interrupt: bool) -> Child {
             Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "macos::watch::tests::child_main", "--nocapture"])
                 .env("NMD_WATCH_TEST_ROOT", &self.0)
                 .env("NMD_WATCH_TEST_LEASE", max_lease_ms.to_string())
+                .env("NMD_WATCH_TEST_READY", name)
+                .env(
+                    "NMD_WATCH_TEST_INTERRUPT",
+                    if interrupt { "1" } else { "0" },
+                )
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -211,7 +226,7 @@ mod tests {
         let output = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(dir.join("test-ready"))
+            .open(dir.join(std::env::var("NMD_WATCH_TEST_READY").unwrap()))
             .unwrap();
         let owner = unsafe { libc::geteuid() };
         let result = run_with_lease(
@@ -222,11 +237,24 @@ mod tests {
             output,
             Duration::from_millis(lease),
             |snapshot| {
-                fs::write(dir.join("restored-from"), snapshot).unwrap();
+                if std::env::var("NMD_WATCH_TEST_INTERRUPT").unwrap() == "1" {
+                    fs::write(dir.join("restore-in-progress"), snapshot).unwrap();
+                    loop {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+                // A second recovery would fail this exclusive synthetic mutation.
+                let mut restored = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(dir.join("restored-from"))
+                    .unwrap();
+                restored.write_all(snapshot.as_bytes()).unwrap();
                 "rollback_restored".into()
             },
         );
-        fs::write(dir.join("exit-result"), format!("{result:?}")).unwrap();
+        let ready = std::env::var("NMD_WATCH_TEST_READY").unwrap();
+        fs::write(dir.join(format!("{ready}-result")), format!("{result:?}")).unwrap();
     }
 
     #[test]
@@ -244,6 +272,93 @@ mod tests {
         );
         let saved = fs::read_to_string(state.0.join("daemon-session.json")).unwrap();
         assert!(saved.contains("watchdog_controller_lost") && saved.contains("rolled_back"));
+    }
+
+    #[test]
+    fn surviving_guard_retries_interrupted_restore_with_original_trigger() {
+        let state = Fixture::new();
+        state.session(TICKET, "starting", SNAPSHOT, "null");
+        let mut primary = state.spawn_with_interrupt(350, "test-ready", true);
+        state.wait_for_ready(&mut primary);
+        let mut secondary = state.spawn_named(4000, "second-ready");
+        let until = Instant::now() + Duration::from_secs(5);
+        while !fs::read(state.0.join("second-ready")).is_ok_and(|bytes| bytes == b"R") {
+            assert!(secondary.try_wait().unwrap().is_none());
+            assert!(Instant::now() < until, "secondary never ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        while !state.0.join("restore-in-progress").exists() {
+            assert!(primary.try_wait().unwrap().is_none());
+            assert!(Instant::now() < until, "primary never entered restore");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let journal = fs::read_to_string(state.0.join("daemon-session.json")).unwrap();
+        assert!(journal.contains("needs_rollback"));
+        assert!(journal.contains("watchdog_heartbeat_lost"));
+        primary.kill().unwrap();
+        primary.wait().unwrap();
+        drop(secondary.stdin.take());
+        assert!(Fixture::wait(&mut secondary));
+        assert_eq!(
+            fs::read_to_string(state.0.join("restored-from")).unwrap(),
+            SNAPSHOT
+        );
+        let journal = fs::read_to_string(state.0.join("daemon-session.json")).unwrap();
+        assert!(journal.contains("rolled_back"));
+        assert!(journal.contains("watchdog_heartbeat_lost"));
+        assert!(!journal.contains("watchdog_controller_lost"));
+    }
+
+    #[test]
+    fn concurrent_guards_recover_the_same_generation_once() {
+        let state = Fixture::new();
+        state.session(TICKET, "starting", SNAPSHOT, "null");
+        let mut primary = state.spawn(4000);
+        state.wait_for_ready(&mut primary);
+        let mut secondary = state.spawn_named(4000, "second-ready");
+        let until = Instant::now() + Duration::from_secs(5);
+        while !fs::read(state.0.join("second-ready")).is_ok_and(|bytes| bytes == b"R") {
+            assert!(secondary.try_wait().unwrap().is_none());
+            assert!(Instant::now() < until, "secondary never ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(primary.stdin.take());
+        drop(secondary.stdin.take());
+        assert!(Fixture::wait(&mut primary));
+        assert!(Fixture::wait(&mut secondary));
+        for name in ["test-ready-result", "second-ready-result"] {
+            assert_eq!(fs::read_to_string(state.0.join(name)).unwrap(), "Ok(true)");
+        }
+        assert_eq!(
+            fs::read_to_string(state.0.join("restored-from")).unwrap(),
+            SNAPSHOT
+        );
+    }
+
+    #[test]
+    fn surviving_guard_restores_when_peer_and_controller_disappear() {
+        let state = Fixture::new();
+        state.session(TICKET, "starting", SNAPSHOT, "null");
+        let mut primary = state.spawn(4000);
+        state.wait_for_ready(&mut primary);
+        let mut secondary = state.spawn_named(4000, "second-ready");
+        let until = Instant::now() + Duration::from_secs(5);
+        while !fs::read(state.0.join("second-ready")).is_ok_and(|bytes| bytes == b"R") {
+            assert!(secondary.try_wait().unwrap().is_none());
+            assert!(Instant::now() < until, "secondary never ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        primary.kill().unwrap();
+        primary.wait().unwrap();
+        drop(secondary.stdin.take());
+        assert!(Fixture::wait(&mut secondary));
+        assert_eq!(
+            fs::read_to_string(state.0.join("restored-from")).unwrap(),
+            SNAPSHOT
+        );
+        assert!(fs::read_to_string(state.0.join("daemon-session.json"))
+            .unwrap()
+            .contains("watchdog_controller_lost"));
     }
 
     #[test]

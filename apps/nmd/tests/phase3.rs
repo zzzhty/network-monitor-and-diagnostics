@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn bin() -> &'static str {
@@ -26,19 +27,23 @@ fn python() -> Command {
     panic!("python is required");
 }
 
+// The macOS clock ticks in microseconds, so parallel tests can read the same time.
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
 struct Temp(PathBuf);
 
 impl Temp {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
-            "nmd-p3cli-{}-{}",
+            "nmd-p3cli-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
-                .unwrap_or(0)
+                .unwrap_or(0),
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
         Self(path)
     }
 }
@@ -47,6 +52,42 @@ impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn parallel_cli_homes_are_isolated_until_each_owner_drops() {
+    let barrier = std::sync::Barrier::new(8);
+    let homes = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|id| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let home = Temp::new();
+                    std::fs::write(home.0.join("owner"), id.to_string()).unwrap();
+                    (id, home)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let paths: std::collections::HashSet<_> = homes.iter().map(|(_, h)| &h.0).collect();
+    assert_eq!(paths.len(), homes.len());
+    for (id, home) in &homes {
+        assert_eq!(
+            std::fs::read_to_string(home.0.join("owner")).unwrap(),
+            id.to_string()
+        );
+    }
+    let mut homes = homes;
+    let (_, first) = homes.pop().unwrap();
+    let removed = first.0.clone();
+    drop(first);
+    assert!(!removed.exists());
+    assert!(homes.iter().all(|(_, home)| home.0.join("owner").is_file()));
 }
 
 fn run(args: &[&str], home: &std::path::Path) -> (i32, String, String) {

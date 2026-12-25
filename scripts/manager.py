@@ -1251,7 +1251,8 @@ NMD macOS：默认只做监控和诊断，不接管流量
                                        再做只读预检，通过后才 daemon restart。
                                        restart 等于先 stop 再 start。下载或预检失败不 stop。
                                        不部署 Linux 网络，不改 on_boot，不调用 takeover-start。
-                                       用户 LaunchAgent 不在这次重载里。
+                                       守护重载成功后，若正在运行的用户采集器和面板
+                                       仍是旧程序，重新加载它们。没在运行时不启动。
                                        进行中的接管会被 stop 回退。
                                        on_boot 为 true 时，新的一次开机可能开始接管
 

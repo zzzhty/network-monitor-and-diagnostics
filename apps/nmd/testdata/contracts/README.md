@@ -1,6 +1,6 @@
 # Frozen compatibility examples
 
-The expected payloads come from the Python implementation at `python_reference_implementation`
+The original expected payloads come from the Python implementation at `python_reference_implementation`
 using CPython 3.13.15, not from the Rust functions under test.
 
 - `capabilities-*.json`: `nmd_platform.capabilities()` with each platform
@@ -14,7 +14,8 @@ using CPython 3.13.15, not from the Rust functions under test.
 
 - `monitor-*.service`: exact user and system service text from
   `install_scope._unit_text`, including space, dollar and percent escaping,
-  the system sandbox flags and the final LF.
+  the system sandbox flags and the final LF. The native Linux unit no longer
+  sets the Python-only bytecode environment variable.
 
 Treat the expected values as compatibility evidence; only change them
 with an intentional change to the corresponding wire contract.

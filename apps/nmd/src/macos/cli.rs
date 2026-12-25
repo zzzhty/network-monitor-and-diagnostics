@@ -295,9 +295,17 @@ fn ipc_error(error: Failure, stop: bool) -> Json {
 }
 
 pub(crate) fn apply(root: &Path) -> i32 {
-    apply_with(root, || super::control::run(root, "restart", &[]))
+    apply_with(
+        root,
+        || super::control::run(root, "restart", &[]),
+        || super::user_agent::refresh(root),
+    )
 }
-pub(crate) fn apply_with(root: &Path, restart: impl FnOnce() -> i32) -> i32 {
+pub(crate) fn apply_with(
+    root: &Path,
+    restart: impl FnOnce() -> i32,
+    refresh_user: impl FnOnce() -> super::user_agent::Outcome,
+) -> i32 {
     use crate::{lifecycle, output::Fail};
     let apply = || {
         crate::managed::require_managed(root, "macos")?;
@@ -318,14 +326,20 @@ pub(crate) fn apply_with(root: &Path, restart: impl FnOnce() -> i32) -> i32 {
             }
             Ok(())
         })?;
-        Ok::<_, Fail>(if installed {
-            "常驻守护已重载（先 stop 再 start）。用户 LaunchAgent 未重载。"
-        } else {
-            "未安装常驻守护，没有执行 sudo，也没有重载进程。\n没有改路由、DNS、系统代理或 Tailscale。"
-        })
+        // The daemon is already active and recorded here. A failed user job
+        // must not leave the version pending, because repeating apply would
+        // interrupt the takeover again.
+        Ok::<_, Fail>(installed.then(refresh_user))
     };
     match apply() {
-        Ok(body) => print_line(body),
+        Ok(None) => print_line("未安装常驻守护，没有执行 sudo，也没有重载进程。\n没有改路由、DNS、系统代理或 Tailscale。"),
+        Ok(Some(outcome)) => {
+            let code = print_line("常驻守护已重载（先 stop 再 start）。");
+            match super::user_agent::describe(outcome) {
+                Ok(text) => code.max(print_line(text)),
+                Err(text) => crate::output::error_line(&text),
+            }
+        }
         Err(e) => e.render(),
     }
 }

@@ -4,10 +4,10 @@
 
 - 在 `apps/nmd` 用 Rust 实现 CLI、采集、面板后端和平台管理。CLI 与面板共用配置校验、权限检查、状态读写和恢复逻辑。平台差异放在对应模块，Bash 与 PowerShell 保留启动、安装和系统工具调用。新增测试跟随被测模块，Rust 行为优先用 Rust 测试覆盖。
 - Tauri 2 桌面壳在 `apps/desktop/src-tauri`。面板在 `web/src/`，新增组件沿用 Svelte 5 和 TypeScript，`web/app.js` 是随仓库交付的构建产物。保留同源回环 API 和静态资源白名单。Tauri 只嵌入独立错误页，桌面壳不直接读取凭据或写入业务状态。
-- 按[应用架构与迁移范围](docs/rust-single-binary.md#应用架构与迁移范围)推进。Linux 当前布局已完成应用迁移，优先处理 [macOS 前台接管与恢复验收](docs/rust-single-binary.md#阶段-12-macos-执行顺序)，Windows 后续推进。不要新增产品对 Python 的依赖，包括内嵌脚本、子进程和失败时的回退。
+- 按[应用架构与迁移范围](docs/rust-single-binary.md#应用架构与迁移范围)推进。Linux 已完成部署，不再支持旧 Python-only Unix 安装入口；优先处理 [macOS 前台接管与恢复验收](docs/rust-single-binary.md#阶段-12-macos-执行顺序)，Windows 后续推进。不要新增产品对 Python 的依赖，包括内嵌脚本、子进程和失败时的回退。
 - 测试、夹具、架构检查、构建校验、CI 和独立验收工具可继续使用 Python。按实际调用路径划分职责，应用启动或恢复必经的脚本也属于产品。
 - 迁移时保持 CLI、JSON、私有状态、权限和故障恢复行为兼容。替换调用方后，在无 Python 环境验证正常路径和失败路径，检查实际结果和子进程。采集器显示 `fresh` 不能证明探针成功。
-- 保留仍有调用方或承担回退职责的旧实现。root 不得执行用户检出目录里的构建产物。
+- 保留 macOS、Windows 仍有调用方或承担回退职责的旧实现；Linux 原生发布产物、状态续写和权限/失败恢复不属于旧 Python 兼容。root 不得执行用户检出目录里的构建产物。
 
 ## 当前验证要求
 

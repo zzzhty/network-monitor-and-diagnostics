@@ -102,7 +102,7 @@ fn copy_asset(src: &Path, dst: &Path) -> Result<(), &'static str> {
     .map_err(|_| "mihomo_geodata_stage_failed")
 }
 
-fn selected_executable(doc: &Json) -> Result<PathBuf, &'static str> {
+pub(super) fn selected_executable(doc: &Json) -> Result<PathBuf, &'static str> {
     let override_path = object_get(doc, "takeover").and_then(|cfg| object_get(cfg, "mihomo_path"));
     let path = match override_path {
         Some(Json::String(path)) => PathBuf::from(path),

@@ -5,11 +5,11 @@ NMD 按机器角色分工，不在每台电脑上重复做一遍网关。
 | | Linux | macOS | Windows |
 | --- | --- | --- | --- |
 | 角色 | 服务器 / 网关 | 桌面机 | 桌面机 |
-| 谁管流量 | NMD 部署并管理系统 mihomo，TUN 接管整机 | 与 Clash Verge Rev 共同使用时，由 Clash Verge Rev 管理 | 与 Clash Verge Rev 共同使用时，由 Clash Verge Rev 管理 |
-| NMD 在这里做什么 | 部署、分流、监控、自动修复 | 监控（monitor）和诊断（diagnostics） | 监控（monitor）和诊断（diagnostics） |
+| 谁管流量 | 仅监控时不改网络；显式部署网关后由 NMD 管理系统 mihomo | 默认不接管；与 Clash Verge Rev 共用时由其管理，另可显式启用实验接管 | NMD 不接管；与 Clash Verge Rev 共用时由其管理 |
+| NMD 在这里做什么 | 监控和诊断；网关模式另提供部署、分流与按策略恢复 | 监控（monitor）和诊断（diagnostics） | 监控（monitor）和诊断（diagnostics） |
 | 后台 | systemd 管理系统 mihomo 与独立的 monitor 单元 | 可选常驻守护（root 管理器与用户 daemon，`nmd macos daemon install`）；用户 daemon 和桌面壳分别使用登录 LaunchAgent | 当前用户的计划任务 `\NMD\Monitor`，登录期间运行 |
 
-macOS 和 Windows 上，NMD 的默认定位是监控（monitor）和诊断（diagnostics）。与 Clash Verge Rev 共同使用时，流量由 Clash Verge Rev 管理。桌面端长期用哪一款客户端仍在调研（具体软件调研中，待定）。macOS 另可显式使用前台接管或常驻守护接管。启动、定时回退和默认开机策略见 [macOS 共存实验](macos-mihomo-tailscale.md)。安装和命令见 [macOS 使用说明](macos.md)、[Windows 使用说明](windows.md)。Linux 的部署、切换和验收见 [运维手册](../runbook.md)。
+macOS 和 Windows 上，NMD 的默认定位是监控（monitor）和诊断（diagnostics）。与 Clash Verge Rev 共同使用时，流量由 Clash Verge Rev 管理。桌面端长期用哪一款客户端仍在调研（具体软件调研中，待定）。macOS 另可显式使用前台接管或常驻守护接管。启动、定时回退和默认开机策略见 [macOS 共存实验](macos-mihomo-tailscale.md)。安装和命令见 [macOS 使用说明](macos.md)、[Windows 使用说明](windows.md)。Linux 的监控安装见 [Linux 指南](linux.md)，网关部署、切换和验收见 [运维手册](../runbook.md)。
 
 ## 为什么这样分
 
@@ -44,7 +44,7 @@ MagicDNS 仍由 tailscaled 提供。模板把 `+.ts.net` 送到 `100.100.100.100
 - macOS 提供 CLI、浏览器面板和可选的用户级桌面壳。普通面板可编辑 `monitor.json`，采集通过前台命令启动。显式安装的常驻守护可监督后台采集和接管。采集与桌面壳使用不同的 LaunchAgent。
 - Windows 提供当前用户的 CLI、SQLite 和可编辑监控配置的面板。后台采集由计划任务 `\NMD\Monitor` 管理。
 
-出口来源与通道管理限 Linux。Linux 和 macOS 共用顶层 `nmd apply` / `refresh`，都在操作成功后记录版本。Linux 部署并验证网关配置。macOS 在准备和预检通过后重载已安装的 root 管理器，可能回退正在进行的接管。具体步骤见 [macOS 应用版本](macos.md#6-记录版本)。Windows 只需通过 `nmd update` 更新管理代码。
+出口来源与通道管理限 Linux。Linux 和 macOS 共用顶层 `nmd apply` / `refresh`，都在操作成功后记录版本。Linux 部署并验证网关配置。macOS 在准备和预检通过后重载已安装的 root 管理器，可能回退正在进行的接管，并更新仍在运行旧程序的用户采集器和面板。具体步骤见 [macOS 应用版本](macos.md#6-记录版本)。Windows 只需通过 `nmd update` 更新管理代码。
 
 ### 外部客户端
 

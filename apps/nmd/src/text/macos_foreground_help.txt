@@ -1,0 +1,27 @@
+usage: nmd macos accept --inputs INPUTS.json --state-dir DIR       [--profile PROFILE.json] [--mihomo PATH] [--geodata-dir DIR]
+       nmd macos takeover --inputs INPUTS.json       [--profile PROFILE.json] [--minutes N] [--mihomo PATH] [--state-dir DIR]       [--geodata-dir DIR]
+       nmd macos rollback [--state-dir DIR]
+
+`accept` is the two-minute acceptance run. Before any network change it
+starts an independent root process group that already holds the pre-change
+pin, and a second independent restore sentinel. If either does not become
+ready, nothing is changed. STOP or the absolute deadline rolls back through
+the existing rollback. The watchdog still rolls back from that same pin if
+the controller is killed. If the watchdog exits before that restore finishes,
+the sentinel runs the same rollback. The sentinel is another process: if it
+dies too, restore is not guaranteed, and
+guarantees_restore_if_watchdog_dies stays false. accept does not install
+launchd, change on_boot, or stop an existing daemon.
+
+After sleep and wake, wall time is compared with the monotonic clock. A
+correct managed state continues. A broken route, native DNS, exit node, or
+a system-proxy drift restores the pinned snapshot. System proxy and bypass
+are never written. The absolute deadline is wall time, so sleep does not
+extend the session. CI does not perform a real Mac sleep.
+
+`takeover` is the longer foreground session (default 10 minutes, 8 hours at
+most, never renewed). `rollback` restores the pinned snapshot. On macOS,
+`accept` and `takeover` run `nmd macos geodata ensure` for missing files,
+then `nmd macos preflight --tier takeover`, both before sudo. A failed
+download or a fail/unknown preflight does not re-exec. --help and -h print
+this text and do not escalate. System proxy and bypass are never changed.

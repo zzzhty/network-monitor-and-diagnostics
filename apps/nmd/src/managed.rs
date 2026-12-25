@@ -201,8 +201,7 @@ fn scope_of(root: &Path, channel: Channel, platform: &str) -> Result<String, Fai
     let scope = git_config_get(root, "scope", channel)?;
     if scope != "user" && scope != "system" {
         return Err(Fail::Message(
-            "旧安装未记录 scope；请显式运行 nmd adopt --user 或 --system，不能通过 sudo 推断。"
-                .into(),
+            "安装未记录 scope；请保留配置与历史并检查安装记录，不能通过 sudo 推断。".into(),
         ));
     }
     if platform == "windows" && scope == "system" {
@@ -222,7 +221,7 @@ fn scope_of(root: &Path, channel: Channel, platform: &str) -> Result<String, Fai
         let value = git_config_get(root, key, channel)?;
         if value.is_empty() || !is_absolute_setting(&value) {
             return Err(Fail::Message(
-                "安装路径记录不完整；请显式 adopt 修复，不能猜测新位置。".into(),
+                "安装路径记录不完整；请保留配置与历史并检查安装记录，不能猜测新位置。".into(),
             ));
         }
         if scope == "system" && trim_slash(&value) != expected {

@@ -253,10 +253,6 @@ nmd_main() {
     echo 'NMD: 需要管理员部署 /usr/local/libexec/nmd。' >&2
     return 1
   fi
-  # A pre-Rust installation can still run its own migration command.
-  if [[ $uid != 0 && ! -e "$root/apps/nmd" && ! -e "$root/scripts/nmd-admin.sh" && -f "$root/scripts/manager.py" ]]; then
-    nmd_legacy_entry "$entry" "$@"
-  fi
   echo 'NMD: 未找到安全且与 Git HEAD 匹配的 Rust 入口。请以普通用户运行 ./scripts/build-nmd.sh 重新构建 Rust。' >&2
   return 1
 }

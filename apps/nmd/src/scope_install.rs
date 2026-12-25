@@ -263,8 +263,6 @@ pub(crate) fn unit_text(
         "Restart=on-failure".to_string(),
         "RestartSec=5s".to_string(),
         "UMask=0077".to_string(),
-        // Retain the existing generated unit format for legacy installations.
-        "Environment=PYTHONDONTWRITEBYTECODE=1".to_string(),
         "NoNewPrivileges=true".to_string(),
     ]);
     if scope == "system" {
@@ -1105,21 +1103,26 @@ fn py_os(err: &io::Error, path: &Path) -> Fail {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    // The macOS clock ticks in microseconds, so parallel tests can read the same time.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct Temp(PathBuf);
     impl Temp {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "nmd-scope-{}-{}",
+                "nmd-scope-{}-{}-{}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_nanos())
-                    .unwrap_or(0)
+                    .unwrap_or(0),
+                SEQ.fetch_add(1, Ordering::Relaxed)
             ));
-            std::fs::create_dir_all(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
             // macOS /tmp is a symlink. plain_path rejects any symlink ancestor.
             let path = path.canonicalize().unwrap_or(path);
@@ -1629,7 +1632,7 @@ mod tests {
     }
 
     #[test]
-    fn unit_text_preserves_legacy_contract_and_rejects_a_newline() {
+    fn unit_text_matches_native_contract_and_rejects_a_newline() {
         let root = Path::new("/opt/nmd spaces $literal%name");
         let config = Path::new("/etc/nmd/monitor.json");
         let state = Path::new("/var/lib/nmd-monitor");

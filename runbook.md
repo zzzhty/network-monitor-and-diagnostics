@@ -12,7 +12,7 @@
 ## 管理安装与 monitor 范围
 
 源码仓库通常位于 `~/Projects/network-monitor-and-diagnostics`，日常管理使用安装器独立
-克隆的 checkout。安装前按 [Linux Rust CLI](README.md#linux-rust-cli) 备好目标版本的产物。唯一入口是 `nmd`；安装 scope 写入安装凭据，后续命令不会根据 sudo 猜测。
+克隆的 checkout。安装前按 [Linux Rust CLI](docs/linux.md#linux-rust-cli) 备好目标版本的产物。唯一入口是 `nmd`；安装 scope 写入安装凭据，后续命令不会根据 sudo 猜测。
 
 | 项目 | user（默认） | system（显式） |
 |---|---|---|
@@ -80,34 +80,12 @@ nmd gui
 
 ## 旧安装与 scope 迁移
 
-旧管理安装没有 scope 时必须显式采纳；仅记录范围和默认配置/状态位置，不搬迁、不改
-所有权、不修改网络。旧版本可能没有 adopt 命令，先确认新版已发布到该安装的
-origin/main，再从已审阅的新版源码目录执行：
-
-```bash
-./nmd adopt --home "$HOME/.nmd" --user
-./nmd update --home "$HOME/.nmd"
-"$HOME/.nmd/nmd" monitor install
-```
-
-第二步使用当前新版实现进行 code-only 校验和快进，不调用旧安装的 update 入口。
-第三步安装监控单元，但仍不启动/启用。若远端未发布新版，先等待发布，不能假定 adoption
-已经替换旧代码；若存在未提交修改或分叉，保存并处理后再继续，不强制 reset。
-
-原有安装凭据中的 home 必须与当前路径一致，操作账户必须是 checkout 的所有者。
-`--system` 仅接受 root 所有的 `/opt/nmd`，不能把家目录 checkout 直接改为系统模式。
-旧 `nmd update` 可能仍会隐式 apply，不要用它完成这一步升级。
-确实位于 `/opt/nmd` 的旧 root 安装需管理员用新版[管理员程序](#linux-管理员程序)执行
-`sudo /usr/local/libexec/nmd adopt --home /opt/nmd --system`、`sudo /usr/local/libexec/nmd update --home /opt/nmd`，
-然后 `sudo /opt/nmd/nmd monitor install`；这不是将旧个人目录转换为系统安装的办法。
-
-旧命名安装的 `--migrate-from` 选项已随 mh 一代彻底清理而退役。安装不再接管或删除
-任何 `mh` / `mihomoctl` 链接；如果机器上仍残留指向旧目录的命令链接，先手动确认并
-删除它们再安装——`bin/nmd` 若是指向旧 checkout 的链接，安装会按“路径已被占用”拒绝。
+当前 Linux 仅支持安装记录完整的 Rust 布局。旧 Python-only 安装入口与 `adopt` 已退役；缺失 scope 或路径记录时，不猜测或改写安装身份。先保留配置、数据库和旧安装，再按当前布局显式安装。
+正常更新仍使用与目标提交匹配的 Rust 发布产物，代码更新与网络 apply 分离。
 
 切换 user/system 使用人工明确的顺序：
 
-1. 确认旧范围、代码和数据位置，备份配置与历史；旧版本必要时先完成显式采纳和代码升级。
+1. 确认旧范围、代码和数据位置，备份配置与历史。
 2. 以旧安装的所有者通过绝对入口执行 `nmd uninstall`，停止、取消启用并卸载旧 monitor
    及所属命令链接。配置、数据库和 checkout 保留，mihomo / tailscaled 不受影响。
 3. 从新版源码在目标范围全新安装：个人用 `./install.sh`，系统用 `sudo ./install.sh --system`。

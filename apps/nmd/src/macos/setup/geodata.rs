@@ -11,16 +11,16 @@ use std::{
     path::PathBuf,
 };
 
-const SITE: &str = "geosite.dat";
-const IP: &str = "geoip.metadb";
-const MAX: usize = 64 * 1024 * 1024;
+pub(in crate::macos) const SITE: &str = "geosite.dat";
+pub(in crate::macos) const IP: &str = "geoip.metadb";
+pub(in crate::macos) const MAX: usize = 64 * 1024 * 1024;
 const RELEASE: &str = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/";
 type Needs = Vec<&'static str>;
 
 pub(super) fn default_dir() -> PathBuf {
     crate::managed::home_dir().join(".config/mihomo")
 }
-pub(super) fn needs(inputs: &Json, custom: &Json) -> Result<Needs> {
+pub(in crate::macos) fn needs(inputs: &Json, custom: &Json) -> Result<Needs> {
     let input = prepare::inputs(inputs)?;
     if input.server == prepare::PLACEHOLDER {
         return Err("placeholder_inputs");
@@ -38,7 +38,7 @@ pub(super) fn needs(inputs: &Json, custom: &Json) -> Result<Needs> {
         .collect())
 }
 
-fn candidates(dir: &Path, name: &str) -> Result<Vec<PathBuf>> {
+pub(in crate::macos) fn candidates(dir: &Path, name: &str) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in dir.read_dir().map_err(|_| "unreadable")? {
         let entry = entry.map_err(|_| "unreadable")?;
@@ -100,7 +100,7 @@ pub(super) fn probe(dir: Option<&Path>, needed: &[&str]) -> Value {
     };
     json!({"status":status,"reason":reason,"missing":missing})
 }
-fn valid(name: &str, data: &[u8]) -> bool {
+pub(in crate::macos) fn valid(name: &str, data: &[u8]) -> bool {
     if !(32..=MAX).contains(&data.len()) {
         return false;
     }
@@ -286,7 +286,7 @@ fn promote(dir: &Path, target: Pending, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-fn ensure(
+pub(in crate::macos) fn ensure(
     dir: &Path,
     needs: Result<Needs>,
     mut fetch: impl FnMut(&str, usize) -> Result<Vec<u8>>,

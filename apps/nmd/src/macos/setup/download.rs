@@ -52,7 +52,7 @@ fn error(e: ureq::Error) -> &'static str {
         _ => "connection_failed",
     }
 }
-pub(super) fn fetch(url: &str, limit: usize) -> Result<Vec<u8>> {
+pub(in crate::macos) fn fetch(url: &str, limit: usize) -> Result<Vec<u8>> {
     let tls = TlsConfig::builder()
         .unversioned_rustls_crypto_provider(rustls::crypto::aws_lc_rs::default_provider().into())
         .root_certs(RootCerts::from(

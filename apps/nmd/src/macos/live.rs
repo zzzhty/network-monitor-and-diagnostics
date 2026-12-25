@@ -13,7 +13,7 @@ use super::mihomo;
 use super::phase::{self, Supervisor};
 use super::preflight_snapshot::proxy_unchanged;
 use super::rollback::{owned_regular, read_limited, Host};
-use super::watch_controller::{guarded_start, Guard};
+use super::watch_controller::{guarded_start, Guards};
 use super::{plist, power, prepare, session, watch};
 
 const VALIDATION_WINDOW: Duration = Duration::from_secs(15);
@@ -24,7 +24,7 @@ const STARTUP_WINDOW: Duration = Duration::from_secs(60);
 pub(super) struct Live {
     ticket: String,
     child: Option<Child>,
-    guard: Guard,
+    guard: Guards,
     https: StartupHttps,
     start: Instant,
     deadline: Option<i64>,
@@ -104,6 +104,8 @@ pub(super) fn resident_enabled() -> bool {
 
 pub(super) enum Intent<'a> {
     Manual(&'a Json),
+    #[cfg(target_os = "macos")]
+    Acceptance(&'a Json),
     Boot {
         peer: std::net::SocketAddr,
         window: super::boot::Window,
@@ -162,11 +164,29 @@ pub(super) fn start(
     tailscale: &str,
     host: &mut dyn Host,
     mut report: impl FnMut(StartEvent),
-    restore: impl FnOnce(&str) -> super::rollback::Outcome,
+    recovery: (
+        impl Fn() -> Result<(), &'static str>,
+        impl FnOnce(&str) -> super::rollback::Outcome,
+    ),
 ) -> Result<Live, &'static str> {
+    let (authorize_mutation, restore) = recovery;
     let takeover = object_get(doc, "takeover").ok_or("invalid_takeover")?;
     let on_boot = object_get(takeover, "on_boot") == Some(&Json::Bool(true));
+    #[cfg(target_os = "macos")]
+    if !matches!(intent, Intent::Acceptance(_)) && super::foreground_resources::trial_reserved() {
+        return Err("foreground_trial_reserved");
+    }
     let seconds = match intent {
+        #[cfg(target_os = "macos")]
+        Intent::Acceptance(request) => {
+            let seconds = installed_mode()
+                .ok_or("prepare_unavailable")?
+                .manual_window(request, on_boot)?;
+            if seconds != Some(120) || on_boot {
+                return Err("invalid_accept_window");
+            }
+            seconds
+        }
         Intent::Manual(request) => installed_mode()
             .ok_or("prepare_unavailable")?
             .manual_window(request, on_boot)?,
@@ -190,6 +210,8 @@ pub(super) fn start(
     if phase::recoverable(&session::current(state, ROOT)?.phase) {
         return Err("rollback_pending");
     }
+    let authority = super::authority::Authority::installed()?;
+    authority.admit(state, false)?;
     let candidate = prepare::preflight(doc, host, tailscale)?;
     let staged = mihomo::stage(
         state,
@@ -223,20 +245,81 @@ pub(super) fn start(
         .transpose()?;
     let ticket = ticket()?;
     let name = snapshot_name(now)?;
-    session::stage_start(state, ROOT, &ticket, &name, &fresh.snapshot, deadline)?;
+    // The foreground final legacy/signal checks must run after all
+    // preflight observations and before arming mutation authority.
+    authorize_mutation()?;
+    #[cfg(target_os = "macos")]
+    let acceptance = matches!(intent, Intent::Acceptance(_));
+    #[cfg(not(target_os = "macos"))]
+    let acceptance = false;
+    session::stage_start_kind(
+        state,
+        ROOT,
+        &ticket,
+        &name,
+        &fresh.snapshot,
+        deadline,
+        acceptance,
+    )?;
+    if let Err(error) = authority.arm(state, &ticket, &name) {
+        session::abandon_uncommitted(state, ROOT, &ticket)?;
+        return Err(error);
+    }
 
     report(StartEvent::Staged(seconds));
-    let mut helper = Command::new(plist::INSTALLED_DAEMON);
-    helper
-        .args(["macos", "daemon", "watch", "--state-dir"])
-        .arg(state)
-        .arg("--ticket")
-        .arg(&ticket)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("LANG", "C");
-    let (guard, launched) =
-        guarded_start(state, ROOT, &ticket, &mut helper, VALIDATION_WINDOW, || {
+    let helper = |watchdog_pid: Option<u32>| {
+        let mut command = Command::new(plist::INSTALLED_DAEMON);
+        command
+            .args([
+                "macos",
+                "daemon",
+                if acceptance { "accept-guard" } else { "watch" },
+                "--state-dir",
+            ])
+            .arg(state)
+            .arg("--ticket")
+            .arg(&ticket)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("LANG", "C");
+        if acceptance {
+            command.arg("--parent").arg(std::process::id().to_string());
+            if let Some(pid) = watchdog_pid {
+                command.arg("--sentinel").arg(pid.to_string());
+            } else {
+                command.arg("--watchdog");
+            }
+        }
+        command
+    };
+    let (guard, launched) = guarded_start(
+        state,
+        ROOT,
+        &ticket,
+        (
+            &mut helper(None),
+            |pid| helper(Some(pid)),
+            |watchdog, sentinel| {
+                if acceptance {
+                    super::accept_evidence::verify_ready(
+                        state,
+                        &ticket,
+                        &name,
+                        deadline.ok_or("invalid_accept_window")?,
+                        i64::from(std::process::id()),
+                        watchdog,
+                        sentinel,
+                    )
+                } else {
+                    Ok(())
+                }
+            },
+        ),
+        VALIDATION_WINDOW,
+        || {
+            // Signal/legacy conflict after readiness still cannot start a
+            // new mutation. The durable eligible session is safely settled.
+            authorize_mutation()?;
             let clear = [tailscale.to_owned(), "set".into(), "--exit-node=".into()];
             host.mutate(&clear).map_err(|_| "exit_node_clear_failed")?;
             let (mut child, mut gate) = staged.waiting_launcher(state, &ticket)?;
@@ -259,7 +342,8 @@ pub(super) fn start(
                 return Err(error);
             }
             Ok(child)
-        })?;
+        },
+    )?;
     match launched {
         Ok(child) => {
             let now = Instant::now();
@@ -439,6 +523,15 @@ impl Live {
         host: &mut dyn Host,
     ) -> Result<(), &'static str> {
         let now = Instant::now();
+        // The watcher checks this same absolute deadline. Classify a normal
+        // expiry before attempting a heartbeat (the watcher may already have
+        // closed its pipe), not as an automatic fault rollback.
+        if self
+            .deadline
+            .is_some_and(|until| watch::wall().is_none_or(|wall| wall >= until))
+        {
+            return Err("rollback_after");
+        }
         if now >= self.next_pulse {
             self.guard
                 .heartbeat()
@@ -512,10 +605,12 @@ impl Live {
             self.health_failure,
             restore,
         );
-        match recovered? {
+        let saved = match recovered? {
             Some(supervisor) => Ok(supervisor),
             None => session::current(state, 0),
-        }
+        }?;
+        super::installed::release_authority(state, Some(&self.ticket))?;
+        Ok(saved)
     }
 }
 
@@ -634,6 +729,55 @@ mod tests {
     }
 
     #[test]
+    fn expired_trial_is_not_reported_as_watchdog_fault() {
+        let now = Instant::now();
+        let mut live = Live {
+            ticket: String::new(),
+            child: None,
+            guard: Guards::default(),
+            https: StartupHttps::default(),
+            start: now,
+            deadline: Some(1),
+            next_health: now,
+            next_pulse: now,
+            failures: 0,
+            health_failure: None,
+            failure_limit: 1,
+            active_period: Duration::from_secs(1),
+            expected_proxy: Json::Null,
+            previous_power: None,
+        };
+        struct NoHost;
+        impl Host for NoHost {
+            fn run(
+                &mut self,
+                _: &[String],
+            ) -> Result<(i32, String), super::super::trust::TakeoverError> {
+                panic!("expired trial must not observe host")
+            }
+            fn mutate(&mut self, _: &[String]) -> Result<(), super::super::trust::TakeoverError> {
+                panic!("expired trial must not mutate host")
+            }
+            fn sleep(&mut self, _: f64) {
+                panic!("expired trial must not sleep")
+            }
+            fn now(&self) -> f64 {
+                panic!("expired trial must not consult host clock")
+            }
+        }
+        let mut supervisor = Supervisor::new(phase::PHASE_ACTIVE);
+        assert_eq!(
+            live.tick(
+                Path::new("/not-a-real-state"),
+                &mut supervisor,
+                TS,
+                &mut NoHost
+            ),
+            Err("rollback_after")
+        );
+    }
+
+    #[test]
     fn discarding_a_manually_stopped_session_reaps_its_child() {
         let child = Command::new("/usr/bin/true").spawn().unwrap();
         let pid = child.id() as libc::pid_t;
@@ -641,7 +785,7 @@ mod tests {
         let mut live = Some(Live {
             ticket: String::new(),
             child: Some(child),
-            guard: Guard::default(),
+            guard: Guards::default(),
             https: StartupHttps::default(),
             start: now,
             deadline: None,

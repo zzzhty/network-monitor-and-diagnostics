@@ -146,6 +146,7 @@ pub(super) fn ticket_ok(ticket: &str) -> bool {
 
 // Used by the startup transaction once native execution is enabled. Until
 // then, the offline controller tests exercise this writer without network IO.
+#[cfg(test)]
 pub(super) fn stage_start(
     state: &Path,
     owner: u32,
@@ -153,6 +154,18 @@ pub(super) fn stage_start(
     name: &str,
     snapshot: &Json,
     deadline: Option<i64>,
+) -> Result<(), &'static str> {
+    stage_start_kind(state, owner, ticket, name, snapshot, deadline, false)
+}
+
+pub(super) fn stage_start_kind(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    name: &str,
+    snapshot: &Json,
+    deadline: Option<i64>,
+    acceptance: bool,
 ) -> Result<(), &'static str> {
     if !ticket_ok(ticket) || !super::rollback::snapshot_name_ok(name) {
         return Err("invalid_start_evidence");
@@ -194,6 +207,7 @@ pub(super) fn stage_start(
         ("snapshot_name", to_text(name)),
         ("watch_ticket", to_text(ticket)),
         ("mutation_eligible", Json::Bool(false)),
+        ("acceptance_guard", Json::Bool(acceptance)),
         (
             "rollback_deadline_unix",
             deadline.map_or(Json::Null, Json::Int),
@@ -257,6 +271,9 @@ pub(super) fn commit_start<T>(
         // hold the session lock and have not invoked the first mutation.
         let mut expired = Supervisor::new(PHASE_DIRECT);
         expired.result = Some("rollback_after".into());
+        if let Json::Object(entries) = &mut doc {
+            upsert(entries, "mutation_eligible", Json::Bool(false));
+        }
         save_outcome(state, doc, &expired)?;
         return Err("watch_deadline_expired");
     }
@@ -541,9 +558,99 @@ pub(super) fn claim_boot(
     Ok(can_start)
 }
 
+// Fence readers must use the exact staged generation, not a later global
+// pin or a state directory that merely happens to have a successful result.
+pub(super) fn fence_pending(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    snapshot: &str,
+) -> Result<bool, &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("authority_session_missing")?;
+    let (doc, sup) = read_session(state, owner)?.ok_or("authority_session_missing")?;
+    if object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+        || pinned_snapshot(&doc)? != snapshot
+    {
+        return Err("authority_generation_changed");
+    }
+    super::rollback::check_named_snapshot(state, snapshot)
+        .map_err(|_| "authority_snapshot_untrusted")?;
+    if recoverable(&sup.phase) {
+        return Ok(true);
+    }
+    // Only durable successful restoration or a never-authorized start
+    // permits moving authority to another state. Unknown results stay fenced.
+    let restored = sup.phase == PHASE_ROLLED_BACK
+        && sup.last_rollback.as_deref() == Some("rollback_restored")
+        && matches!(object_get(&doc, "rollback_checks"), Some(Json::Array(checks)) if checks.is_empty());
+    let never_mutated = sup.phase == PHASE_DIRECT
+        && object_get(&doc, "mutation_eligible") == Some(&Json::Bool(false));
+    if !restored && !never_mutated {
+        return Err("authority_recovery_unconfirmed");
+    }
+    Ok(false)
+}
+
 pub(super) fn current(state: &Path, owner: u32) -> Result<Supervisor, &'static str> {
     let _lock = lock_session(state, owner)?;
     Ok(read_session(state, owner)?.map_or_else(|| Supervisor::new(PHASE_DIRECT), |(_, sup)| sup))
+}
+
+pub(super) fn with_acceptance_outcome<T>(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    snapshot: &str,
+    action: impl FnOnce() -> T,
+) -> Result<T, &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (doc, _) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+        || pinned_snapshot(&doc)? != snapshot
+    {
+        return Err("watch_session_changed");
+    }
+    Ok(action())
+}
+
+pub(super) fn acceptance_outcome(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    snapshot: &str,
+) -> Result<Supervisor, &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+        || pinned_snapshot(&doc)? != snapshot
+    {
+        return Err("watch_session_changed");
+    }
+    Ok(sup)
+}
+
+pub(super) fn acceptance_generation(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+) -> Result<(String, i64), &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if !ticket_ok(ticket)
+        || object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+        || object_get(&doc, "acceptance_guard") != Some(&Json::Bool(true))
+        || sup.phase != PHASE_STARTING
+        || object_get(&doc, "mutation_eligible") != Some(&Json::Bool(false))
+    {
+        return Err("watch_session_changed");
+    }
+    let snapshot = pinned_snapshot(&doc)?;
+    super::rollback::check_named_snapshot(state, snapshot)
+        .map_err(|_| "watch_snapshot_unreadable")?;
+    match object_get(&doc, "rollback_deadline_unix") {
+        Some(Json::Int(deadline)) if *deadline > 0 => Ok((snapshot.into(), *deadline)),
+        _ => Err("watch_deadline_invalid"),
+    }
 }
 
 pub(super) fn watch_deadline(
@@ -616,6 +723,15 @@ pub(super) fn watch_restore(
     };
     if sup.phase != PHASE_NEEDS_ROLLBACK {
         sup.health_failure = health_failure.map(str::to_owned);
+    }
+    // Publish recovery intent before invoking any external command. If a
+    // guard is killed mid-restore, the survivor knows which generation and
+    // trigger were being recovered, and no new takeover may begin.
+    if sup.phase != PHASE_NEEDS_ROLLBACK {
+        sup.phase = PHASE_NEEDS_ROLLBACK.into();
+        sup.result = Some(reason.clone());
+        sup.last_rollback = None;
+        save_outcome(state, doc.clone(), &sup)?;
     }
     let restored = restore(name);
     sup.finish(&reason, &restored.result);

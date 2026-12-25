@@ -18,8 +18,7 @@
 `sudo /opt/nmd/nmd ...` 的明确入口。读取 system 诊断 SQLite / GUI 则必须使用
 `nmd-monitor` UID，不能以 root 替代该身份。不要给 user 安装加 sudo 来“切换 scope”。
 
-以下管理命令以安装元数据完整为前提；旧安装缺失 scope 会被拒绝，需显式 adopt，
-不会自动补记。未安装源码的快照/帮助可独立使用；读取快照时明确指定私有状态目录。
+以下管理命令以安装元数据完整为前提；缺失 scope 会被拒绝，不会自动补记。未安装源码的快照/帮助可独立使用；读取快照时明确指定私有状态目录。
 
 | 命令或入口 | 标记 / 本地写入 | 联网或运行影响 | 权限 / 恢复 |
 | --- | --- | --- | --- |
@@ -52,7 +51,7 @@
 | `nmd monitor run --config FILE --state-dir DIR [--once]` | C/N，前台采集并写历史 | 读取本机元数据；主动探测由 config 决定；Linux 的 sources-dir 可启用自动评估 | 数据所属 UID；Ctrl-C 停止，已有历史保留 |
 | `nmd source select <节点ID> --confirm` | C/N，保存并 PUT selector | 改变已部署节点的运行出口，回读确认；不重启服务 | 管理者；回切需重新确认原节点 |
 | `nmd onboard` | C，用户自己的端点文件或 `daemon.json`；失败不写 | 无参数或 `--interactive` 只在交互终端逐项询问，确认前不下载、不写。Linux：Tailscale 缺失则停。mihomo 缺失时只下载 `fetch-assets.sh` 的 deb，不 dpkg、不 setup、不 apply、不改 DNS。macOS：不下载 Tailscale；mihomo 只在用户可写目录放入单独固定版本的官方 Darwin 二进制；已有版本不兼容则停止。不加载守护，不把 `on_boot` 改成 true，不接管 | 不要 sudo。非终端请用 `--server`/`--inputs`。Windows 直接拒绝。占位地址不写 |
-| `nmd apply` / 顶层 `nmd refresh` | C/N，先记录待应用，成功后记录已应用版本 | Linux 用现有核心部署配置并验证。macOS 已安装常驻守护时，准备和预检通过后重载 root 管理器，可能回退正在进行的接管。开机策略与失败处理见 [macOS 说明](macos.md#6-记录版本) | Linux 系统权限；首次部署见 [运维手册](../runbook.md#首次部署与续接)。macOS 未安装守护时仅记录版本 |
+| `nmd apply` / 顶层 `nmd refresh` | C/N，先记录待应用，成功后记录已应用版本 | Linux 用现有核心部署配置并验证。macOS 已安装常驻守护时，准备和预检通过后重载 root 管理器，可能回退正在进行的接管。随后把仍在运行旧程序的用户采集器和面板换到已安装的程序。开机策略与失败处理见 [macOS 说明](macos.md#6-记录版本) | Linux 系统权限；首次部署见 [运维手册](../runbook.md#首次部署与续接)。macOS 未安装守护时仅记录版本 |
 | 顶层 `start/stop/restart/enable/disable` | N，mihomo 生命周期 | 不等于 monitor 服务；启停可影响流量 | root；stop 保留 Tailscale |
 | `nmd test-stop` | N/B，临时停机演练 | 停止 mihomo 后检查 Tailscale，退出时尝试恢复原运行状态，恢复可能失败 | root，已选择 exit node 时拒绝 |
 
@@ -194,7 +193,7 @@ macOS 的诊断命令包括 `nmd monitor config-check`、`run`、`status`、`nmd
 | 误切出口 | B/N：确认原节点仍可用且已部署，再 select --confirm；回读 active 并按需要 verify |
 | `node_not_deployed_apply_first` | 缓存节点未部署；先核对期望配置，再决定是否显式 apply，不能把 apply 当无条件重试 |
 | `selection_outcome_unknown_read_status_before_retry` | 先 source status 读实际选择，再决定下一动作；不直接连发 PUT |
-| apply 失败或中断 | 保留 pendingApply 和私有现场，按具体错误恢复；`.initial-deploy-pending` 的首次部署续接见 [README](../README.md#网络部署恢复与可选探测) |
+| apply 失败或中断 | 保留 pendingApply 和私有现场，按具体错误恢复；`.initial-deploy-pending` 的首次部署续接见 [Linux 指南](linux.md#网络部署恢复与可选探测) |
 | 错误部署配置 | 核对 root 私有 config.yaml.previous，修正来源期望后再显式校验/apply；备份可能含凭据，不公开 |
 | 代码更新后异常 | 无自动代码回滚；人工 Git 处理前保存改动和明确版本。回退代码不回退已部署网络配置；P02 索引可残留，旧读取器兼容 |
 | 卸载 monitor/desktop | 保留已有代码、配置、历史；只删除所属单元/链接或桌面产物，不撤销网络部署 |

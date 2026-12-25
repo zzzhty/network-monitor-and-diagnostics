@@ -33,8 +33,19 @@ class LifecycleFixture:
             self.env.pop(key, None)
         self.source.mkdir()
         (self.source / "scripts").mkdir()
-        for name in ("install.sh", "nmd", ".gitignore", "scripts/manager.py"):
+        for name in (".gitignore", "scripts/manager.py"):
             shutil.copy2(SOURCE / name, self.source / name)
+        # Explicit comparison fixtures for the retained Python implementation.
+        # The product launchers no longer accept a Python-only checkout.
+        for name, extra in (("nmd", ""), ("install.sh", " bootstrap")):
+            entry = self.source / name
+            entry.write_text(
+                '#!/usr/bin/env bash\n'
+                'set -euo pipefail\n'
+                'root=$(cd "$(dirname "$(readlink "$0" 2>/dev/null || printf "%s" "$0")")" && pwd)\n'
+                'exec python3 "$root/scripts/manager.py"' + extra + ' "$@"\n'
+            )
+            entry.chmod(0o755)
         # Model Linux for these lifecycle fixtures even on a macOS test host.
         # The production dispatcher has no environment override for this guard.
         (self.source / "scripts/nmd_platform.py").write_text('def name(): return "linux"\n')
@@ -195,15 +206,17 @@ class LifecycleTests(LifecycleFixture, unittest.TestCase):
         self.assertEqual((self.bin / "nmd").resolve(), self.source / "nmd")
         self.assertFalse(self.root.exists())
 
-    def test_streamed_installer_from_unrelated_directory(self):
+    def test_streamed_installer_rejects_python_only_checkout(self):
         result = subprocess.run(
             ["bash", "-s", "--", "--home", str(self.root), "--bin-dir", str(self.bin),
              "--manager-only", "--no-path"], input=(SOURCE / "install.sh").read_text(),
             cwd=self.base, env=dict(self.env, NMD_REPOSITORY=str(self.remote)),
             text=True, capture_output=True, timeout=20)
-        self.assert_ok(result)
-        self.assertEqual(self.git(self.root, "remote", "get-url", "origin"), str(self.remote))
-        self.assertEqual((self.bin / "nmd").resolve(), self.root / "nmd")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Rust", result.stderr)
+        self.assertFalse(self.root.exists())
+        self.assertFalse(self.events.exists())
+        self.assertFalse((self.bin / "nmd").exists())
 
     def test_default_home_and_registry_use_only_nmd_namespace(self):
         result = subprocess.run(

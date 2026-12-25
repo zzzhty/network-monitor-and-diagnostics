@@ -227,7 +227,8 @@ class ArchitectureCheckTests(unittest.TestCase):
             self.assertGreaterEqual(len(caught), 1)
             phrase = "具体软件调研中，待定"
             role = "Clash Verge Rev monitor diagnostics " + phrase
-            write(root, "README.md", role + "\n[分工](docs/platforms.md)\n")
+            english = "Clash Verge Rev monitoring and diagnostics. The long-term desktop client is still under evaluation."
+            write(root, "README.md", english + "\n[Platform roles](docs/platforms.md)\n")
             section = role + "\nClash Verge Rev 配置校验（规划）\nexternal-controller\n[分工](platforms.md)\n"
             write(root, "docs/macos.md", section)
             write(root, "docs/windows.md", section)
@@ -237,6 +238,11 @@ class ArchitectureCheckTests(unittest.TestCase):
                 section + "systemd LaunchAgent 计划任务 需按实际 Verge/mihomo 版本核对\n",
             )
             self.assertEqual([item for item in arch.check(root, EMPTY) if item.rule == "platform-docs"], [])
+            write(root, "README.md", "Clash Verge Rev monitoring and diagnostics. [Platform roles](docs/platforms.md)\n")
+            dropped = [item for item in arch.check(root, EMPTY) if item.rule == "platform-docs"]
+            self.assertEqual(len(dropped), 1)
+            self.assertIn("long-term desktop client", dropped[0].violation)
+            write(root, "README.md", english + "\n[Platform roles](docs/platforms.md)\n")
             write(root, "docs/platforms.md", section + "systemd LaunchAgent 计划任务\n")
             dropped = [item for item in arch.check(root, EMPTY) if item.rule == "platform-docs"]
             self.assertEqual(len(dropped), 1)

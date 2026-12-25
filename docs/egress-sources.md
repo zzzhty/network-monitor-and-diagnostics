@@ -132,8 +132,10 @@ YAML 重复键、别名、锚点、自定义标签、空节点列表或超出 25
 增删改、刷新和 `--defer` 只修改私有来源数据，不重启、重载或写系统网络配置。
 所有已配置订阅必须先显式刷新，并显式选择一个缓存节点后，才允许 apply。
 apply 在私有临时目录生成配置并校验实际部署字节；通过后部署无 URL 的 file providers，
-health-check=false，无 interval。核心不会另行下载订阅或定时测速。节点文件使用内容
-摘要命名；旧运行配置引用的文件不会被本次部署覆盖。config.yaml、provider 文件和
+health-check=false，无 interval。核心不会另行下载订阅或定时测速。provider 键为
+`nmd-<来源 ID>`，对应文件路径为 `./providers/<来源 ID>-<20 位小写十六进制摘要>.json`。
+部署后的探测按实际渲染路径读取文件，不给文件名添加 `nmd-` 前缀。
+旧运行配置引用的文件不会被本次部署覆盖。config.yaml、provider 文件和
 config.yaml.previous 都可能含凭据，必须私有；旧 provider 文件为回退证据保留，确认不再
 被当前或 previous 配置引用后才能人工清理，update/uninstall 不负责删除。
 核心校验输出只写入新建的 0700 临时目录内的 0600 文件，校验结束即清理，不使用安装

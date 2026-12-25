@@ -1947,6 +1947,26 @@ class CLITests(IsolatedDaemonCase):
                     patch.object(mod, "takeover", side_effect=AssertionError("takeover")):
                 self.assertEqual(mod.main(argv), 2, argv)
 
+    def test_native_trial_marker_blocks_new_legacy_cli_but_not_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "native-foreground.experimental"
+            self.assertFalse(mod.native_foreground_trial_conflict(marker))
+            marker.symlink_to(Path(tmp) / "missing")
+            self.assertTrue(mod.native_foreground_trial_conflict(marker))
+            marker.unlink()
+            marker.write_text("not even a valid marker")
+            with patch.object(mod, "NATIVE_FOREGROUND_TRIAL", marker), \
+                    patch.object(mod.os, "geteuid", return_value=0), \
+                    patch.object(mod, "_trusted_interpreter"), \
+                    patch.object(mod, "_trusted_script"), \
+                    patch.object(mod, "takeover", side_effect=AssertionError("takeover")), \
+                    patch.object(mod, "_accept", side_effect=AssertionError("accept")), \
+                    patch.object(mod, "rollback", return_value={"result": "rollback_restored"}) as restore:
+                self.assertEqual(mod.main(["accept", "--inputs", "x", "--state-dir", "y"]), 2)
+                self.assertEqual(mod.main(["takeover", "--inputs", "x"]), 2)
+                self.assertEqual(mod.main(["rollback", "--state-dir", "y"]), 0)
+                restore.assert_called_once_with("y")
+
     def test_non_root_reexec_uses_absolute_sudo(self):
         # Keep the real euid. A fake uid does not own this checkout, so the
         # trust check would refuse a path that the actual user can run.

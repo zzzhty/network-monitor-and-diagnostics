@@ -1,7 +1,7 @@
 //! Unprivileged preparation. Only explicit onboarding and geodata commands
 //! can fetch release assets. Preflight does not call either command.
-mod download;
-mod geodata;
+pub(super) mod download;
+pub(super) mod geodata;
 mod onboard;
 mod preflight;
 use super::{cli, prepare, settings};

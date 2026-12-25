@@ -75,16 +75,6 @@ options:
   --check
 "#
         }
-        "adopt" => {
-            r#"usage: nmd adopt [-h] [--home HOME] (--user | --system)
-
-options:
-  -h, --help   show this help message and exit
-  --home HOME
-  --user
-  --system
-"#
-        }
         "bootstrap" => {
             r#"usage: nmd bootstrap [-h] [--system] [--home HOME] [--repository REPOSITORY]
                      [--bin-dir BIN_DIR] [--manager-only] [--no-path]

@@ -257,25 +257,40 @@ fn uninstall(root: &Path, receipt: &Value, uid: u32) -> Result<Value> {
     Ok(json!({"result":"daemon_uninstalled"}))
 }
 
+/// The validated receipt, or null when nothing is installed.
+fn recorded(root: &Path) -> Result<Value> {
+    let (system, user) = paths();
+    crate::scope_install::plain_path(&user).map_err(|_| FOREIGN)?;
+    if cli::receipt(root)?.is_none() {
+        return Ok(Value::Null);
+    }
+    let raw = lifecycle::setting_get(root, "daemonReceipt").map_err(|_| INVALID)?;
+    let data: Value = serde_json::from_str(&raw).map_err(|_| INVALID)?;
+    if data["root"] != json!(root)
+        || data["paths"]["root_plist"] != json!(system)
+        || data["paths"]["user_plist"] != json!(user)
+    {
+        return Err(INVALID);
+    }
+    Ok(data)
+}
+pub(super) fn user_plist_path() -> PathBuf {
+    paths().1
+}
+/// The user plist, only while it is still the file this installation wrote.
+pub(super) fn owned_user_plist(root: &Path) -> Result<PathBuf> {
+    let uid = crate::output::current_euid().ok_or("not_authorized")?;
+    let path = user_plist_path();
+    if !owned(&path, uid, &recorded(root)?["files"]["user_plist"])? {
+        return Err(FOREIGN);
+    }
+    Ok(path)
+}
 fn run_locked(root: &Path, remove: bool) -> Result<Value> {
     let uid = crate::output::current_euid()
         .filter(|u| *u != 0)
         .ok_or("not_authorized")?;
-    let (system, user) = paths();
-    crate::scope_install::plain_path(&user).map_err(|_| FOREIGN)?;
-    let receipt = if cli::receipt(root)?.is_some() {
-        let raw = lifecycle::setting_get(root, "daemonReceipt").map_err(|_| INVALID)?;
-        let data: Value = serde_json::from_str(&raw).map_err(|_| INVALID)?;
-        if data["root"] != json!(root)
-            || data["paths"]["root_plist"] != json!(system)
-            || data["paths"]["user_plist"] != json!(user)
-        {
-            return Err(INVALID);
-        }
-        data
-    } else {
-        Value::Null
-    };
+    let receipt = recorded(root)?;
     if remove {
         uninstall(root, &receipt, uid)
     } else {

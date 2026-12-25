@@ -258,6 +258,15 @@ class SupervisorTests(unittest.TestCase):
         self.assertTrue(list(self.state.glob("pre-start-*.json")))
         self.assertEqual(sup.status()["takeover_active"], True)
 
+    def test_native_trial_marker_blocks_legacy_daemon_start(self):
+        table = Table()
+        sup = make_supervisor(self.state, table)
+        with patch.object(d.macos_takeover, "native_foreground_trial_conflict", return_value=True):
+            self.assertEqual(sup.dispatch({"cmd": "takeover.start"}, 0),
+                             {"error": "native_foreground_trial_conflict"})
+            self.assertEqual(sup.mutations, [])
+            self.assertFalse(list(self.state.glob("pre-start-*.json")))
+
     def test_placeholder_inputs_never_start_a_takeover(self):
         table = Table()
         config = json.loads(json.dumps(CONFIG))

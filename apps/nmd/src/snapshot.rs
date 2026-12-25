@@ -12,6 +12,7 @@ use rusqlite::{types::ValueRef, Connection, OpenFlags};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_unix() -> f64 {
@@ -94,13 +95,16 @@ fn no_data(now: f64) -> Json {
 }
 
 fn private_temp() -> Result<PathBuf, Fail> {
+    // The macOS clock ticks in microseconds, so parallel callers can read the same time.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "nmd-demo-{}-{}",
+        "nmd-demo-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&path).map_err(io_fail)?;
     #[cfg(unix)]
@@ -1255,6 +1259,37 @@ mod tests {
                 "{platform}"
             );
         }
+    }
+
+    #[test]
+    fn parallel_private_directories_never_share_a_name() {
+        let start = std::sync::Barrier::new(8);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let create = || {
+                let one = |_| {
+                    start.wait();
+                    super::private_temp()
+                };
+                (0..50).map(one).collect::<Vec<_>>()
+            };
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(create)).collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        let unique: std::collections::HashSet<_> = results.iter().flatten().collect();
+        let created = results.iter().filter(|result| result.is_ok()).count();
+        for path in &unique {
+            fs::remove_dir(path).unwrap();
+        }
+        assert_eq!(
+            unique.len(),
+            created,
+            "directories must be independently owned"
+        );
+        let failed = results.iter().filter(|result| result.is_err()).count();
+        assert_eq!(failed, 0, "of {} directories", results.len());
     }
 
     #[test]

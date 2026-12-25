@@ -114,6 +114,7 @@ SLEEP_GAP_SECONDS = 2.0
 # a dead sentinel is not restarted. Do not flip this to True.
 GUARANTEES_RESTORE_IF_WATCHDOG_DIES = False
 DAEMON_SOCKET = "/var/run/nmd-daemon.sock"
+NATIVE_FOREGROUND_TRIAL = Path("/Library/Application Support/nmd/native-foreground.experimental")
 # geoip.dat is copied only when it is already on disk. The generated config
 # does not set geodata-mode, so mihomo reads MMDB. geoip.db is one of the
 # names mihomo 1.19 equal-folds for that MMDB; leaving it out of this list
@@ -1788,6 +1789,21 @@ def _sentinel_still_running(state_dir):
     return _ready_process_running(state_dir, SENTINEL_READY_FILE)
 
 
+def native_foreground_trial_conflict(path=None):
+    """A present/unknown opt-in prevents new legacy mutation, not recovery.
+
+    An older checkout does not know this marker, so administrative retirement
+    of those entry points is still required before enabling a native trial.
+    """
+    try:
+        (NATIVE_FOREGROUND_TRIAL if path is None else Path(path)).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _daemon_conflict(path=DAEMON_SOCKET):
     """True when the root supervisor socket is present or cannot be classified.
 
@@ -3103,6 +3119,8 @@ def main(argv=None):
                 payload["failures"] = result["failures"]
             print(json.dumps(payload, ensure_ascii=False))
             return 0 if result["result"] == "rollback_restored" else 1
+        if native_foreground_trial_conflict():
+            raise TakeoverError("native_foreground_trial_conflict")
         options, rest = _parse_takeover_args(argv[1:])
         if rest:
             sys.stderr.write(HELP)

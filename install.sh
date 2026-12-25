@@ -24,8 +24,9 @@ if [[ -n $script_dir && ( -e $script_dir/apps/nmd || -e $script_dir/scripts/nmd-
   echo '缺少当前平台所需的 Rust 安装入口，请检查检出目录。' >&2
   exit 1
 fi
-if [[ -n $script_dir && -f $script_dir/scripts/manager.py && $EUID != 0 ]]; then
-  exec python3 "$script_dir/scripts/manager.py" bootstrap "$@"
+if [[ -n $script_dir && -f $script_dir/scripts/manager.py ]]; then
+  echo '安装源缺少当前平台所需的 Rust 入口。' >&2
+  exit 1
 fi
 # Streamed private-repository installs use existing Git credentials, never tokens
 # in URLs. NMD_REPOSITORY may select an authenticated SSH remote instead.
@@ -67,8 +68,6 @@ elif [[ $OSTYPE == linux* && -f "$bootstrap_dir/repo/apps/nmd/Cargo.toml" ]]; th
     exit 1
   fi
   bootstrap=("$bootstrap_dir/repo/nmd")
-elif [[ $EUID != 0 && ! -e "$bootstrap_dir/repo/apps/nmd" && ! -e "$bootstrap_dir/repo/scripts/nmd-admin.sh" && -f "$bootstrap_dir/repo/scripts/manager.py" ]]; then
-  bootstrap=(python3 "$bootstrap_dir/repo/scripts/manager.py")
 else
   echo '安装源缺少当前平台所需的 Rust 入口。' >&2
   exit 1

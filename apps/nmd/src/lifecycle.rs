@@ -119,10 +119,6 @@ pub fn update_cli(root: &Path, check_only: bool) -> i32 {
     finish(update_body(root, check_only, &live_print))
 }
 
-pub fn adopt_cli(root: &Path, system: bool) -> i32 {
-    finish(adopt_body(root, system, current_euid_or_max(), &live_print))
-}
-
 pub fn bootstrap_cli(source: &Path, options: &BootstrapOptions) -> i32 {
     #[cfg(target_os = "macos")]
     if options.system || !options.manager_only {
@@ -455,44 +451,6 @@ fn validate_candidate(root: &Path, candidate: &Path) -> Result<(), Fail> {
     Ok(())
 }
 
-fn adopt_body(root: &Path, system: bool, euid: u32, print: &dyn Fn(&str)) -> Result<(), Fail> {
-    let root = resolve_path(root);
-    let scope = if system { "system" } else { "user" };
-    if !crate::managed::recorded_home(&root)? {
-        return Err(msg(
-            "adopt 只适用于路径未变化的旧管理安装；不能直接 mv 安装目录。",
-        ));
-    }
-    if file_uid(&root)? != euid {
-        return Err(msg("必须由安装所属用户执行 adopt。"));
-    }
-    let old = setting_get(&root, "scope")?;
-    if !old.is_empty() && old != scope {
-        return Err(msg(
-            "adopt 不能切换 scope；请卸载旧 monitor 后在新路径显式安装。",
-        ));
-    }
-    let defaults = paths(scope, None)?;
-    if scope == "system" && (euid != 0 || !same_path(&root, &defaults.home)) {
-        return Err(msg(
-            "系统 adopt 要求 root-owned /opt/nmd；旧个人目录不能直接改为系统模式。",
-        ));
-    }
-    if scope == "system" {
-        crate::managed::trusted_system_tree(&root, true)?;
-    }
-    let _lock = lock(&root.join(".git/nmd.lock"))?;
-    setting_set(&root, "scope", scope)?;
-    if setting_get(&root, "configDir")?.is_empty() {
-        setting_set(&root, "configDir", &display_path(&defaults.config_dir))?;
-    }
-    if setting_get(&root, "stateDir")?.is_empty() {
-        setting_set(&root, "stateDir", &display_path(&defaults.state_dir))?;
-    }
-    print("已明确记录 scope；现有网络与监控数据未改变。\n");
-    Ok(())
-}
-
 fn bootstrap_at(source: &Path, options: &BootstrapOptions, call: &Call<'_>) -> Result<(), Fail> {
     let scope = if options.system { "system" } else { "user" };
     if scope == "user" && call.sudo_user {
@@ -702,7 +660,8 @@ fn validate_code(root: &Path) -> Result<(), Fail> {
         )?;
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if root.join("apps/nmd/Cargo.toml").is_file()
+    if !cfg!(test)
+        || root.join("apps/nmd/Cargo.toml").is_file()
         || !python_files(root)?.is_empty()
         || cfg!(target_os = "macos") && crate::release::validated_build()
     {
@@ -1038,12 +997,6 @@ fn exit_code(status: &ExitStatus) -> i32 {
     1
 }
 
-fn file_uid(path: &Path) -> Result<u32, Fail> {
-    Ok(meta_uid(
-        &fs::metadata(path).map_err(|err| py_os(&err, path))?,
-    ))
-}
-
 fn meta_uid(meta: &fs::Metadata) -> u32 {
     use std::os::unix::fs::MetadataExt;
     meta.uid()
@@ -1344,13 +1297,16 @@ impl Drop for TempDir {
 }
 
 fn unique_dir(parent: &Path, prefix: &str) -> Result<TempDir, Fail> {
+    // The macOS clock ticks in microseconds, so parallel callers can read the same time.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = parent.join(format!(
-        "{prefix}{}-{}",
+        "{prefix}{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     fs::create_dir(&path).map_err(|err| py_os(&err, &path))?;
     Ok(TempDir { path })
@@ -1811,10 +1767,14 @@ exec "$@"
         setting_set(&fix.install, "daemonReceipt", r#"{"version":1,"paths":{"root_plist":"/root","user_plist":"/user"},"files":{"root_plist":{},"user_plist":{}}}"#).unwrap();
         let called = std::cell::Cell::new(false);
         assert_eq!(
-            crate::macos::cli::apply_with(&fix.install, || {
-                called.set(true);
-                1
-            }),
+            crate::macos::cli::apply_with(
+                &fix.install,
+                || {
+                    called.set(true);
+                    1
+                },
+                || panic!("the user job was reloaded after a failed daemon restart"),
+            ),
             1
         );
         assert!(called.get());
@@ -1822,6 +1782,43 @@ exec "$@"
         assert!(setting_get(&fix.install, "appliedRevision")
             .unwrap()
             .is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_refreshes_the_user_job_only_after_the_daemon_is_recorded() {
+        use crate::macos::user_agent::{Failed, Kept};
+        let fix = Fix::new();
+        fix.bootstrap(true);
+        let apply = |outcome| {
+            let order = std::cell::RefCell::new(vec![]);
+            let code = crate::macos::cli::apply_with(
+                &fix.install,
+                || {
+                    order.borrow_mut().push("daemon");
+                    0
+                },
+                || {
+                    assert_eq!(fix.config("pendingApply"), "false");
+                    order.borrow_mut().push("user");
+                    outcome
+                },
+            );
+            (code, order.into_inner())
+        };
+        assert_eq!(apply(Ok(Kept::Current)), (0, vec![]));
+        setting_set(&fix.install, "daemonReceipt", r#"{"version":1,"paths":{"root_plist":"/root","user_plist":"/user"},"files":{"root_plist":{},"user_plist":{}}}"#).unwrap();
+        for (outcome, code) in [
+            (Ok(Kept::Reloaded), 0),
+            (Ok(Kept::NotLoaded), 0),
+            (Err(Failed::Unloaded("launchctl_start_failed")), 1),
+            (Err(Failed::LoadUnknown("launchctl_status_unavailable")), 1),
+            (Err(Failed::Unloading("launchctl_unavailable")), 1),
+        ] {
+            assert_eq!(apply(outcome), (code, vec!["daemon", "user"]));
+            assert_eq!(fix.config("pendingApply"), "false");
+            assert_eq!(fix.config("appliedRevision"), fix.head(&fix.install));
+        }
     }
 
     #[test]
@@ -2123,38 +2120,19 @@ exec "$@"
     }
 
     #[test]
-    fn adopt_records_scope_without_replacing_paths() {
+    fn incomplete_install_metadata_is_refused_without_guessing_paths() {
         let fix = Fix::new();
         fix.bootstrap(true);
         let config = fix.config("configDir");
         let state = fix.config("stateDir");
-        let printed = Mutex::new(String::new());
-        let print = |text: &str| printed.lock().unwrap().push_str(text);
-        let err = adopt_body(&fix.install, true, current_euid_or_max(), &print).unwrap_err();
-        match err {
-            Fail::Message(message) => assert!(message.contains("不能切换 scope"), "{message}"),
-            other => panic!("{other:?}"),
-        }
-        let _ = Command::new("git")
-            .arg("-C")
-            .arg(&fix.install)
-            .args(["config", "--unset", "nmd.scope"])
-            .status();
-        let err = adopt_body(&fix.install, true, current_euid_or_max(), &print).unwrap_err();
-        match err {
-            Fail::Message(message) => {
-                assert!(message.contains("不能直接改为系统模式"), "{message}")
-            }
-            other => panic!("{other:?}"),
-        }
-        adopt_body(&fix.install, false, current_euid_or_max(), &print).unwrap();
-        assert_eq!(fix.config("scope"), "user");
+        let head = fix.head(&fix.install);
+        git_ok(&fix.install, &["config", "--unset", "nmd.scope"]);
+        let err = update_body(&fix.install, false, &|_| {}).unwrap_err();
+        assert!(matches!(err, Fail::Message(message) if message.contains("scope")));
         assert_eq!(fix.config("configDir"), config);
         assert_eq!(fix.config("stateDir"), state);
-        assert_eq!(
-            printed.lock().unwrap().as_str(),
-            "已明确记录 scope；现有网络与监控数据未改变。\n"
-        );
+        assert_eq!(fix.head(&fix.install), head);
+        assert!(fix.events().is_empty());
     }
 
     #[test]

@@ -826,6 +826,8 @@ class RootSupervisor:
             return {"error": "rollback_pending"}
         if self.phase == PHASE_ACTIVE:
             return {"result": "already_active"}
+        if macos_takeover.native_foreground_trial_conflict():
+            return {"error": "native_foreground_trial_conflict"}
         seconds = None
         if rollback_after_seconds is not None:
             try:

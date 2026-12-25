@@ -93,7 +93,7 @@ Tailscale 更新或重启时，接管健康检查会区分后端未就绪、Tail
 
 用 `nmd macos daemon status` 查看 `last_health_failure`（最近导致故障的健康检查）和 `rollback_checks`（最近一次回退的失败原因，不含地址或服务名）。恢复后确认原出口的实际请求可用，再决定是否显式重新接管。实机验收只在有本地控制台的隔离 Mac 上做：用一次短重启检查接管是否保留，再用超过阈值的中断检查等待、同一快照恢复及不自动接管。
 `start` 在任务未加载时会 bootstrap，所以未加载的 root 管理器会被 `apply` 拉起。
-用户 LaunchAgent 不在这次重载里。`install`（monitor）、`adopt`、`source`、顶层网络命令
+守护重载成功后，`apply` 会检查[用户采集器和面板](#用户采集器和面板的更新)，仍在运行旧程序时重新加载它们。`install`（monitor）、`adopt`、`source`、顶层网络命令
 及 `monitor start/enable/install/...` 仍是 Linux 管理能力，在 macOS 明确报不支持。
 请勿通过直接运行 Linux 脚本尝试这些操作。
 
@@ -255,7 +255,7 @@ nmd macos daemon install
 
 旧的 Python LaunchDaemon 不会由 `install` 就地覆盖。**先用 `nmd macos daemon on-boot` 查看策略，不要先停止或卸载。** 如仍依赖开机自接管，先完成下文常驻版的准备。Rust 安装遇到 `on_boot=true` 会在写入或加载前返回 `rust_daemon_on_boot_unsupported`，不会替你关闭该设置。若已经安装旧守护，且已明确停用该策略并确认不再需要旧版的自动接管，按顺序执行 `nmd macos daemon stop`、`nmd macos daemon uninstall`、`nmd macos daemon install`。前一步失败就停止，不绕过所有权或回滚检查；卸载保留配置和状态，安装拒绝时也保留已有的 LaunchAgent 和安装收据。已使用 Rust 守护而仅升级产物时，不必卸载：构建、`daemon stop` 成功后再 `daemon install`。安装只使用匹配当前源码提交的产物，不会把旧构建当成新版本。
 
-Rust 管理器以普通用户准备文件和核对收据，通过 `sudo` 调用固定路径的系统安装工具和 launchctl，写入 `/Library/LaunchDaemons` 并 `launchctl bootstrap` 系统任务。它不改 `on_boot`。因为上一步把标志留在 false，这次加载会启动 root 管理器，但不会开始接管。用户 LaunchAgent 写好后下次登录才生效，这次不启动它。`install` 自己不做上面的预检，所以先跑预检再安装。缺配置或仍是占位地址时，install 直接拒绝。
+Rust 管理器以普通用户准备文件和核对收据，通过 `sudo` 调用固定路径的系统安装工具和 launchctl，写入 `/Library/LaunchDaemons` 并 `launchctl bootstrap` 系统任务。它不改 `on_boot`。因为上一步把标志留在 false，这次加载会启动 root 管理器，但不会开始接管。用户 LaunchAgent 写好后下次登录才生效，这次不启动它。升级时若旧的采集器和面板仍在运行，`install` 不重启它们，由随后的 `nmd apply` 换到新程序。`install` 自己不做上面的预检，所以先跑预检再安装。缺配置或仍是占位地址时，install 直接拒绝。
 
 新 plist 的 `ProgramArguments` 第一项是 root 拥有的 `/Library/Application Support/nmd/nmd`，不是检出里的 `target/debug` 或 `target/release`。安装助手把构建产物复制到那个路径，不执行源文件。复制前和启动时都检查父目录以及能被非 root 换掉的祖先：必须是真实目录、属主为 root、不是符号链接、组和其他人不可写。安装新建的目录按这个条件创建；已经存在但不满足的目录不改权限。Python 实现仍在 `scripts/`。默认构建上的 `takeover.start` 返回 `prepare_unavailable`，不清除 exit node，也不开始新的接管。完整的切网顺序仍是 `sudo nmd macos takeover`。需要脱离守护恢复时，使用下文的[独立恢复](#独立恢复)。睡眠唤醒和同秒重复回退仍未核实。
 
@@ -364,6 +364,20 @@ nmd apply
 `refresh` 同义。它记录当前版本，不改 `on_boot`。还没安装守护时不执行 sudo。已经安装时，若这次重载需要地理数据，先补齐，再做只读预检，通过后才 `nmd macos daemon restart`（先 stop 再 start）。下载或预检失败则不 stop、不 sudo。进行中的接管会被这次 stop 回退。旧 Python 守护或已启用的 Rust 常驻版可按 `on_boot` 在真正的新一次开机开始接管；重启不会替换已安装的二进制。
 
 Rust CLI 在回退检查通过并请求 `bootout` 后，会用 `launchctl print` 等待旧系统作业从 launchd 移除，最多等待 5 秒。作业仍在退出时不能直接 `bootstrap`。超时或状态不明时，`restart` 会报错并停止。先核对 `nmd macos daemon status` 和 `launchctl print system/io.github.zzzhty.nmd-daemon`。确认原网已恢复、旧作业已移除且安装仍有效后，才可用 `nmd macos daemon start` 加载已安装的守护。
+
+#### 用户采集器和面板的更新
+
+守护重载成功并记录版本后，`apply` 核对登录作业正在运行的程序文件与 `/Library/Application Support/nmd/nmd` 是否为同一份，再决定是否处理：
+
+- 程序没变时不重启。作业没有加载或没有在运行时不启动。
+- 程序已更换时，先确认 LaunchAgent 仍是安装时写入的文件，再用 `launchctl bootout` 卸载旧作业，确认移除后用 `launchctl bootstrap` 重新加载。这一步不用 sudo，不涉及守护、路由、DNS 或接管。面板会短暂断开。
+- 重新加载后，在 20 秒观察窗口内确认同一 PID 运行当前安装文件至少 2 秒才算成功（状态查询本身有独立超时）。这只确认进程及文件身份，不代表采集或面板健康。
+
+这一步失败时，`apply` 以退出码 1 结束，报告能够确认的作业状态；若卸载或加载超时、状态查询失败或作业归属不符，则停止重试，不推断旧进程仍在或新作业已停止。先只读核对 launchctl 状态，确认登录域、旧作业移除及安装文件可信后才手动恢复。守护和版本记录仍然有效，不要为此重跑 `nmd apply`，它会再次重载守护并回退接管。守护重载失败时不会处理用户作业。
+
+需要手动更新时也要先卸载再加载，不要用 `launchctl kickstart -k`。登录时加载的作业会保留旧程序的签名约束，原地重启的第一次启动会被系统以 `Launch Constraint Violation` 终止，约 10 秒后才重试。
+
+`nmd macos daemon restart` 只重载 root 管理器，不处理用户作业。
 
 Linux 的 `apply` / `refresh` 仍是原来的资源下载和网络部署，不受这些 macOS 子命令影响。
 

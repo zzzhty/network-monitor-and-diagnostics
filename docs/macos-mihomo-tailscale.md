@@ -260,7 +260,7 @@ launchctl；这些动作不改 `on_boot`。面板可以停接管，也可以把�
 这次启动被管理器当成新的一次开机，它可能开始接管。会话若停在 active、
 starting 或 needs_rollback，启动会先把那次回退做完。未安装守护时 `nmd apply`
 只记录版本，不执行 sudo。`start` 会在任务未加载时 bootstrap，因此已安装但未
-加载的 root 管理器会被 `apply` 拉起。用户 LaunchAgent 不在这次重载里。
+加载的 root 管理器会被 `apply` 拉起。守护重载成功后，仍在运行旧程序的[用户采集器和面板](macos.md#用户采集器和面板的更新)会重新加载，没有运行时不启动。
 显式只读入口是 `nmd macos preflight --tier readonly|daemon|takeover`：面板档
 不要求 mihomo；守护档在 start/restart 之前；接管档在改网络之前。`fail` 和
 `unknown` 都不继续。终端里这条命令逐项显示进度并在末尾给中文摘要；管道默认输出 JSON，

@@ -40,4 +40,9 @@ chmod g+w "$release"
 if "$cli" version --build; then exit 1; fi
 ./nmd update --home "$root"
 [[ $("$cli" version --build) == "NMD_BUILD_REVISION=$revision;" ]]
+# Streamed installs now require a validated Rust artifact too.
+stream_root="$HOME/流式 安装"
+NMD_LINUX_BINARY="$PWD/apps/nmd/target/release/nmd" bash -s -- \
+  --manager-only --no-path --home "$stream_root" --bin-dir "$HOME/stream-bin" < install.sh
+[[ $("$HOME/stream-bin/nmd" version --build) == "NMD_BUILD_REVISION=$revision;" ]]
 [[ ! -e "$HOME/interpreter-called" ]]

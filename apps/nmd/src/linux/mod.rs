@@ -77,7 +77,7 @@ pub(super) fn other(root: &Path, args: &[OsString]) -> i32 {
         ("onboard", _) => return onboard::run(root, tail),
         ("install-cli", []) => lifecycle::repair_links(root),
         ("monitor" | "gui" | "machine", _) => return crate::usage::diagnostic(root, cmd, tail),
-        ("bootstrap" | "adopt" | "update", _) => return invalid(cmd, "invalid arguments"),
+        ("bootstrap" | "update", _) => return invalid(cmd, "invalid arguments"),
         ("channel" | "source", _) => return crate::egress::cli::run(root, &args[1..]),
         ("demo", _) => Err(Fail::Message(
             "没有 demo 命令。合成数据用 nmd gui --dry-run，或 nmd monitor status --dry-run。"

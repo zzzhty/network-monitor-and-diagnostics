@@ -6,7 +6,9 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -134,6 +136,11 @@ fn run_upgrade_recovery(exe: &Path, args: &[OsString]) -> i32 {
         Err(code) => return error_line(code),
     };
     let complete = sup.phase == super::phase::PHASE_ROLLED_BACK;
+    if apply && complete {
+        if let Err(code) = release_authority(state, None) {
+            return error_line(code);
+        }
+    }
     let result = if apply {
         sup.last_rollback
             .as_deref()
@@ -165,11 +172,71 @@ fn run_installed(exe: &Path, args: &[OsString]) -> i32 {
         return error_line(message);
     }
     #[cfg(target_os = "macos")]
+    if let [platform, action, rest @ ..] = args {
+        if platform == "macos" && action == "foreground-run" {
+            return super::foreground_resources::run_installed(rest);
+        }
+        if platform == "macos" && (action == "foreground-check" || action == "foreground-stage") {
+            return super::foreground_resources::check_installed(
+                rest,
+                action == "foreground-stage",
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
     if let [platform, daemon, action, rest @ ..] = args {
         if platform == "macos" && daemon == "daemon" {
             if let Some(name @ ("takeover-start" | "rearm-on-boot")) = action.to_str() {
                 return super::control::privileged_request(name, rest);
             }
+        }
+    }
+    if let [platform, daemon, action, state_flag, state, ticket_flag, ticket, parent_flag, parent, tail @ ..] =
+        args
+    {
+        if platform == "macos"
+            && daemon == "daemon"
+            && action == "accept-guard"
+            && state_flag == "--state-dir"
+            && ticket_flag == "--ticket"
+            && parent_flag == "--parent"
+        {
+            if current_euid() != Some(0) {
+                return error_line("not_authorized");
+            }
+            let Some(ticket) = ticket.to_str() else {
+                return error_line("invalid_arguments");
+            };
+            let Some(parent) = parent.to_str().and_then(|value| value.parse::<i64>().ok()) else {
+                return error_line("invalid_arguments");
+            };
+            let role = match tail {
+                [kind] if kind == "--watchdog" => super::accept_evidence::Role::Watchdog,
+                [kind, pid] if kind == "--sentinel" => {
+                    let Some(pid) = pid.to_str().and_then(|value| value.parse::<i64>().ok()) else {
+                        return error_line("invalid_arguments");
+                    };
+                    super::accept_evidence::Role::Sentinel(pid)
+                }
+                _ => return error_line("invalid_arguments"),
+            };
+            let state = Path::new(state);
+            return match super::accept_evidence::run(
+                state,
+                0,
+                ticket,
+                (parent, role),
+                std::io::stdin(),
+                std::io::stdout(),
+                |pin| restore_session(state, pin, true),
+            ) {
+                Ok(true) => match release_authority(state, Some(ticket)) {
+                    Ok(()) => 0,
+                    Err(code) => error_line(code),
+                },
+                Ok(false) => error_line("rollback_incomplete"),
+                Err(code) => error_line(code),
+            };
         }
     }
     match parse_command(args) {
@@ -197,7 +264,10 @@ fn run_installed(exe: &Path, args: &[OsString]) -> i32 {
                 std::io::stdout(),
                 |name| restore_session(&state, name, true),
             ) {
-                Ok(true) => 0,
+                Ok(true) => match release_authority(&state, Some(&ticket)) {
+                    Ok(()) => 0,
+                    Err(code) => error_line(code),
+                },
                 Ok(false) => error_line("rollback_incomplete"),
                 Err(code) => error_line(code),
             }
@@ -344,6 +414,52 @@ pub(super) fn elevate(args: &[&std::ffi::OsStr]) -> i32 {
     error_line("sudo_failed")
 }
 
+// Global controller exclusion is separate from the session lock: two
+// distinct state directories still target the same OS network. Never remove
+// this inode on release, as another controller may already hold it open.
+// This prevents concurrent native supervisors; the authority record
+// separately persists the exact unfinished generation across controller death.
+fn operation_lock(path: &Path, owner: u32) -> Result<fs::File, &'static str> {
+    private_lock(path, owner, true)
+}
+
+pub(super) fn private_lock(
+    path: &Path,
+    owner: u32,
+    nonblocking: bool,
+) -> Result<fs::File, &'static str> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "native_controller_lock_unavailable")?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "native_controller_lock_unavailable")?;
+    if !meta.is_file() || meta.uid() != owner || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+        return Err("native_controller_lock_untrusted");
+    }
+    let flags = libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 };
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Err("native_controller_busy");
+        }
+    }
+    Ok(file)
+}
+
+pub(super) fn installed_operation_lock() -> Result<fs::File, &'static str> {
+    let path = Path::new(super::plist::INSTALLED_DAEMON).with_file_name("controller.lock");
+    super::plist::ancestors_trusted(&ancestor_metas(&path)?)?;
+    operation_lock(&path, 0)
+}
+
 fn supervise(config: &Path, state: &Path, home: &Path) -> i32 {
     if current_euid() != Some(0) {
         return elevate(&[
@@ -361,6 +477,15 @@ fn supervise(config: &Path, state: &Path, home: &Path) -> i32 {
     if is_checkout_build(home) {
         return error_line("checkout_binary_refused");
     }
+    let _controller = match installed_operation_lock() {
+        Ok(lock) => lock,
+        Err(code) => return error_line(code),
+    };
+    if let Err(code) =
+        super::authority::Authority::installed().and_then(|authority| authority.admit(state, true))
+    {
+        return error_line(code);
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(i64::MAX, |elapsed| {
@@ -370,9 +495,139 @@ fn supervise(config: &Path, state: &Path, home: &Path) -> i32 {
         restore_session(state, snapshot, true)
     });
     match recovery {
-        Ok(supervisor) => serve_socket(config, state, supervisor),
+        Ok(supervisor) => match release_authority(state, None) {
+            Ok(()) => serve_socket(config, state, supervisor),
+            Err(code) => error_line(code),
+        },
         Err(error) => error_line(error),
     }
+}
+
+pub(super) fn release_authority(state: &Path, ticket: Option<&str>) -> Result<(), &'static str> {
+    super::authority::Authority::installed()?.release(state, ticket)
+}
+
+#[cfg(target_os = "macos")]
+fn foreground_loop(
+    mut stopped: impl FnMut() -> bool,
+    mut tick: impl FnMut() -> Result<(), &'static str>,
+    mut wait: impl FnMut(),
+) -> &'static str {
+    loop {
+        if stopped() {
+            return "manual_stop";
+        }
+        if let Err(reason) = tick() {
+            return reason;
+        }
+        wait();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn run_foreground(
+    state: &Path,
+    document: &Json,
+    request: &Json,
+    accept: bool,
+    final_legacy_check: impl Fn() -> Result<(), &'static str>,
+) -> Result<i32, &'static str> {
+    if !super::live::enabled() {
+        return Err("prepare_unavailable");
+    }
+    let seconds = super::prepare::rollback_window(request)?.ok_or("experimental_timer_required")?;
+    let tailscale = first_tailscale();
+    if !super::mihomo::trusted_root_executable(Path::new(&tailscale)) {
+        return Err("native_tailscale_untrusted");
+    }
+    STOP.store(false, Ordering::SeqCst);
+    unsafe {
+        let handler = on_signal as *const () as usize;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+    final_legacy_check()?;
+    if STOP.load(Ordering::SeqCst) {
+        return Err("foreground_cancelled");
+    }
+    let mut host = ShellHost::new();
+    let mut supervisor = Supervisor::new(super::phase::PHASE_DIRECT);
+    let started = super::live::start(
+        state,
+        document,
+        if accept {
+            super::live::Intent::Acceptance(request)
+        } else {
+            super::live::Intent::Manual(request)
+        },
+        &tailscale,
+        &mut host,
+        |event| match event {
+            super::live::StartEvent::Staged(_) => {
+                supervisor = Supervisor::new(super::phase::PHASE_STARTING)
+            }
+            super::live::StartEvent::Restoring(reason) => {
+                supervisor = Supervisor::new(super::phase::PHASE_NEEDS_ROLLBACK);
+                supervisor.result = Some(reason.into());
+            }
+        },
+        (
+            || {
+                if STOP.load(Ordering::SeqCst) {
+                    return Err("foreground_cancelled");
+                }
+                final_legacy_check()
+            },
+            |pin| restore_session(state, pin, true),
+        ),
+    );
+    let mut active = match started {
+        Ok(active) => active,
+        Err(error) => {
+            release_authority(state, None)?;
+            return Err(error);
+        }
+    };
+    let outcome = foreground_loop(
+        || STOP.load(Ordering::SeqCst),
+        || active.tick(state, &mut supervisor, &tailscale, &mut host),
+        || std::thread::sleep(Duration::from_millis(100)),
+    );
+    let saved = active.finish(state, outcome, |pin| restore_session(state, pin, true))?;
+    let reason = saved.result.as_deref().unwrap_or(outcome);
+    let status = saved
+        .last_rollback
+        .as_deref()
+        .unwrap_or("rollback_incomplete");
+    // This is explicitly a native diagnostic receipt, not the legacy
+    // takeover-run/accept sentinel receipt schema.
+    let report = Json::object([
+        ("schema_version", Json::Int(1)),
+        ("kind", Json::String("macos_native_foreground".into())),
+        ("seconds", Json::Int(seconds)),
+        ("phase", Json::String(saved.phase.clone())),
+        ("result", Json::String(status.into())),
+        ("reason", Json::String(reason.into())),
+        ("guarantees_restore_if_watchdog_dies", Json::Bool(false)),
+        (
+            "guarantees_restore_if_watchdog_and_sampler_die",
+            Json::Bool(false),
+        ),
+    ]);
+    let report = dumps(&report, Some(2)).map_err(|_| "foreground_receipt_invalid")?;
+    if writeln!(std::io::stdout(), "{report}").is_err() {
+        return Err("foreground_receipt_unavailable");
+    }
+    Ok(foreground_exit(&saved, reason))
+}
+
+#[cfg(target_os = "macos")]
+fn foreground_exit(saved: &Supervisor, reason: &str) -> i32 {
+    i32::from(
+        saved.phase != super::phase::PHASE_ROLLED_BACK
+            || saved.last_rollback.as_deref() != Some("rollback_restored")
+            || !matches!(reason, "manual_stop" | "rollback_after"),
+    )
 }
 
 fn serve_socket(config: &Path, state: &Path, mut supervisor: Supervisor) -> i32 {
@@ -476,6 +731,9 @@ fn serve_socket(config: &Path, state: &Path, mut supervisor: Supervisor) -> i32 
                         });
                         if let Ok(recovery) = result {
                             *guard = recovery;
+                            if let Err(code) = release_authority(state, None) {
+                                let _ = error_line(code);
+                            }
                         }
                     }
                 }
@@ -863,7 +1121,7 @@ fn begin_live(
         &tailscale,
         &mut ShellHost::new(),
         |event| report_start(server, boot, supervisor, event),
-        |pin| restore_session(state, pin, true),
+        (|| Ok(()), |pin| restore_session(state, pin, true)),
     );
     match started {
         Ok(started) => {
@@ -874,6 +1132,7 @@ fn begin_live(
             if let Ok(saved) = super::session::current(state, 0) {
                 *supervisor = saved;
             }
+            release_authority(state, None)?;
             Err(error)
         }
     }
@@ -980,13 +1239,22 @@ fn restore_session(state: &Path, snapshot: &str, await_tailnet: bool) -> super::
 }
 
 fn stop_json(supervisor: &mut Supervisor, state: &Path) -> Json {
+    // A plain status-only stop has no native session to release.
+    let had_session = super::phase::recoverable(&supervisor.phase);
     match super::session::stop(state, 0, supervisor, |snapshot| {
         restore_session(state, snapshot, false)
     }) {
-        Ok(result) => Json::object([
-            ("result", Json::String(result)),
-            ("reason", Json::String("manual_stop".into())),
-        ]),
+        Ok(result) => match if had_session || supervisor.phase == super::phase::PHASE_ROLLED_BACK {
+            release_authority(state, None)
+        } else {
+            Ok(())
+        } {
+            Ok(()) => Json::object([
+                ("result", Json::String(result)),
+                ("reason", Json::String("manual_stop".into())),
+            ]),
+            Err(code) => Json::object([("error", Json::String(code.into()))]),
+        },
         Err(code) => Json::object([("error", Json::String(code.into()))]),
     }
 }
@@ -1388,8 +1656,23 @@ pub(super) fn rollback_command(state: &Path) -> i32 {
             state.as_os_str(),
         ]);
     }
-    let mut host = ShellHost::new();
-    match rollback(state, &mut host, &first_tailscale()) {
+    let authority = match super::authority::Authority::installed() {
+        Ok(value) => value,
+        Err(code) => return error_line(code),
+    };
+    match authority.manual_rollback(
+        state,
+        || rollback(state, &mut ShellHost::new(), &first_tailscale()),
+        |pin| {
+            rollback_snapshot(
+                state,
+                &mut ShellHost::new(),
+                &first_tailscale(),
+                Some(pin),
+                true,
+            )
+        },
+    ) {
         Ok(report) => {
             emit_report(&report);
             if report.result == "rollback_restored" {
@@ -1615,6 +1898,90 @@ fn run_user(config: &Path, home: &Path) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn isolated_foreground_loop_stops_on_signal_or_preserves_failure_reason() {
+        use std::cell::Cell;
+        let ticks = Cell::new(0);
+        let waits = Cell::new(0);
+        let reason = foreground_loop(
+            || ticks.get() == 2,
+            || {
+                ticks.set(ticks.get() + 1);
+                Ok(())
+            },
+            || waits.set(waits.get() + 1),
+        );
+        assert_eq!(reason, "manual_stop");
+        assert_eq!(ticks.get(), 2);
+        assert_eq!(waits.get(), 2);
+        for reason in [
+            "rollback_after",
+            "critical_failures",
+            "watchdog_channel_lost",
+            "ready_timeout",
+        ] {
+            assert_eq!(
+                foreground_loop(
+                    || false,
+                    || Err(reason),
+                    || panic!("wait after terminal tick")
+                ),
+                reason
+            );
+        }
+        for reason in [
+            "manual_stop",
+            "rollback_after",
+            "critical_failures",
+            "watchdog_channel_lost",
+        ] {
+            let mut sup = Supervisor::new(super::super::phase::PHASE_ACTIVE);
+            assert_eq!(foreground_exit(&sup, reason), 1);
+            sup.finish(reason, "rollback_restored");
+            assert_eq!(
+                foreground_exit(&sup, reason),
+                i32::from(!matches!(reason, "manual_stop" | "rollback_after"))
+            );
+            sup.finish(reason, "rollback_incomplete");
+            assert_eq!(foreground_exit(&sup, reason), 1);
+        }
+    }
+
+    #[test]
+    fn native_controller_lock_excludes_other_state_and_rejects_aliases() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("nmd-operation-lock-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("controller.lock");
+        let uid = unsafe { libc::geteuid() };
+        let first = operation_lock(&path, uid).unwrap();
+        assert_eq!(
+            operation_lock(&path, uid).err(),
+            Some("native_controller_busy")
+        );
+        drop(first);
+        drop(operation_lock(&path, uid).unwrap());
+        let alias = dir.join("alias");
+        symlink(&path, &alias).unwrap();
+        assert!(operation_lock(&alias, uid).is_err());
+        fs::remove_file(&alias).unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        assert_eq!(
+            operation_lock(&path, uid).err(),
+            Some("native_controller_lock_untrusted")
+        );
+        fs::remove_file(&alias).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            operation_lock(&path, uid).err(),
+            Some("native_controller_lock_untrusted")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn installed_rollback_accepts_only_an_explicit_state_argument() {

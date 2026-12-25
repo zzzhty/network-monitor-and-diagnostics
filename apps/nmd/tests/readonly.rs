@@ -333,7 +333,7 @@ assert obj["generated_at"] + 5 >= last
 #[test]
 fn retired_exit_node_commands_are_unknown_before_manager_access() {
     let empty = Temp::new("empty-path");
-    for command in ["cutover", "rollback"] {
+    for command in ["cutover", "rollback", "adopt"] {
         for args in [vec![command], vec![command, "--help"]] {
             let output = run_bin(&args, &[("PATH", empty.path())]);
             assert_eq!(output.code, 2, "{args:?} {}", lossy(&output.stderr));
@@ -601,10 +601,10 @@ fn packed_branch_commit_rebuilds_embedded_revision_in_place() {
 }
 
 fn install_binary(root: &Path) -> PathBuf {
-    fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::create_dir_all(root.join("apps/nmd")).unwrap();
     fs::write(
-        root.join("scripts/manager.py"),
-        b"# phase 2 checkout marker\n",
+        root.join("apps/nmd/Cargo.toml"),
+        b"# native checkout marker\n",
     )
     .unwrap();
     fs::write(root.join("nmd"), b"#!/bin/sh\nexit 0\n").unwrap();

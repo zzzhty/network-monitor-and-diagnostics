@@ -64,11 +64,6 @@ pub enum Route {
         check: bool,
     },
     #[cfg(unix)]
-    Adopt {
-        home: Option<PathBuf>,
-        system: bool,
-    },
-    #[cfg(unix)]
     Bootstrap {
         system: bool,
         home: Option<PathBuf>,
@@ -300,11 +295,6 @@ pub fn execute(args: &[OsString]) -> i32 {
             None => with_checkout(|root| crate::lifecycle::update_cli(root, check)),
         },
         #[cfg(unix)]
-        Route::Adopt { home, system } => match home {
-            Some(home) => crate::lifecycle::adopt_cli(&home, system),
-            None => with_checkout(|root| crate::lifecycle::adopt_cli(root, system)),
-        },
-        #[cfg(unix)]
         Route::Bootstrap {
             system,
             home,
@@ -382,10 +372,19 @@ fn delegate(args: &[OsString]) -> i32 {
         return 1;
     };
     #[cfg(target_os = "macos")]
-    if !matches!(args, [cmd, subcommand, ..] if cmd == "macos"
-        && matches_any(subcommand, &["accept", "takeover", "rollback-watch", "rollback-sentinel"]))
     {
-        return crate::macos::arguments::other(&checkout, args);
+        if matches!(args, [platform, action, ..] if platform == "macos" && action == "foreground-prepare")
+        {
+            return crate::macos::foreground_resources::user_prepare(&args[2..]);
+        }
+        if !crate::macos::foreground::handles(args) {
+            return crate::macos::arguments::other(&checkout, args);
+        }
+        if let Some(code) = crate::macos::foreground::validate(args) {
+            return code;
+        }
+        // Valid mutating requests still use the explicit foreground controller
+        // until native start, independent watch and sentinel parity is verified.
     }
     exec_python(&checkout, args)
 }
@@ -617,9 +616,6 @@ fn linux_lifecycle(args: &[OsString]) -> Option<Route> {
     if head == "update" {
         return parse_update(&args[1..]);
     }
-    if head == "adopt" {
-        return parse_adopt(&args[1..]);
-    }
     if head == "bootstrap" {
         return parse_bootstrap(&args[1..]);
     }
@@ -651,44 +647,6 @@ fn parse_update(args: &[OsString]) -> Option<Route> {
         }
     }
     Some(Route::Update { home, check })
-}
-
-#[cfg(unix)]
-fn parse_adopt(args: &[OsString]) -> Option<Route> {
-    let mut user = false;
-    let mut system = false;
-    let mut home = None;
-    let mut index = 0;
-    while index < args.len() {
-        if eat_bool(args, &mut index, "--user").ok()? {
-            if user || system {
-                return None;
-            }
-            user = true;
-            continue;
-        }
-        if eat_bool(args, &mut index, "--system").ok()? {
-            if user || system {
-                return None;
-            }
-            system = true;
-            continue;
-        }
-        match eat_path(args, &mut index, "--home") {
-            Ok(Some(path)) => {
-                if home.is_some() {
-                    return None;
-                }
-                home = Some(path);
-            }
-            Ok(None) => return None,
-            Err(()) => return None,
-        }
-    }
-    if user == system {
-        return None;
-    }
-    Some(Route::Adopt { home, system })
 }
 
 #[cfg(unix)]
@@ -1125,20 +1083,14 @@ mod tests {
         );
         assert_eq!(
             route(&owned(&["adopt", "--user"]), Some(0)),
-            Route::Adopt {
-                home: None,
-                system: false
-            }
+            Route::Delegate
         );
         assert_eq!(
             route(
                 &owned(&["adopt", "--home=/tmp/nmd", "--system"]),
                 Some(1000)
             ),
-            Route::Adopt {
-                home: Some(std::path::PathBuf::from("/tmp/nmd")),
-                system: true
-            }
+            Route::Delegate
         );
         assert_eq!(
             route(&owned(&["bootstrap"]), Some(1000)),

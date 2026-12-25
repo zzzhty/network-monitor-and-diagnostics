@@ -4,9 +4,13 @@
 //! Unprivileged CLI commands use the socket or private configuration.
 //! Independent rollback also enters through the fixed installed binary.
 
+#[cfg(unix)]
+mod accept_evidence;
 mod allow;
 #[cfg(target_os = "macos")]
 pub(crate) mod arguments;
+#[cfg(unix)]
+mod authority;
 #[cfg(target_os = "macos")]
 pub(crate) mod cli;
 #[cfg(target_os = "macos")]
@@ -16,7 +20,13 @@ mod deploy;
 #[cfg(target_os = "macos")]
 mod desktop;
 #[cfg(target_os = "macos")]
+pub(crate) mod foreground;
+#[cfg(target_os = "macos")]
+pub(crate) mod foreground_resources;
+#[cfg(target_os = "macos")]
 mod setup;
+#[cfg(target_os = "macos")]
+pub(crate) mod user_agent;
 
 /// A macOS path is absolute when it starts with `/`.
 ///

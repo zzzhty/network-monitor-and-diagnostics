@@ -9,7 +9,6 @@ ExecStart="/home/alice/.nmd/nmd" monitor run --config "/home/alice/.config/nmd/m
 Restart=on-failure
 RestartSec=5s
 UMask=0077
-Environment=PYTHONDONTWRITEBYTECODE=1
 NoNewPrivileges=true
 
 [Install]

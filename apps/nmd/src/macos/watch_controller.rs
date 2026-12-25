@@ -1,9 +1,9 @@
-//! Parent half of the independent guard. This is intentionally not invoked
-//! from production start until Mihomo validation and the full supervised
-//! lifecycle are wired. Stage and commit are tested against an actual child.
+//! Parent half of the independent guard. Both detached watchers must
+//! acknowledge the same staged generation before mutation is permitted.
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -18,6 +18,16 @@ pub(super) struct Guard {
 
 impl Guard {
     fn spawn(command: &mut Command, ready_timeout: Duration) -> Result<Self, &'static str> {
+        // A terminal signal or controller process-group kill must not also
+        // destroy either independent recovery process.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -120,25 +130,59 @@ fn read_ready(pipe: &mut (impl Read + AsRawFd), timeout: Duration) -> Result<boo
 // Call only after the candidate geodata/config/executable have been
 // validated. The caller must keep Guard alive and pulse from its event loop;
 // a returned mutation error still requires the same snapshot to be restored.
+#[cfg_attr(test, derive(Default))]
+pub(super) struct Guards(Vec<Guard>);
+
+impl Guards {
+    pub(super) fn heartbeat(&mut self) -> Result<(), &'static str> {
+        if self.0.is_empty() {
+            return Err("watch_not_running");
+        }
+        for guard in &mut self.0 {
+            guard.heartbeat()?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn guarded_start<T>(
     state: &Path,
     owner: u32,
     ticket: &str,
-    command: &mut Command,
+    commands: (
+        &mut Command,
+        impl FnOnce(u32) -> Command,
+        impl FnOnce(u32, u32) -> Result<(), &'static str>,
+    ),
     ready_timeout: Duration,
     mutation: impl FnOnce() -> T,
-) -> Result<(Guard, T), &'static str> {
+) -> Result<(Guards, T), &'static str> {
     let start = (|| {
-        let mut guard = Guard::spawn(command, ready_timeout)?;
+        let mut guards = Guards(Vec::with_capacity(2));
+        let deadline = Instant::now() + ready_timeout;
+        let (primary, second, verify) = commands;
+        guards.0.push(Guard::spawn(primary, ready_timeout)?);
+        let pid = guards.0[0].child.as_ref().ok_or("watch_not_running")?.id();
+        let mut secondary = second(pid);
+        {
+            let command = &mut secondary;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("watch_not_ready");
+            }
+            guards.0.push(Guard::spawn(command, left)?);
+        }
+        let secondary_pid = guards.0[1].child.as_ref().ok_or("watch_not_running")?.id();
+        verify(pid, secondary_pid)?;
         let result = session::commit_start(
             state,
             owner,
             ticket,
             watch::wall,
-            || guard.heartbeat(),
+            || guards.heartbeat(),
             mutation,
         )?;
-        Ok((guard, result))
+        Ok((guards, result))
     })();
     if start.is_err() {
         // This does nothing once mutation eligibility was durably recorded.
@@ -209,7 +253,8 @@ doc=json.loads((room/'daemon-session.json').read_text())
 assert doc['watch_ticket']==sys.argv[2] and doc['phase']=='starting'
 assert doc['mutation_eligible'] is False
 assert (room/doc['snapshot_name']).stat().st_nlink == 1
-(room/'ready-witness').touch()
+assert os.getsid(0) == os.getpid() == os.getpgid(0)
+(room/('ready-witness-'+str(os.getpid()))).touch()
 os.write(1,b'R')
 while os.read(0,1):
     pass
@@ -228,10 +273,20 @@ while os.read(0,1):
             &temp.0,
             temp.owner(),
             TICKET,
-            &mut helper(&temp.0),
+            (&mut helper(&temp.0), |_| helper(&temp.0), |_, _| Ok(())),
             Duration::from_secs(3),
             || {
-                assert!(temp.0.join("ready-witness").is_file());
+                let witnesses = fs::read_dir(&temp.0)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("ready-witness-")
+                    })
+                    .count();
+                assert_eq!(witnesses, 2);
                 let saved = temp.journal();
                 assert!(saved.contains(r#""mutation_eligible": true"#));
                 let pin = fs::read_to_string(temp.0.join("rollback-pin.json")).unwrap();
@@ -242,7 +297,9 @@ while os.read(0,1):
         .unwrap();
         assert_eq!(result, 17);
         guard.heartbeat().unwrap();
-        assert!(guard.wait_after_eof().unwrap().success());
+        for watcher in guard.0 {
+            assert!(watcher.wait_after_eof().unwrap().success());
+        }
     }
 
     #[test]
@@ -255,7 +312,7 @@ while os.read(0,1):
             &a.0,
             a.owner(),
             TICKET,
-            &mut invalid,
+            (&mut helper(&a.0), |_| invalid, |_, _| Ok(())),
             Duration::from_secs(2),
             || panic!("invalid watchdog acknowledgement"),
         );
@@ -270,7 +327,7 @@ while os.read(0,1):
             &b.0,
             b.owner(),
             TICKET,
-            &mut helper(&b.0),
+            (&mut helper(&b.0), |_| helper(&b.0), |_, _| Ok(())),
             Duration::from_secs(2),
             || panic!("expired start authority"),
         );
@@ -311,7 +368,7 @@ while os.read(0,1):
             &temp.0,
             temp.owner(),
             TICKET,
-            &mut helper(&temp.0),
+            (&mut helper(&temp.0), |_| helper(&temp.0), |_, _| Ok(())),
             Duration::from_secs(2),
             || {},
         )
@@ -326,7 +383,9 @@ while os.read(0,1):
             ),
             Err("watch_session_changed")
         );
-        assert!(guard.wait_after_eof().unwrap().success());
+        for watcher in guard.0 {
+            assert!(watcher.wait_after_eof().unwrap().success());
+        }
     }
 
     #[test]

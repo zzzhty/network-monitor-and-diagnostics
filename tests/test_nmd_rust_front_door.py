@@ -190,6 +190,23 @@ class ShimPolicyTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertFalse(capture.exists())
 
+    def test_python_only_checkout_is_rejected_without_interpreter(self):
+        self.assert_non_root()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry = _write(root / "nmd", NMD.read_text(encoding="utf-8"))
+            installer = _write(root / "install.sh", (ROOT / "install.sh").read_text(encoding="utf-8"))
+            _write(root / "scripts/manager.py", "# legacy fixture\n")
+            capture = root / "called"
+            _write(root / "bin/python3", '#!/bin/sh\ntouch "$NMD_TEST_CAPTURE"\nexit 99\n')
+            env = dict(os.environ, PATH=f"{root}/bin:/usr/bin:/bin",
+                       NMD_TEST_CAPTURE=str(capture))
+            for command in ([str(entry), "version"], [str(installer), "--manager-only"]):
+                result = _run(command, env=env, cwd=root)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Rust", result.stderr)
+                self.assertFalse(capture.exists())
+
     @unittest.skipUnless(sys.platform == "darwin", "macOS recovery entry")
     def test_independent_rollback_ignores_checkout_and_forwards_only_to_installed_binary(self):
         self.assert_non_root()
@@ -435,7 +452,6 @@ cp "$CANDIDATE" "$2/release/nmd"
             ["update", "--check"],
             ["install"],
             ["monitor", "install"],
-            ["adopt", "--user"],
             ["bootstrap", "--system"],
         ]
         with tempfile.TemporaryDirectory() as tmp:

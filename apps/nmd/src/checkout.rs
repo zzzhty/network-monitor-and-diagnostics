@@ -2,7 +2,7 @@
 //!
 //! The binary lives at `apps/nmd/target/<profile>/nmd`. The nearest ancestor
 //! with the launcher and CLI manifest owns native commands. The manager
-//! marker remains supported for old installation layouts during migration.
+//! marker remains supported only on platforms with unfinished migration.
 
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,8 @@ pub fn find_checkout(start: &Path) -> Option<PathBuf> {
 
 fn is_checkout(dir: &Path) -> bool {
     dir.join("nmd").is_file()
-        && (dir.join("apps/nmd/Cargo.toml").is_file() || dir.join("scripts/manager.py").is_file())
+        && (dir.join("apps/nmd/Cargo.toml").is_file()
+            || (!cfg!(target_os = "linux") && dir.join("scripts/manager.py").is_file()))
 }
 
 pub fn canonical(path: &Path) -> PathBuf {
@@ -87,19 +88,30 @@ mod tests {
     }
 
     #[test]
-    fn nearest_ancestor_with_manager_and_entry_wins() {
+    fn nearest_ancestor_with_native_manifest_and_entry_wins() {
         let temp = Temp::new();
         let root = &temp.0;
         touch(&root.join("nmd"));
-        touch(&root.join("scripts/manager.py"));
+        touch(&root.join("apps/nmd/Cargo.toml"));
         let binary = root.join("apps/nmd/target/debug/nmd");
         touch(&binary);
         assert_eq!(find_checkout(&binary), Some(root.clone()));
 
         let nested = root.join("apps/nmd");
         touch(&nested.join("nmd"));
-        touch(&nested.join("scripts/manager.py"));
+        touch(&nested.join("apps/nmd/Cargo.toml"));
         assert_eq!(find_checkout(&binary), Some(nested));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn manager_only_marker_is_no_longer_a_linux_checkout() {
+        let temp = Temp::new();
+        touch(&temp.0.join("nmd"));
+        touch(&temp.0.join("scripts/manager.py"));
+        let binary = temp.0.join("apps/nmd/target/debug/nmd");
+        touch(&binary);
+        assert_eq!(find_checkout(&binary), None);
     }
 
     #[test]

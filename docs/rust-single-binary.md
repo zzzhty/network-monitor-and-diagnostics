@@ -12,7 +12,7 @@
 
 **验收边界**　按应用实际执行的路径验收，包括错误处理、后台服务和独立恢复。已迁移路径不得新增解释器依赖或失败时回退到 Python。[测试、CI 与工具](#测试ci-与工具的边界)可以继续使用 Python。
 
-**清理检查点（2026-12-15）**　[面板](../apps/nmd/src/panel.rs)已移除解释器桥接。[本机服务回归](../apps/nmd/tests/local_setup.rs)覆盖资产下载、配置注入、旧端点、退出节点、服务状态和 DNS 清理。[引导域名检查](../apps/nmd/src/bootstrap_dns.rs)供系统解析和隔离解析器共用。[图标工具](../apps/nmd/examples/build_icons.rs)与[故障演练](../apps/nmd/examples/live_proxy_failure.rs)的离线测试在 `apps/nmd` 运行 `cargo test --locked --examples`。实网演练仍须另行授权。仓库还保留 19 个 Python 脚本和 32 个测试及夹具文件。
+**此前清理检查点（2026-12-15）**　[面板](../apps/nmd/src/panel.rs)已移除解释器桥接。[本机服务回归](../apps/nmd/tests/local_setup.rs)覆盖资产下载、配置注入、旧端点、退出节点、服务状态和 DNS 清理。[引导域名检查](../apps/nmd/src/bootstrap_dns.rs)供系统解析和隔离解析器共用。[图标工具](../apps/nmd/examples/build_icons.rs)与[故障演练](../apps/nmd/examples/live_proxy_failure.rs)的离线测试在 `apps/nmd` 运行 `cargo test --locked --examples`。实网演练仍须另行授权。仓库还保留 19 个 Python 脚本和 32 个测试及夹具文件。
 
 <a id="rust-部署后的收口顺序"></a>
 
@@ -20,11 +20,11 @@
 
 | 平台 | 当前运行路径 | 后续工作 |
 | --- | --- | --- |
-| macOS（优先） | 普通命令、管理安装、常驻守护和固定快照独立恢复已使用 Rust。前台实验接管及其旧守卫仍调用 Python。 | 按[阶段 12](#阶段-12-macos-执行顺序)验证独立恢复、迁移前台控制器，在隔离 Mac 上核对开机、唤醒、异常退出和网络恢复。 |
-| Linux | 当前布局的 CLI、采集、面板、出口管理和安装升级已完成 Rust 迁移。目标机使用匹配提交的发布产物。 | 保持服务、权限和旧安装升级兼容。旧实现按调用方和恢复需要保留。可选的 [Tailscale 观察与受控恢复](../runbook.md#linux-tailscale-断联检测与受控恢复)独立运行，默认不安装。 |
+| macOS（优先） | 普通命令、管理安装、常驻守护和固定快照独立恢复已使用 Rust。有匹配产物时前台实验接管及旧守卫的帮助和参数结构校验已原生化，合法执行仍调用 Python。 | 按[阶段 12](#阶段-12-macos-执行顺序)验证独立恢复、迁移前台控制器，在隔离 Mac 上核对开机、唤醒、异常退出和网络恢复。 |
+| Linux | 当前布局的 CLI、采集、面板、出口管理和安装升级已完成 Rust 迁移。目标机使用匹配提交的发布产物。 | 已退出 Python-only 安装兼容；保持原生安装的升级、权限、现有私有状态及恢复。可选的 [Tailscale 观察与受控恢复](../runbook.md#linux-tailscale-断联检测与受控恢复)独立运行，默认不安装。 |
 | Windows（后续） | 源码入口可启动 Rust，安装器、已安装命令和计划任务仍需 Python。 | 交付同提交的可信 `nmd.exe`，迁移安装、命令和任务，覆盖旧任务升级、登录触发、ACL、重解析点、失败回退和卸载。 |
 
-旧 Unix 安装的升级入口继续兼容。退出兼容前须验证旧检出升级、SQLite 历史与私有状态保留、错版产物拒绝和失败恢复。VPS 独立命令保持原有职责。
+2026-12-25：Linux 已完成部署，退出旧 Python-only Unix 启动与安装兼容，退役 Linux `adopt` 旧布局采纳命令。仅有旧 Python manager 的检出不再作为 Linux 原生检出识别；源码与流式安装均要求匹配 Rust 产物，缺失时拒绝而非调用解释器。保留当前 Rust 安装的更新、SQLite 历史与私有状态、scope 归属保护和失败恢复。旧 Python 实现仅在 macOS、Windows 和对照测试仍有调用方时保留。VPS 独立命令保持原有职责。
 
 ### Linux 迁移记录
 
@@ -39,7 +39,7 @@
 | [Linux 服务](../apps/nmd/src/scope_install.rs)在真实 systemd 用户会话用独立临时单元启动、重启、停止。两次运行均确认可执行文件路径与 SQLite 新样本。断网容器真实创建专用账户并运行采集，卸载保留配置和历史。 | 容器里的 systemctl 使用命令替身，未接管宿主机系统服务。 |
 | [桌面管理与引导](../apps/nmd/src/linux)验证实际构建安装、自启、路径变更、外来文件拒绝、卸载、端点输入和错误。隔离的管理员程序完成私有配置与提供者文件渲染。图形授权用替身检查拒绝、失败和成功。 | 真实 polkit 交互、桌面托盘通知、网络部署和实网验收。 |
 
-**复验与后续**　从干净的 Linux 目标提交运行 `./scripts/build-nmd.sh` 和 [发布回归](../tests/linux-release.sh)。该测试用本地 Git 远端和解释器替身检查安装、错误路径与恢复，另需用确实没有解释器的环境检查运行过程。安装与恢复步骤见 [Linux Rust CLI](../README.md#linux-rust-cli) 和 [运维手册](../runbook.md#linux-管理员程序)。后续优先验证 macOS，保留旧版回退窗口。
+**复验与后续**　从干净的 Linux 目标提交运行 `./scripts/build-nmd.sh` 和 [发布回归](../tests/linux-release.sh)。该测试用本地 Git 远端和解释器替身检查安装、错误路径与恢复，另需用确实没有解释器的环境检查运行过程。安装与恢复步骤见 [Linux Rust CLI](linux.md#linux-rust-cli) 和 [运维手册](../runbook.md#linux-管理员程序)。后续优先验证 macOS，保留旧版回退窗口。
 
 ### 阶段 7 执行入口
 
@@ -68,7 +68,7 @@ Linux 隔离验证中，四种场景均未启动 Python，样本符合上表预�
 
 ### 产品迁移
 
-阶段编号沿用原计划，用于追溯各批次的验收范围。执行优先级见[平台进度](#平台进度与优先级)。各项先以现有实现和独立场景确认行为，再切换调用方。保留[已有兼容约束](#必须保持不变的行为)。中途失败时保留上一个可用版本和原有私有状态。旧入口仍有产品、回退或测试调用方时继续受原检查保护。[前端迁移](#前端迁移与验收)随阶段 7–12 推进。
+阶段编号沿用原计划，用于追溯各批次的验收范围。执行优先级见[平台进度](#平台进度与优先级)。各项先以现有实现和独立场景确认行为，再切换调用方。保留[已有兼容约束](#必须保持不变的行为)。中途失败时保留上一个可用版本和原有私有状态。macOS、Windows 旧入口仍有产品、回退或测试调用方时继续受原检查保护。[前端迁移](#前端迁移与验收)随阶段 7–12 推进。
 
 | 阶段 | 改动范围 | 通过条件 |
 | --- | --- | --- |
@@ -84,6 +84,8 @@ Linux 隔离验证中，四种场景均未启动 Python，样本符合上表预�
 ### 阶段 12 macOS 执行顺序
 
 本阶段尚未完成。源码构建、受管检出、系统安装的守护和桌面应用各有独立版本。先在源码检出执行 `cargo build --locked --manifest-path apps/nmd/Cargo.toml`，分别检查 `./nmd version --build` 与 `nmd version --build`。用两份 launchd 作业的实际程序路径、安装收据和守护 IPC 核实后台版本与接管状态。不要用 `apply` 更新守护二进制，重载会中断当前接管。
+
+**前台迁移第一批**　匹配的 Rust CLI 已直接处理 `accept`、`takeover`、`rollback-watch`、`rollback-sentinel` 的帮助、必需参数、定时范围和快照名称等拒绝路径；合法请求仍交给原控制器，未切换特权执行或降低双守卫要求。
 
 **下一批工作**　先在可本地恢复的隔离 Mac 上验证[独立恢复](macos.md#独立恢复实机验收)。再将[前台控制器](../scripts/macos_takeover.py)的 `accept`、`takeover`、`rollback-watch` 和 `rollback-sentinel` 迁入 Rust，同步切换 [Bash 入口](../nmd)与 [Rust 分发](../apps/nmd/src/dispatch.rs)。复用常驻守护的快照校验和回退逻辑，保留前台会话的信号、超时、守卫握手和控制器异常退出保护。验证预检失败时零网络变更、并发回退幂等和恢复不完整时拒绝再次接管。旧版显式恢复至少保留一个发布周期。
 
@@ -151,7 +153,7 @@ Linux 在目标检出根目录运行 `./scripts/build-nmd.sh` 构建 release，�
 
 系统采集器以 `nmd-monitor` 身份读取 root 拥有的 `/opt/nmd`。Linux 入口确认 `/`、`/opt`、`/opt/nmd` 和 `/opt/nmd/.git` 都是 root 拥有、组和其他人不可写的真实目录后，仅在本次读取 HEAD 时向 Git 传入 `-c safe.directory=/opt/nmd`。个人检出沿用 Git 默认的属主检查。无法读取 HEAD 时，入口不会选择 Rust 产物，也不会修改全局 Git 配置。
 
-Linux 和 macOS 的 Bash 入口解析符号链接，执行前再次用绝对路径读取 UID。普通用户只运行当前提交对应的普通可执行文件，拒绝符号链接和组或其他用户可写的产物。按 release、debug 的顺序查找，每个目录先看 `nmd`，再看 `nmd.exe`。当前布局普通命令没有匹配产物时明确失败。macOS 前台接管和不带原生项目的历史布局保留兼容入口；独立恢复走受信安装，不回退到 Python。
+Linux 和 macOS 的 Bash 入口解析符号链接，执行前再次用绝对路径读取 UID。普通用户只运行当前提交对应的普通可执行文件，拒绝符号链接和组或其他用户可写的产物。按 release、debug 的顺序查找，每个目录先看 `nmd`，再看 `nmd.exe`。当前布局普通命令没有匹配产物时明确失败。仅 macOS 前台接管及旧守卫保留显式兼容入口；不再接受没有原生项目的历史布局。独立恢复走受信安装，不回退到 Python。
 
 Linux 安装与更新由[生命周期模块](../apps/nmd/src/lifecycle.rs)处理。跨检出安装使用构建机在干净目标提交上完成语法校验的 release。更新先检查独立候选工作树，再放置目标入口并快进。合并失败恢复旧入口与待应用状态。中断后如果版本不匹配，从目标发布检出重跑 `./nmd update --home 安装目录`。安装端不编译 CLI，也不执行候选版本的 Python 文件。
 
@@ -244,7 +246,7 @@ Windows 的 `nmd.ps1` 不改。VPS 的 shell `nmd` 不改。桌面壳不改。
 
 阶段 5 本变更切换新安装的 plist，并保留 Python。已安装二进制只在它自己的路径是 `/Library/Application Support/nmd/nmd`、且属主为 root、不是符号链接、组和他人不可写时走原生路径。从它的父目录一直到 `/`，每一层也必须是真实目录、属主为 root、不是符号链接、组和其他人不可写；安装新建的目录按这个条件设好，已经存在但不满足的目录不改权限，安装和启动都拒绝。检出里的 `target/debug` 或 `target/release` 仍委托 Python；root 不执行那份文件，安装时只把它复制到已安装路径。`supervise` 和 `run-user` 留在这个进程里，这样 launchd 看到的参数和 plist 一致。非 root 的提权是 `exec` `/usr/bin/sudo -- <可信解释器> <脚本>`，不留下一个跳过 Python 回滚的 Rust 父进程。
 
-已安装的用户 LaunchAgent 仍用可写的 `<state>-user` 兄弟目录采集，`monitor.json` 的修改时间变化后重启采集，并把守护状态、停止和出口保存接到同一条 UNIX 套接字和仍在树上的 Python 校验。默认构建的 supervisor 不开始新的接管。 获授权的 `takeover.start` 可在内存生成 Mihomo 配置及只读快照；未知路由、DNS、系统代理、服务 DNS 或不能指定原出口时拒绝。Rust 支持自定义出口组及规则，但拒绝修改 profile 的固定安全约束，包括 `dns-mode=disabled`；不静默回退默认规则。该候选不落盘、不启动 Mihomo，不等于已验证 `mihomo -t` 或已启动独立回滚保护。 已安装二进制有独立回滚进程入口：启动须匹配会话凭证与固定快照，控制器断开、心跳过期或达到试运行期限时只回滚该会话。旧守卫不能回滚新会话。父进程以新文件名原子落盘快照并记录未提交会话；只有守卫确认并仍在线，才更新兼容旧工具的 pin 并允许第一次变更。握手失败或试运行已过期时不调用变更；快照名冲突则拒绝覆盖。该顺序用离线子进程验证。实验启动链验证 root 所有且路径可信的 Tailscale/Mihomo、提供私有的地理数据、用禁网沙箱运行 `mihomo -t`；写入受管启动进程的身份后才放行 exec。回滚同时识别放行前与 exec 后的同一个进程，控制器若在记录前中断，启动进程收到 EOF 后退出。默认关闭切网。受管安装的 [Rust 常驻接管](macos.md#rust-常驻接管) 需要单独的 `macos-resident` 构建与 root 启用文件，支持手动限时、手动常驻和开机就绪等待。验收开关与正式开关不能混用。 Rust 也不以 root 执行普通用户可置换的 Homebrew 二进制；应提供通过校验的 root 所有产物，不回退到 PATH。驻留中检查 native DNS、出口、Tailnet 路由和系统代理开关；检测到唤醒就重新读回当前会话，状态不符则回滚，不启动新会话。自动重试只恢复原固定快照，未恢复就阻止下一次接管。真实启动只从系统 boot ID 领取一次，并在尝试前持久化，普通进程重启和唤醒都不会重复接管。开机接管有单独关闭的开关，安装保护不变。离线测试不能证明特定部署的开机、唤醒或驻留表现。 显式测试 `builtin_json_is_accepted_by_mihomo_in_a_network_denied_sandbox` 可用人工提供的二进制与离线地理数据检查渲染结果，不修改系统网络。默认构建的 `takeover.start` 通过只读检查后仍返回 `prepare_unavailable`，不清除 exit node。`active`、`starting`、`needs_rollback` 先走这份二进制里的回滚，回滚不是 `rollback_restored` 就留在 `needs_rollback`，并拒绝下一次 `takeover.start`。198.18 还在则 `rollback_blocked_dirty_dns`，不改 exit node。全局解析器集合对不上则 `rollback_incomplete`。新快照还比较解析器域名到服务器的映射；即使 IP 集合相同，域名映射互换也不能算恢复。旧快照保持原判定，仍需用实网查询验证。`guarantees_restore_if_watchdog_dies` 和 `guarantees_restore_if_watchdog_and_sampler_die` 仍是 false。回滚仅在进程仍为 root，启动时间、完整命令和受管工作目录均匹配，且是独立会话组首进程时尝试 TERM。身份不明或进程未退出则不报告已恢复。Supervisor 回滚只用该次会话记下的快照，不使用后来创建的快照或全局 pin。手动停止的结果在回包前写入会话文件；若 Tailscale 偏好或服务 DNS 的回读不一致，或快照中存在的 IPv4 默认路由或 Tailnet 路由在回读时缺失，则不能报告已恢复。路由回读不要求旧 utun 编号，也不替代真实连通性验证。完整的切网顺序仍是 `sudo nmd macos takeover`：shell 在 euid 0 时不执行检出产物，所以这条仍进入 Python。独立 `nmd macos rollback` 直接走受信安装，不触发旧 Python 入口。Python 至少再留一个发布周期，这个变更不删除它，也不改 `nmd.ps1`。
+已安装的用户 LaunchAgent 仍用可写的 `<state>-user` 兄弟目录采集，`monitor.json` 的修改时间变化后重启采集，并把守护状态、停止和出口保存接到同一条 UNIX 套接字和仍在树上的 Python 校验。默认构建的 supervisor 不开始新的接管。 获授权的 `takeover.start` 可在内存生成 Mihomo 配置及只读快照；未知路由、DNS、系统代理、服务 DNS 或不能指定原出口时拒绝。Rust 支持自定义出口组及规则，但拒绝修改 profile 的固定安全约束，包括 `dns-mode=disabled`；不静默回退默认规则。该候选不落盘、不启动 Mihomo，不等于已验证 `mihomo -t` 或已启动独立回滚保护。 已安装二进制有独立回滚进程入口：启动须匹配会话凭证与固定快照，控制器断开、心跳过期或达到试运行期限时只回滚该会话。旧守卫不能回滚新会话。父进程以新文件名原子落盘快照并记录未提交会话；两个独立守卫各自脱离控制器会话组，使用同一会话凭证、固定快照和独立心跳管道。只有双方都确认且仍在线，才更新兼容旧工具的 pin 并允许第一次变更。控制器发现任一失联即回滚；若控制器及其中一个守卫退出，另一个仍可通过 EOF 或租约过期恢复。已安装 supervisor 还持有 root 私有 controller.lock（不同 state 目录也不可同时启动另一个 native supervisor）；开始变更之前另将可信 state 的标准路径、设备/inode、watch ticket 与快照写入 root 私有 controller-authority.json；即便控制器遭 SIGKILL，其他 state 也不得接管，除非原会话已确认恢复完成或从未获得变更资格。原 state 可由现有 supervisor 恢复；目录、凭证或快照缺失/不匹配时拒绝移动 authority。这是 native 控制器的恢复门禁，不能替代 legacy Python watchdog 冲突检查。重复恢复由同一会话锁和凭证串行化；首次恢复前先持久化 needs_rollback 与触发原因，执行中断时幸存守卫继续原会话的幂等恢复。离线测试覆盖双握手、进程隔离、并发恢复及一个守卫死亡；不表示实机验收已完成。此 Rust 租约双守卫不是 Python accept 的 watchdog 专用 sentinel 状态机，后者仍待迁移。握手失败或试运行已过期时不调用变更；快照名冲突则拒绝覆盖。该顺序用离线子进程验证。实验启动链验证 root 所有且路径可信的 Tailscale/Mihomo、提供私有的地理数据、用禁网沙箱运行 `mihomo -t`；写入受管启动进程的身份后才放行 exec。回滚同时识别放行前与 exec 后的同一个进程，控制器若在记录前中断，启动进程收到 EOF 后退出。默认关闭切网。受管安装的 [Rust 常驻接管](macos.md#rust-常驻接管) 需要单独的 `macos-resident` 构建与 root 启用文件，支持手动限时、手动常驻和开机就绪等待。验收开关与正式开关不能混用。 Rust 也不以 root 执行普通用户可置换的 Homebrew 二进制；应提供通过校验的 root 所有产物，不回退到 PATH。驻留中检查 native DNS、出口、Tailnet 路由和系统代理开关；检测到唤醒就重新读回当前会话，状态不符则回滚，不启动新会话。自动重试只恢复原固定快照，未恢复就阻止下一次接管。真实启动只从系统 boot ID 领取一次，并在尝试前持久化，普通进程重启和唤醒都不会重复接管。开机接管有单独关闭的开关，安装保护不变。离线测试不能证明特定部署的开机、唤醒或驻留表现。 显式测试 `builtin_json_is_accepted_by_mihomo_in_a_network_denied_sandbox` 可用人工提供的二进制与离线地理数据检查渲染结果，不修改系统网络。默认构建的 `takeover.start` 通过只读检查后仍返回 `prepare_unavailable`，不清除 exit node。`active`、`starting`、`needs_rollback` 先走这份二进制里的回滚，回滚不是 `rollback_restored` 就留在 `needs_rollback`，并拒绝下一次 `takeover.start`。198.18 还在则 `rollback_blocked_dirty_dns`，不改 exit node。全局解析器集合对不上则 `rollback_incomplete`。新快照还比较解析器域名到服务器的映射；即使 IP 集合相同，域名映射互换也不能算恢复。旧快照保持原判定，仍需用实网查询验证。`guarantees_restore_if_watchdog_dies` 和 `guarantees_restore_if_watchdog_and_sampler_die` 仍是 false。回滚仅在进程仍为 root，启动时间、完整命令和受管工作目录均匹配，且是独立会话组首进程时尝试 TERM。身份不明或进程未退出则不报告已恢复。Supervisor 回滚只用该次会话记下的快照，不使用后来创建的快照或全局 pin。手动停止的结果在回包前写入会话文件；若 Tailscale 偏好或服务 DNS 的回读不一致，或快照中存在的 IPv4 默认路由或 Tailnet 路由在回读时缺失，则不能报告已恢复。路由回读不要求旧 utun 编号，也不替代真实连通性验证。完整的切网顺序仍是 `sudo nmd macos takeover`：shell 在 euid 0 时不执行检出产物，所以这条仍进入 Python。独立 `nmd macos rollback` 直接走受信安装，不触发旧 Python 入口。Python 至少再留一个发布周期，这个变更不删除它，也不改 `nmd.ps1`。
 
 睡眠唤醒和同秒重复回退仍未核实。单元测试里的第二次回退不是真机上的同秒竞态。
 
@@ -348,3 +350,269 @@ plist 是安装时的快照。阶段 1 不改这些字符串，不 `bootout`，�
 阶段 5：`tests/test_macos_takeover.py`、`tests/test_nmd_daemon.py`、`tests/test_macos_preflight.py`、`tests/test_macos_prepare.py` 在合成夹具上通过。另外用审查过的 plist 文本对比，确认 `ProgramArguments` 指向安装后的二进制。不在 CI 里对真实网络接口做接管。真机步骤仍由操作者按 `docs/macos-mihomo-tailscale.md` 做，不由打开这个变更的人在自己的机器上执行。
 
 阶段 6：`cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（`apps/nmd`），以及 `python3 -m unittest discover -s tests -p 'test_*.py'`、`python3 scripts/check_architecture.py`。仓库搜索确认桌面壳、systemd 示例和源码 `nmd.ps1` 的默认路径不再把 `scripts/*.py` 当命令；Windows 计划任务、`nmd-entry.ps1`、`install.sh`、`install.ps1`、`local-setup.sh` 和 macOS 接管仍会，所以对应 Python 不删。`native_desktop` 仍是 false。架构检查不靠提高 `scripts/architecture_baseline.json` 来放过新的违规。
+
+### Native macOS authority cleanup
+
+The installed native controller coordinates recovery through
+`controller.lock` and `controller-authority.lock` in its root-owned
+installation directory. The latter serializes the authority record, including
+an independent watcher's release after the controller has died. Do not
+remove either lock inode or the authority record manually. Successful native
+rollback, confirmed abandoned start, and successful upgrade recovery
+release the corresponding authority before reporting completion. An
+independent installed rollback with a pending authority uses its pinned
+generation, not a possibly changed global pin; another state cannot execute
+that rollback while the authority is pending.
+
+Keep the private state directory and snapshot until the authority has been
+released. If interrupted between the terminal receipt and authority release,
+repeat recovery for the original state before cleaning it up. Missing or
+replaced evidence blocks a new takeover rather than discarding an unresolved
+generation. The current install/uninstall paths do not remove the authority
+files, but binary update and legacy-controller coexistence must still be
+validated before enabling native foreground execution. These are isolated
+native tests, not a live upgrade or network acceptance.
+
+### Foreground resource preparation (isolated implementation)
+
+The normal CLI still does not route to native foreground. The installed
+trusted binary has explicit internal `macos foreground-check` and
+`macos foreground-stage` preparation entry points; neither takes over
+the network or starts LaunchDaemon. It uses the existing trusted JSON
+loader and native profile envelope, preserves the user-supplied input and
+profile paths, and refuses the placeholder endpoint and untrusted Mihomo.
+The accepted native profile requires both GEOIP and GEOSITE. A future
+unprivileged preparation entry may call the existing checksummed geodata
+ensure; the root-side staging function never downloads, and instead reads
+bounded, format-checked user assets without following links or accepting
+multi-linked, group/world-writable or foreign files. Case variants and
+`geoip.db`/MMDB aliases are understood; ambiguous valid aliases are
+rejected. The destination is private state-owned `geodata` and root
+staging additionally requires root-owned, non-writable ancestors. This is
+stricter than the Python foreground path, which can accept user-owned
+state directories; it must not silently chown or overwrite those
+directories. The stage entry validates the sudo UID/name against the account database,
+requires the existing native cutover opt-in marker, controller lock and
+authority admission, and permits creation only of a new
+`foreground-<name>` leaf directly below the trusted installed directory.
+Existing foreign/wide/symlink directories are rejected rather than
+modified. User-owned legacy state remains unsupported by this internal route.
+
+The isolated legacy-conflict helper rejects any root supervisor socket
+inode, and refuses valid legacy watchdog/sentinel receipts with live or
+unknown PIDs even after their deadline, as well as malformed or unsafe
+receipts. It also checks the bounded process table for known legacy
+`macos_takeover.py`/`macos_coexist.py` controller names, including other
+state directories; renamed/custom legacy controllers and races remain
+outside this discovery guarantee. The default native foreground cutover remains disabled. The isolated
+manual acceptance build below requires administrative retirement in
+addition to these discovery checks.
+
+
+### Native foreground lifecycle (manual trial gate only)
+
+The installed `macos foreground-run` dispatcher is compiled against
+the same preparation gate, controller lock, durable authority, native
+Live start/tick/finish, and independent watchdog/sentinel. Default,
+resident and boot-trial builds reject execution with
+`foreground_execution_unverified`. Only the separate manual
+`isolated-cutover` build permits an explicitly authorized 120-second accept
+trial. It is not a supported production route and does not change the
+normal Python dispatch.
+
+The blocking lifecycle has an explicit bounded rollback window and
+handles SIGINT/SIGTERM as manual stop, preserves automatic health and
+watcher failure reasons, and distinguishes deadline from failure. The
+final legacy and signal checks run both before arming the session and
+again under the guarded mutation gate; recovery uses the same snapshot
+as resident Live. The isolated loop checks normal and failure outcomes
+without invoking the real host. The proposed receipt is explicitly
+`macos_native_foreground`, not the Python acceptance receipt contract.
+Legacy receipt parity, complete legacy conflict exclusion and
+real-machine tests remain production gates.
+
+### Foreground acceptance evidence and remaining coexistence boundary
+
+The isolated native acceptance decision module mirrors the legacy watcher:
+deadline wins over parent disappearance, and a sentinel first checks the
+watchdog's successful receipt, then watchdog death, then the absolute
+deadline plus 45 seconds. A native receipt must match the pinned snapshot,
+absolute deadline, watchdog PID and the native generation ticket.
+Malformed, symlinked, multiply linked, stale or unsuccessful receipts
+cannot establish successful restoration. These are tested decisions;
+they are not yet the installed guardian entry points, and no hard
+restoration guarantees are claimed.
+
+A lifetime lock acquired only by the Python parent cannot establish
+legacy/native mutual exclusion: SIGKILL releases that lock while Python
+watchdog/sentinel children may still be restoring. Passing a shared lock
+descriptor to the children would cover their lifetime, but not a crash
+of all three processes or a failed restore. A durable legacy recovery
+generation with explicit release on the exact successful receipt would
+be needed. Requiring the installed native lock infrastructure from
+standalone legacy accept would also change its no-install contract.
+The current migration therefore keeps both public Python behavior and
+the native execution gate unchanged until that shared authority is
+designed and verified. Do not consider process-name discovery a proof
+against a race or a renamed controller.
+
+For a future pre-sudo handoff, the unprivileged entry can reuse the existing
+checksummed geodata ensure with parsed input/profile paths; it must pass
+absolute paths (not raw user environment), preserve failures before sudo,
+and have the installed root entry re-read and validate the exact
+resources and caller identity. The installed staging path must never
+download or silently take ownership of an existing user directory.
+
+
+The native acceptance child entry is now compiled and selected only by
+the gated foreground accept intent; resident and other native starts
+retain the dual lease guards. Both detached child processes first
+publish trusted ready records and acknowledge through separate pipes.
+The controller validates both records against the staged ticket, snapshot,
+deadline and actual child PIDs before committing mutation eligibility.
+The watchdog retains lease/EOF safety (additional triggers are not
+mislabelled as legacy deadline/parent loss). The sentinel observes exact
+watchdog result/death/deadline+45s decisions, and both restore through the
+same session lock and generation. Result writes are generation-checked
+under that lock. Real isolated child tests cover watchdog death with a
+stale receipt and a successful watchdog receipt preventing another
+synthetic restore. These native receipts add the generation ticket and
+coarse recovery steps; they do not yet reproduce every legacy acceptance
+detail; normal public foreground dispatch remains unchanged.
+
+
+The explicit unprivileged `macos foreground-prepare` entry now validates
+the same native input/profile/executable and destination naming
+contract, invokes the existing verified geodata ensure, rechecks actual
+assets, then emits the absolute installed `foreground-stage` argument
+vector. It does not elevate or mutate networks; the root-side entry
+still independently re-reads every path and validates the sudo caller.
+A failed acquisition produces no handoff. This does not alter the
+normal public accept/takeover route or enable the execution gate.
+
+#### Transition boundary before enabling native foreground execution
+
+The unprivileged resource acquisition, installed staging, native
+foreground lifecycle and guarded acceptance children are now compiled
+and covered in isolation. A manual-only experimental execution gate
+now permits a bounded trial on an independently recoverable Mac after
+administrative retirement. Production transition must still close the
+legacy recovery ownership boundary:
+
+1. Stop new legacy accept/takeover requests, while keeping independent
+   legacy rollback available for the previously pinned state. Do not
+   merely lock the legacy parent: its children may still restore after
+   the parent is killed.
+2. Complete or explicitly resolve every legacy pending recovery in its
+   original directory. Process discovery alone is not durable proof:
+   the legacy controller writes its pin in `prepare_pinned_takeover`,
+   and the standalone rollback result has no native generation ticket.
+   User-owned legacy state must not be adopted or silently chowned.
+3. Choose an exclusive transition policy: either extend legacy with a
+   durable shared arbitration/generation record (including exact
+   safe release and no-install acceptance), or administratively retire
+   legacy mutation entry points after confirming no unresolved generation.
+   The manual-only experimental route implements the latter as an
+   explicit administrator attestation, not proof of retirement. Mixing
+   both mutation routes with only process-name detection remains unsupported.
+4. Verify trusted install location, required executable and state paths,
+   pre-sudo acquisition and isolated root staging on the actual Mac.
+   Then separately test manual stop, absolute deadline, health-failure
+   recovery, controller/watchdog death, sentinel grace and interrupted
+   rollback; verify the pinned original exit-node, route/DNS/proxy state
+   and actual IPv4/IPv6 connectivity. Check that no launchd job/on-boot
+   policy was changed by foreground accept. A synthetic receipt alone
+   is insufficient evidence.
+5. Verify native receipt compatibility with the acceptance evidence
+   reader, and upgrade/uninstall/independent recovery with unresolved
+   authority. Only after these conditions are independently approved should the
+   production route change. Public Python routing and default mode
+   remain unchanged until then.
+
+
+#### Bounded foreground trial (operator-run, not a production upgrade)
+
+Use only a separate local-console Mac/VM with an independent rescue path.
+Before enabling anything, stop and verify rollback of every old controller
+and guard, disable all legacy mutation entry points (including older
+checkouts and custom state paths), keep independent legacy recovery
+available but do not run it concurrently, and archive the **resolved**
+legacy state directories intact. This includes both default user and root
+`~/.local/state/nmd-monitor` and all custom/XDG paths. The gate refuses
+recovery artifacts in the known defaults; absence of these artifacts cannot
+prove the safety of arbitrary custom state. Do not archive unresolved state.
+
+Build using `cargo build --release --locked --features isolated-cutover
+--manifest-path apps/nmd/Cargo.toml`; no resident or on-boot feature.
+Follow the trusted stopped-install lifecycle described in the macOS
+manual, then stop the system supervisor and verify its socket is absent.
+Do not use a checkout binary under sudo or replace the installed binary
+during the trial. Preserve the installed normal binary and configuration
+for the return path. Keep `on_boot=false`. A successful installation alone
+does not authorize foreground execution.
+
+On the local console, after the administrator has confirmed the above
+retirement and recovery, define paths (replace examples with verified
+absolute inputs and geodata):
+
+```sh
+installed='/Library/Application Support/nmd/nmd'
+dir='/Library/Application Support/nmd'
+state="$dir/foreground-accept"
+revision=$(git rev-parse HEAD)
+uid=$(id -u)
+# From the matching checkout, before enabling the trial:
+./apps/nmd/target/release/nmd macos foreground-prepare accept --inputs /absolute/inputs.json \
+  --state-dir "$state" --geodata-dir /absolute/geodata
+```
+
+Check the exact handoff arguments and actual installed build revision
+(`strings "$installed" | grep -F "NMD_BUILD_REVISION=$revision;"`).
+Recheck that the known legacy default paths are clear after stopping
+the freshly installed supervisor; archive only confirmed resolved evidence.
+Only on the isolated machine, an administrator creates the existing
+manual-cutover marker and the additional exact 0600 root-owned marker:
+
+```sh
+marker=$(mktemp)
+printf '%s\n' nmd-macos-manual-cutover > "$marker"
+sudo /usr/bin/install -o root -g wheel -m 600 "$marker" "$dir/native-cutover.experimental" || exit 1
+printf 'nmd-foreground-trial-v1\nrevision=%s\nuid=%s\nstate=foreground-accept\nlegacy_retired_and_restored=yes\n' "$revision" "$uid" > "$marker"
+sudo /usr/bin/install -o root -g wheel -m 600 "$marker" "$dir/native-foreground.experimental" || exit 1
+rm "$marker"
+sudo -- "$installed" macos foreground-stage accept \
+  --inputs /absolute/inputs.json --state-dir "$state" --geodata-dir /absolute/geodata
+```
+
+Only after staging succeeds and original route/DNS/proxy/Exit Node and
+dual-stack connectivity have been captured, execute the same arguments with
+`foreground-run` in place of `foreground-stage`. This fixed 120-second
+trial uses two independent native guards. It rejects an absent, malformed,
+linked, overly permissive, wrong-state/caller/revision marker, known legacy
+state artifacts, a present supervisor socket, discovered legacy processes,
+or a conflicting native generation. The new Python entry points and non-accept native start gate refuse
+new mutations as long as the marker exists; recovery is not disabled.
+Older code cannot be fenced by a marker it does not know.
+
+Capture stdout and the original state artifacts, especially
+`daemon-session.json`, `rollback-watch-ready.json`,
+`rollback-sentinel-ready.json`, and the watchdog/sentinel result records.
+Compare ticket, pin, deadline and process identity; require exact restored
+snapshot and original connectivity after manual stop, deadline and fault
+tests. Never count a manual or timed restore as automatic failure recovery.
+A native receipt does not yet substitute for the legacy acceptance verifier.
+
+If interrupted or uncertain, do not remove either marker, state, or
+installed binary. With the local console, use the independent trusted
+installed rollback entry (`sudo -- "$installed" macos rollback --state-dir
+"$state"`) and confirm `rollback_restored`, original network state and
+actual IPv4/IPv6 connectivity; unresolved restore requires intervention.
+When all guardians have stopped and exact restoration and terminal native
+authority release are confirmed, archive the trial evidence, remove the two
+trial markers, and return to the regular installed build/configuration.
+The controller-authority.json record must be absent (retain its separate
+lock file); a remaining record or missing/ambiguous session is not proof
+of release.
+Do not resume legacy mutation until this sequence is complete. This manual
+trial is not proof of unattended upgrade/uninstall or default cutover
+readiness.
