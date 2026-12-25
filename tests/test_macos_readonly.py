@@ -891,7 +891,7 @@ class EntryTests(unittest.TestCase):
         for hidden in ("192.0.2.10", "192.0.2.1", "02:00:00:00:00:01", "fe80::1", TAILNET_HOST, SECRET_HOST):
             self.assertNotIn(hidden, blob)
 
-    def test_record_documents_the_dependency_and_phase_two_list(self):
+    def test_readonly_documentation_keeps_behavior_and_safety_boundary(self):
         text = (ROOT / "docs/macos-mihomo-tailscale.md").read_text(encoding="utf-8")
         for phrase in (
             "python3 scripts/macos_readonly.py observe",

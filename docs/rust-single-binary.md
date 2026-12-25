@@ -26,7 +26,7 @@
 
 2026-12-25：Linux 已完成部署，退出旧 Python-only Unix 启动与安装兼容，退役 Linux `adopt` 旧布局采纳命令。仅有旧 Python manager 的检出不再作为 Linux 原生检出识别；源码与流式安装均要求匹配 Rust 产物，缺失时拒绝而非调用解释器。保留当前 Rust 安装的更新、SQLite 历史与私有状态、scope 归属保护和失败恢复。旧 Python 实现仅在 macOS、Windows 和对照测试仍有调用方时保留。VPS 独立命令保持原有职责。
 
-### Linux 迁移记录
+### Linux 验收范围
 
 **Linux 验收范围**　下表只覆盖 Linux。其他平台的实机结果单独记录。
 
@@ -57,14 +57,14 @@ python3 -m unittest discover -s tests -p 'test_socket_probe.py'
 2. [采集器](../apps/nmd/src/collect.rs)调用 [Rust 自动策略](../apps/nmd/src/egress/policy.rs)。安全的空来源目录会把 SQLite 的 `auto_runtime` 设为 `{}`、`auto_fault` 设为 `null`。另测注册表存在、权限异常、符号链接和损坏数据。用[合成控制器](../apps/nmd/src/egress/tests.rs)验证变更后的策略和人工选择优先。
 3. [套接字探针](../apps/nmd/src/socket_probe.rs)由同一个二进制的短生命周期子进程执行。用 `strace -f -e trace=execve,execveat` 跟踪合成场景，再在无解释器环境复测。逐项检查样本和进程，保留脱敏结果。通过[仓库检查](../AGENTS.md#当前验证要求)后更新检查点。
 
-| Linux 场景 | 预期子进程数量 | 阶段 7 验收，均不得启动 Python |
+| Linux 场景 | 预期子进程数量 | 验收，均不得启动 Python |
 | --- | --- | --- |
 | 仅被动采集 | 1 次，来自 `auto_evaluate` | 写入本地样本，保持自动策略关闭时的状态语义 |
 | 仅增加 DNS 探针，目标 `127.0.0.1` | 2 次，另一次来自套接字探针 | 成功，计时只含 `dns` |
 | 仅增加 TCP 探针，回环端口正在监听 | 2 次 | 成功，保留解析、连接和总耗时 |
 | 仅增加 TLS 探针，回环端口返回明文 | 2 次 | 失败，错误为 `tls_error`，不泄漏对端信息 |
 
-Linux 隔离验证中，四种场景均未启动 Python，样本符合上表预期。用命名管道阻塞 `/etc/hosts` 时，1 秒预算加父进程 0.5 秒余量后记录 `timeout`。与旧实现逐轮比较合成控制器的选择、事件和运行状态，覆盖写锁占用、控制器故障、切换后回读、恢复、全部失败与人工暂停。没有触碰已安装的服务和真实出口。Linux 的子命令帮助、参数错误和未知命令均在 Rust 中处理。macOS 与 Windows 尚未执行这组无解释器验证。
+隔离验证应确认四种场景均未启动 Python，样本符合上表预期。用命名管道阻塞 `/etc/hosts` 时，1 秒预算加父进程 0.5 秒余量后记录 `timeout`。与旧实现逐轮比较合成控制器的选择、事件和运行状态，覆盖写锁占用、控制器故障、切换后回读、恢复、全部失败与人工暂停。没有触碰已安装的服务和真实出口。Linux 的子命令帮助、参数错误和未知命令均在 Rust 中处理。macOS 与 Windows 尚未执行这组无解释器验证。
 
 ### 产品迁移
 

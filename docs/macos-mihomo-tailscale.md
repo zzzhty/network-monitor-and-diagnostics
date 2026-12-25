@@ -2,15 +2,13 @@
 
 这是一条显式选择的 macOS 实验路径，不自动启用，也不是生产稳定。它不改 Linux 上已经在用的 mihomo 与默认行为，Windows 延期。仓库不因此安装服务、不改系统网络，也不连接真实机器。
 
-2026-11-17（Asia/Shanghai）的隔离实验由用户在本机执行，原始日志未收入仓库。仓库实现有独立的只读复跑和回退记录，见下文对应日期。规则示例使用文档占位地址 `203.0.113.20`。
-
-实测表明：mihomo 1.19.34 的 TUN 可以和官方 Tailscale 同时运行。当时清掉了官方 Tailscale 的 exit node，官方 Tailscale 仍负责 tailnet 和 MagicDNS。mihomo 的海外出口是每台 VPS 自己的 SOCKS over tailnet，不是 Tailscale exit node。短时真实应用测试通过，随后在保持唤醒的情况下做了近 8 小时网络探针。
-
 ## 验收边界
 
-用户隔离配置的观察不等于仓库实现实机验收；离线测试不能替代真实网络验收。
+用户隔离配置的观察不能作为仓库实现的实机验收。Linux 离线测试也不能替代 macOS 实机测试。规则示例使用文档占位地址 `203.0.113.20`。
 
-Tailnet 路由必须排除 `100.64.0.0/10` 和 `fd7a:115c:a1e0::/48`。间歇性连接故障根因未定，不能声称 VPS 进程崩溃，也不能声称双 TUN 冲突。缺少授权及两端证据时不启动 SSH。验收须覆盖 App 实际发送、真实 IPv6、睡眠唤醒与恢复。
+mihomo TUN 和官方 Tailscale 可以共存的前提是明确分工：Tailscale 保留 Tailnet 和 MagicDNS；mihomo 负责独立出口。清理 Exit Node、路由与 DNS 前应固定快照。系统代理是否启用应独立核对；Enabled No 不是故障。单次探针成功不等于应用实际连通。
+
+后续验收关注双栈、睡眠唤醒、App 实际发送、长期运行和回退。短测未复现的间歇性 SOCKS 失败根因未定，不能声称 VPS 进程崩溃，也不能声称双 TUN 冲突。不能在缺少两端证据时推断根因，不启动 SSH。
 
 ## 配置落点
 
@@ -89,7 +87,7 @@ rc 不是 0 时，传输不算完成。HTTP 200 不是 App 登录或聊天通过
 | 2 | 只读适配：把完整 stdout 交给 `normalize_tailscale_status` | Rust 采集器和 Python 兼容实现均先读取完整的有界输出，超限丢弃 |
 | 3 | 显式打开的 macOS 采样字段，默认关闭 | 已接入。`macos_readonly.enabled` 默认为 false |
 | 4 | 配置生成与启动前快照 | 已接入：`scripts/macos_prepare.py`（Phase A）。离线生成 + 只读快照；不启动进程、不改网络、不用 sudo |
-| 5 | 切网或回退控制器 | `scripts/macos_takeover.py`（Phase B）。sudo 前台、绝对截止、幂等回退。验收须覆盖回退与原网恢复 |
+| 5 | 切网或回退控制器 | `scripts/macos_takeover.py`（Phase B）。sudo 前台、绝对截止、幂等回退。实机验收见 [Rust 隔离验收](#rust-隔离验收) |
 | 6 | 常驻守护与开机自启 | 已接入：`scripts/nmd_daemon.py`（Phase C）仍在。新安装的 plist 指向 root 拥有的 `/Library/Application Support/nmd/nmd`，不指向检出的 `target/debug` 或 `target/release`。这次切换没有在真机网卡、Tailscale 或 launchd 系统域上验收。睡眠唤醒和正式常驻验收仍未核实 |
 
 现有采集器 `scripts/nmd_monitor.py` 的 `_run` 在命令输出超过 65536 字节时返回 `output_too_large` 和空正文，不会把截断前缀解析成健康。Tailscale status 另有一条有界读取，上限是解析器的 1 MiB；超过上限或读到一半时丢掉正文，不解析前缀。仓库里没有先切 2000 字节再解析 Tailscale JSON 的实现。Linux 的 `local-setup.sh` 把完整 JSON 交给解析器，这次不改它。
@@ -178,7 +176,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 
 - `status`：`not_applicable`（不是 macOS）、`not_enabled`（macOS 但未打开）、`observed`（读完了，不是健康）、`partial`、`unavailable`。
 - `report_is_health` 恒为 false。`actions` 恒为空。`mutates_network` 和 `uses_sudo` 恒为 false。
-- `tailscale` 只保留状态字段白名单。超限、截断、命令失败、非法文本是 `unavailable`；缺字段是 `unknown`。不会把 2000 字节前缀解析成 healthy。
+- `tailscale` 只保留上述状态字段白名单。超限、截断、命令失败、非法文本是 `unavailable`；缺字段是 `unknown`。不会把 2000 字节前缀解析成 healthy。
 - `routes.interface_discovery` 为 `dynamic`。没有配置 VPS 时 `tailnet_route_status` 是 `not_configured`。
 - `system_proxy` 同时带 `sources.scutil` 和 `sources.networksetup`。`disabled_saved_address_is_fault` 为 false。`bypass_reset`、`auto_disable`、`monitoring_prevents_reenable` 为 false。已关闭但保存的本机地址在 `disabled_saved`。失效的已启用代理是高优先级 `dead_proxy`，不能被 Tailscale 连通结果抵消。
 - `vps_tcp` 不保存主机地址，只保存端口、地址类别和指纹。未配置是 `not_configured`。单次 TCP 成功不等于业务稳定。
@@ -324,11 +322,11 @@ sudo ./nmd macos accept --inputs /PATH/TO/inputs.json \
   --geodata-dir /PATH/TO/isolated-geodata-copy
 ```
 
-验收须覆盖独立守卫、绝对截止、幂等回退及原网验证。
+验收须覆盖握手前零变更、控制器消失、deadline、取消、部分失败、重复回退、身份不符、ready 未知、Exit Node 使用 CLI 接受的参数恢复、watchdog 异常退出时 sentinel 回退，以及注入时钟下的唤醒复查。实机睡眠唤醒和常驻接管仍须验证；`sleep_wake_verified` 保持 false。
 
 ## 回退约束
 
-`scripts/macos_takeover.py` 负责 sudo 前台接管和回退，`implemented_in_this_repository` 为 true。实机验收须独立执行。
+`scripts/macos_takeover.py` 负责 sudo 前台接管和回退，`implemented_in_this_repository` 为 true。实机验收见 [Rust 隔离验收](#rust-隔离验收)。
 
 - 先做快照，独立 watchdog 确认存活之后才切网。`accept` 还要 sentinel ready，否则零变更
 - 绝对截止时间。短测 10 分钟，过夜最长 8 小时，到期不续期。截止按墙钟，睡眠不把会话延长
@@ -343,7 +341,14 @@ sudo ./nmd macos accept --inputs /PATH/TO/inputs.json \
 
 ## 后续实机验收
 
-验证长时间运行、真实应用请求、重复回退、睡眠唤醒、原生 IPv6 及原网络恢复。
+按 [离线检查](../.github/workflows/offline-tests.yml) 先完成隔离测试。真实验收记录当前版本、环境和结果：
+
+1. 长时间运行、App 实际发送和常驻接管。
+2. 同秒两次 `restore` 的幂等性。
+3. `accept` 与常驻接管中的睡眠唤醒，核对路由、DNS、系统代理和 Exit Node；缺键与显式 false 不应造成误回退。
+4. 真实 IPv6；无 AAAA 不是故障，IPv4 映射不算通过。
+5. 间歇性 SOCKS 失败的根因仍待排查（短测没有复现不等于修复）。不启动 SSH。
+
 ## Rust 隔离验收
 
 默认构建不启用 Rust 切网；不要在日用 Mac、仅有 SSH 的机器或原 Python 守护仍运行的机器上做这组试验。使用能在本地控制台撤回网络变更的独立 macOS，保留一个干净系统快照。记录 Git 提交、`nmd version --build`、系统、Mihomo 和 Tailscale 版本。下面只定义验收，不代表已经通过。

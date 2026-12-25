@@ -1,7 +1,7 @@
 # Frozen compatibility examples
 
 The original expected payloads come from the Python implementation at `python_reference_implementation`
-using CPython 3.13.15, not from the Rust functions under test.
+using CPython 3.13.15, not from the Rust functions under test. The frozen payloads were not regenerated.
 
 - `capabilities-*.json`: `nmd_platform.capabilities()` with each platform
   name substituted directly, serialized with `ensure_ascii=False`,

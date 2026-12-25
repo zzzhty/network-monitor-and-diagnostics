@@ -474,6 +474,8 @@ class EvidenceBoundaryTests(unittest.TestCase):
             "睡眠唤醒",
             "scripts/macos_takeover.py",
             "用户隔离配置",
+            "后续实机验收",
+            "不能替代 macOS 实机测试",
             "2000",
             "mihomo -f",
             "python3 scripts/macos_coexist.py profile",
