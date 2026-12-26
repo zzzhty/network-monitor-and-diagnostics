@@ -23,6 +23,8 @@ use super::dns::{
 };
 use super::trust::{assert_private_ancestors, default_aliases, RealFs, TakeoverError};
 
+pub(super) mod wifi;
+
 const CLEANUP_TIMEOUT_SECONDS: f64 = 15.0;
 const RESOLVER_MATCH_SECONDS: f64 = 15.0;
 const PIN_FILE: &str = "rollback-pin.json";
@@ -636,7 +638,11 @@ fn resolvers_from_json(rows: &[Json]) -> Vec<super::dns::Resolver> {
             domain: object_get(row, "domain")
                 .and_then(Json::as_str)
                 .map(str::to_owned),
-            if_index: None,
+            if_index: match object_get(row, "if_index") {
+                Some(Json::Int(n)) => u32::try_from(*n).ok(),
+                _ => None,
+            },
+            interface: None,
         });
     }
     out
@@ -655,19 +661,21 @@ fn expected_global(snapshot: &Json) -> Option<BTreeSet<String>> {
     Some(global_nameserver_set(&resolvers_from_json(resolvers)))
 }
 
-type ResolverDomains = BTreeSet<(String, Option<String>, BTreeSet<String>)>;
+type ResolverDomain = (String, Option<String>, BTreeSet<String>);
 
-fn domain_resolvers(rows: &[super::dns::Resolver]) -> ResolverDomains {
+fn resolver_domain(row: &super::dns::Resolver) -> ResolverDomain {
+    let names = row
+        .nameservers
+        .iter()
+        .filter_map(|name| super::dns::normalize_nameserver(name))
+        .collect();
+    (row.scope.clone(), row.domain.clone(), names)
+}
+
+fn domain_resolvers(rows: &[super::dns::Resolver]) -> BTreeSet<ResolverDomain> {
     rows.iter()
         .filter(|row| !row.nameservers.is_empty())
-        .map(|row| {
-            let names = row
-                .nameservers
-                .iter()
-                .filter_map(|name| super::dns::normalize_nameserver(name))
-                .collect();
-            (row.scope.clone(), row.domain.clone(), names)
-        })
+        .map(resolver_domain)
         .collect()
 }
 
@@ -730,13 +738,28 @@ fn confirm_global(
     }
 }
 
-fn verify_routes(snapshot: &Json, host: &mut dyn Host, same_exit: bool) -> Option<bool> {
-    let ipv4 = object_get(object_get(snapshot, "routes")?, "inet")?;
+#[derive(PartialEq)]
+enum RouteCheck {
+    Unobserved,
+    Matched,
+    Failed,
+    WifiChanged,
+}
+
+fn verify_routes(
+    snapshot: &Json,
+    host: &mut dyn Host,
+    same_exit: bool,
+    wifi_probe: Option<&str>,
+) -> RouteCheck {
+    let Some(ipv4) = object_get(snapshot, "routes").and_then(|r| object_get(r, "inet")) else {
+        return RouteCheck::Unobserved;
+    };
     if object_get(ipv4, "status").and_then(Json::as_str) != Some("observed") {
-        return None;
+        return RouteCheck::Unobserved;
     }
     let Some(defaults) = object_get(ipv4, "default").and_then(Json::as_array) else {
-        return Some(false);
+        return RouteCheck::Failed;
     };
     let tailnet = object_get(ipv4, "tailnet")
         .filter(|row| object_get(row, "status").and_then(Json::as_str) == Some("observed"));
@@ -746,10 +769,10 @@ fn verify_routes(snapshot: &Json, host: &mut dyn Host, same_exit: bool) -> Optio
         "-f".into(),
         "inet".into(),
     ]) else {
-        return Some(false);
+        return RouteCheck::Failed;
     };
     let Some(live) = super::routes::parse_ipv4_routes(&text) else {
-        return Some(false);
+        return RouteCheck::Failed;
     };
     // Tailscale can recreate its tunnel with a different utun number. Only
     // map the observed Tailnet owner, never an unrelated default interface.
@@ -759,11 +782,11 @@ fn verify_routes(snapshot: &Json, host: &mut dyn Host, same_exit: bool) -> Optio
             object_get(row, "interface").and_then(Json::as_str),
             live.tailnet_interface,
         ) else {
-            return Some(false);
+            return RouteCheck::Failed;
         };
         if old != current {
             if !is_utun(old) || !is_utun(current) {
-                return Some(false);
+                return RouteCheck::Failed;
             }
             renamed = Some((old, current));
         }
@@ -780,19 +803,28 @@ fn verify_routes(snapshot: &Json, host: &mut dyn Host, same_exit: bool) -> Optio
             Some((gateway, iface))
         })
         .collect::<Option<BTreeSet<_>>>();
-    Some(expected.is_some_and(|expected| {
-        defaults_match(
-            &expected,
-            &live.defaults,
-            live.tailnet_interface.filter(|_| {
-                same_exit
-                    && tailnet
-                        .and_then(|row| object_get(row, "interface"))
-                        .and_then(Json::as_str)
-                        .is_some_and(is_utun)
-            }),
-        )
-    }))
+    let Some(expected) = expected else {
+        return RouteCheck::Failed;
+    };
+    let confirmed_tailnet = live.tailnet_interface.filter(|_| {
+        same_exit
+            && tailnet
+                .and_then(|row| object_get(row, "interface"))
+                .and_then(Json::as_str)
+                .is_some_and(is_utun)
+    });
+    if defaults_match(&expected, &live.defaults, confirmed_tailnet) {
+        return RouteCheck::Matched;
+    }
+    if let (Some(ts), Some(tunnel), None) = (wifi_probe, confirmed_tailnet, renamed) {
+        if !live.duplicate_defaults
+            && defaults.len() == expected.len()
+            && wifi::verified(snapshot, host, ts, tunnel, &expected, &live.defaults)
+        {
+            return RouteCheck::WifiChanged;
+        }
+    }
+    RouteCheck::Failed
 }
 
 fn defaults_match(
@@ -1029,7 +1061,16 @@ pub(super) fn rollback_snapshot(
         .unwrap_or_default();
     steps.extend(restore_service_dns(&services, host));
     let (confirmed, expected, observed) = confirm_global(&snapshot, host);
-    if confirmed == "match" {
+    let wifi_probe = (confirmed == "domains_failed"
+        && !incomplete(&steps)
+        && failures.is_empty()
+        && object_get(&snapshot, "proxy").is_some()
+        && super::preflight_snapshot::has_rearm_evidence(&snapshot))
+    .then_some(tailscale);
+    let routes = verify_routes(&snapshot, host, same_exit, wifi_probe);
+    if routes == RouteCheck::WifiChanged {
+        steps.push("wifi_dhcp_change_verified".into());
+    } else if confirmed == "match" {
         steps.push("global_resolvers_match".into());
     } else if confirmed == "domains_failed" {
         steps.push("resolver_domain_mapping:failed".into());
@@ -1053,9 +1094,9 @@ pub(super) fn rollback_snapshot(
             observed,
         });
     }
-    match verify_routes(&snapshot, host, same_exit) {
-        Some(true) => steps.push("ipv4_routes_present".into()),
-        Some(false) => {
+    match routes {
+        RouteCheck::Matched | RouteCheck::WifiChanged => steps.push("ipv4_routes_present".into()),
+        RouteCheck::Failed => {
             steps.push("ipv4_routes_readback:failed".into());
             failures.push(RollbackFailure {
                 step: "ipv4_routes_readback".into(),
@@ -1064,7 +1105,7 @@ pub(super) fn rollback_snapshot(
                 observed: None,
             });
         }
-        None => steps.push("ipv4_routes_unobserved".into()),
+        RouteCheck::Unobserved => steps.push("ipv4_routes_unobserved".into()),
     }
     if let Some(proxy) = object_get(&snapshot, "proxy") {
         if super::preflight_snapshot::proxy_unchanged(host, proxy) {

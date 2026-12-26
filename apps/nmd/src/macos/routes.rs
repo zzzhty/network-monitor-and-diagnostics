@@ -7,6 +7,7 @@ use std::net::Ipv4Addr;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Ipv4Routes<'a> {
     pub defaults: BTreeSet<(&'a str, &'a str)>,
+    pub duplicate_defaults: bool,
     pub tailnet_interface: Option<&'a str>,
 }
 
@@ -59,6 +60,7 @@ pub(super) fn parse_ipv4_routes(text: &str) -> Option<Ipv4Routes<'_>> {
         }
     };
     let mut defaults = BTreeSet::new();
+    let mut duplicate_defaults = false;
     let mut aggregate = BTreeSet::new();
     let mut specific = BTreeSet::new();
     for fields in lines {
@@ -77,7 +79,7 @@ pub(super) fn parse_ipv4_routes(text: &str) -> Option<Ipv4Routes<'_>> {
             continue;
         }
         if matches!(destination, "default" | "0.0.0.0" | "0.0.0.0/0") {
-            defaults.insert((gateway, iface));
+            duplicate_defaults |= !defaults.insert((gateway, iface));
         }
         match tailnet_prefix(destination) {
             Some(10) => {
@@ -99,6 +101,7 @@ pub(super) fn parse_ipv4_routes(text: &str) -> Option<Ipv4Routes<'_>> {
         .flatten();
     Some(Ipv4Routes {
         defaults,
+        duplicate_defaults,
         tailnet_interface,
     })
 }

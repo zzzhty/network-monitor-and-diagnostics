@@ -17,6 +17,7 @@ pub struct Resolver {
     pub nameservers: Vec<String>,
     pub domain: Option<String>,
     pub if_index: Option<u32>,
+    pub interface: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +67,7 @@ pub fn parse_scutil_dns(code: i32, text: &str) -> DnsParse {
                     nameservers: Vec::new(),
                     domain: None,
                     if_index: None,
+                    interface: None,
                 });
                 continue;
             }
@@ -91,10 +93,13 @@ pub fn parse_scutil_dns(code: i32, text: &str) -> DnsParse {
             continue;
         }
         if let Some(value) = prefixed_value(stripped, "if_index") {
-            let number = value.split_whitespace().next().unwrap_or("");
-            if let Ok(index) = number.parse::<u32>() {
-                row.if_index = Some(index);
-            }
+            let mut fields = value.split_whitespace();
+            row.if_index = fields.next().and_then(|s| s.parse().ok());
+            row.interface = fields
+                .next()
+                .and_then(|s| s.strip_prefix('(')?.strip_suffix(')'))
+                .filter(|_| fields.next().is_none())
+                .map(str::to_owned);
         }
     }
     if let Some(row) = current {
@@ -143,7 +148,7 @@ pub fn parse_scutil_dns(code: i32, text: &str) -> DnsParse {
 
 // Darwin prints a link-local resolver as e.g. fe80::1%en0. Preserve the
 // original token in the snapshot and only split the zone for IP inspection.
-fn resolver_ip(value: &str) -> Option<IpAddr> {
+pub(super) fn resolver_ip(value: &str) -> Option<IpAddr> {
     match value.split_once('%') {
         Some((addr, zone)) if super::allow::zone_ok(zone) => addr.parse().ok().map(IpAddr::V6),
         Some(_) => None,

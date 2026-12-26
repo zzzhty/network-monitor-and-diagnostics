@@ -1447,7 +1447,12 @@ fn read_allowed(argv: &[String]) -> bool {
         [a, b] if a == "/usr/sbin/scutil" && (b == "--dns" || b == "--proxy")
     ) || matches!(
         argv,
-        [a, b] if a == "/usr/sbin/networksetup" && b == "-listallnetworkservices"
+        [a, b] if a == "/usr/sbin/networksetup" && matches!(b.as_str(), "-listallnetworkservices" | "-listnetworkserviceorder")
+    ) || matches!(
+        argv,
+        [a, b, device, option] if a == "/usr/sbin/ipconfig" && b == "getoption"
+            && super::rollback::wifi::device_name(device)
+            && matches!(option.as_str(), "router" | "domain_name_server")
     ) || matches!(
         argv,
         [a, b, service] if a == "/usr/sbin/networksetup" && (b == "-getdnsservers" || super::preflight_snapshot::PROXY_READS.contains(&b.as_str()))
@@ -1898,6 +1903,29 @@ fn run_user(config: &Path, home: &Path) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wifi_readback_allows_only_the_two_dhcp_queries_on_en_devices() {
+        let allowed =
+            |args: &[&str]| read_allowed(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        assert!(allowed(&[
+            "/usr/sbin/networksetup",
+            "-listnetworkserviceorder"
+        ]));
+        for key in ["router", "domain_name_server"] {
+            assert!(allowed(&["/usr/sbin/ipconfig", "getoption", "en12", key]));
+        }
+        for args in [
+            ["/usr/sbin/ipconfig", "getoption", "utun4", "router"],
+            ["/usr/sbin/ipconfig", "getoption", "en0/1", "router"],
+            ["/usr/sbin/ipconfig", "getoption", "en0", "host_name"],
+            ["/usr/sbin/ipconfig", "set", "en0", "DHCP"],
+            ["/tmp/ipconfig", "getoption", "en0", "router"],
+        ] {
+            assert!(!allowed(&args));
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn isolated_foreground_loop_stops_on_signal_or_preserves_failure_reason() {
