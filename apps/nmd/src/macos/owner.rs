@@ -32,7 +32,7 @@ pub(super) fn stop_owned_mihomo(state: &Path, host: &mut dyn Host) -> &'static s
         "-p".into(),
         pid.to_string(),
         "-o".into(),
-        "uid=,lstart=,args=".into(),
+        "state=,uid=,lstart=,args=".into(),
     ];
     let probe = |host: &mut dyn Host| match host.run(&argv) {
         Ok((0 | 1, text)) if text.trim().is_empty() => Ok(None),
@@ -78,20 +78,38 @@ pub(super) fn stop_owned_mihomo(state: &Path, host: &mut dyn Host) -> &'static s
             object_get(&owner, "launcher_args").and_then(Json::as_str) == Some(expected.as_str())
         })
         .map(|args| normalized(&format!("0 {lstart} {args}")));
-    let matches_owner = |text: &str| {
-        let row = normalized(text);
-        row == recorded || launcher.as_ref().is_some_and(|command| command == &row)
+    // A stopped supervisor cannot reap its child. Only the kernel state
+    // together with the recorded UID/start time can identify a defunct row.
+    let defunct = normalized(&format!("0 {lstart} <defunct>"));
+    let check = |text: &str| {
+        let Some((status, identity)) = text.trim().split_once(char::is_whitespace) else {
+            return Err("owner_unconfirmed");
+        };
+        let row = normalized(identity);
+        if status.starts_with('Z') {
+            return Err(if row == defunct {
+                "owner_exited_unreaped"
+            } else {
+                "owner_identity_mismatch"
+            });
+        }
+        if row == recorded || launcher.as_ref() == Some(&row) {
+            Ok(())
+        } else {
+            Err("owner_identity_mismatch")
+        }
     };
-    if !matches_owner(&live) {
-        // A reused PID is not the previous owner. No signal is safe here.
-        return "owner_identity_mismatch";
+    if let Err(reason) = check(&live) {
+        return reason;
     }
-    // Recheck identity before TERM; ShellHost also requires both the session
-    // and process-group leader. Never signal a PID reassigned during polling.
+    // Recheck before TERM. ShellHost also verifies the session and group leader.
     match probe(host) {
         Ok(None) => return "owner_not_running",
-        Ok(Some(text)) if matches_owner(&text) => {}
-        Ok(Some(_)) => return "owner_identity_mismatch",
+        Ok(Some(text)) => {
+            if let Err(reason) = check(&text) {
+                return reason;
+            }
+        }
         Err(error) => return error,
     }
     if host.signal_owned_session(pid, libc::SIGTERM).is_err() {
@@ -101,9 +119,12 @@ pub(super) fn stop_owned_mihomo(state: &Path, host: &mut dyn Host) -> &'static s
     loop {
         match probe(host) {
             Ok(None) => return "owner_stopped",
-            Ok(Some(text)) if !matches_owner(&text) => return "owner_identity_mismatch",
+            Ok(Some(text)) => match check(&text) {
+                Ok(()) => {}
+                Err("owner_exited_unreaped") => return "owner_stopped",
+                Err(error) => return error,
+            },
             Err(error) => return error,
-            _ => {}
         }
         if host.now() >= end {
             // Retry via the next rollback; don't broaden the identity test.
@@ -129,7 +150,10 @@ mod tests {
         }
         impl Host for Processes {
             fn run(&mut self, argv: &[String]) -> Result<(i32, String), TakeoverError> {
-                assert_eq!(argv, ["/bin/ps", "-p", "400", "-o", "uid=,lstart=,args="]);
+                assert_eq!(
+                    argv,
+                    ["/bin/ps", "-p", "400", "-o", "state=,uid=,lstart=,args="]
+                );
                 self.events
                     .pop_front()
                     .ok_or_else(|| TakeoverError::new("unexpected_read"))
@@ -164,7 +188,7 @@ mod tests {
             work.display()
         );
         let old_stamp = "Sun Dec 13 10:30:00 2026";
-        let right = format!("0 {old_stamp} {command}");
+        let right = format!("Ss 0 {old_stamp} {command}");
         let owner = Json::object([
             ("schema_version", Json::Int(1)),
             ("pid", Json::Int(400)),
@@ -179,9 +203,13 @@ mod tests {
         )
         .unwrap();
         for mismatch in [
-            format!("501 {old_stamp} {command}"),
-            format!("0 Sun Dec 13 10:30:01 2026 {command}"),
+            format!("Ss 501 {old_stamp} {command}"),
+            format!("Ss 0 Sun Dec 13 10:30:01 2026 {command}"),
             format!("{right} --another-config"),
+            format!("S 0 {old_stamp} <defunct>"),
+            format!("Z 501 {old_stamp} <defunct>"),
+            "Z 0 Sun Dec 13 10:30:01 2026 <defunct>".into(),
+            format!("Z 0 {old_stamp} {command}"),
         ] {
             let mut host = Processes {
                 events: [(0, right.clone()), (0, mismatch)].into(),
@@ -193,6 +221,25 @@ mod tests {
                 "owner_identity_mismatch"
             );
             assert!(host.sent.is_empty());
+        }
+        // An unreaped child can appear before either identity check, or
+        // after TERM while its supervisor is suspended.
+        for live_reads in 0..=2 {
+            let mut host = Processes {
+                events: std::iter::repeat_n((0, right.clone()), live_reads)
+                    .chain([(0, format!("Z 0 {old_stamp} <defunct>"))])
+                    .collect(),
+                sent: vec![],
+                clock: 0.0,
+            };
+            let result = stop_owned_mihomo(&dir, &mut host);
+            if live_reads == 2 {
+                assert_eq!(result, "owner_stopped");
+                assert_eq!(host.sent, [(400, libc::SIGTERM)]);
+            } else {
+                assert_eq!(result, "owner_exited_unreaped");
+                assert!(host.sent.is_empty());
+            }
         }
         let mut host = Processes {
             events: [(0, right.clone()), (0, right), (1, String::new())].into(),
@@ -219,8 +266,8 @@ mod tests {
             crate::jsonutil::dumps(&Json::Object(pairs), None).unwrap(),
         )
         .unwrap();
-        let first = format!("0 {old_stamp} {launcher}");
-        let second = format!("0 {old_stamp} {command}");
+        let first = format!("Ss 0 {old_stamp} {launcher}");
+        let second = format!("Ss 0 {old_stamp} {command}");
         let mut host = Processes {
             events: [(0, first), (0, second), (1, String::new())].into(),
             sent: vec![],

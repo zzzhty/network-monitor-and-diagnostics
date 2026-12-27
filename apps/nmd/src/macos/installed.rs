@@ -1468,7 +1468,7 @@ fn read_allowed(argv: &[String]) -> bool {
         [a, b, c] if a == "/bin/ps" && b == "-axo" && (c == "pid=,comm=" || c == "uid=,comm=")
     ) || matches!(
         argv,
-        [a, b, pid, c, fields] if a == "/bin/ps" && b == "-p" && c == "-o" && fields == "uid=,lstart=,args=" && pid.parse::<i32>().is_ok_and(|pid| pid > 1)
+        [a, b, pid, c, fields] if a == "/bin/ps" && b == "-p" && c == "-o" && matches!(fields.as_str(), "uid=,lstart=,args=" | "state=,uid=,lstart=,args=") && pid.parse::<i32>().is_ok_and(|pid| pid > 1)
     )
 }
 

@@ -988,7 +988,11 @@ pub(super) fn rollback_snapshot(
     let mut steps = vec![owner.into()];
     if !matches!(
         owner,
-        "no_owner" | "owner_not_running" | "owner_stopped" | "owner_identity_mismatch"
+        "no_owner"
+            | "owner_not_running"
+            | "owner_exited_unreaped"
+            | "owner_stopped"
+            | "owner_identity_mismatch"
     ) {
         return Ok(RollbackReport {
             result: "rollback_incomplete".into(),
