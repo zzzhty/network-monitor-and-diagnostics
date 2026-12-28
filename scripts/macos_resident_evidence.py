@@ -1,4 +1,4 @@
-"""Independent, read-only resident acceptance. No application dependency."""
+"""Independent, read-only macOS acceptance. No application dependency."""
 import argparse
 import hashlib
 import hmac
@@ -40,6 +40,12 @@ INT_FIELDS = ("boot_connect_attempts", "boot_ready_streak",
               "rollback_after_remaining_seconds")
 STEPS = ("policy_before", "policy_changed", "policy_restored", "connect_before",
          "connect_after", "network_before", "fault_active", "fault_pending", "fault_restored")
+FOREGROUND_STEPS = ("foreground_before", "foreground_active", "foreground_restored")
+WATCH_TRIGGERS = {"deadline", "parent_dead", "watchdog_controller_lost",
+                  "watchdog_heartbeat_lost", "watchdog_channel_lost"}
+SENTINEL_TRIGGERS = {"watchdog_restored", "watchdog_dead", "watchdog_stuck"}
+FOREGROUND_TRIGGERS = WATCH_TRIGGERS | (SENTINEL_TRIGGERS - {"watchdog_restored"})
+FOREGROUND_RESULTS = FIELDS["result"] | {"watchdog_dead", "watchdog_stuck", "parent_dead"}
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
 NETWORK_KEYS = ("exit_node", "dns", "proxy", "routes4", "routes6")
 
@@ -104,12 +110,16 @@ def status(run, nmd):
     return data
 
 
-def identity(run, key):
+def boot_uuid(run):
     boot = view(run, ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"])
     try:
-        boot = str(uuid.UUID((boot or "").strip()))
+        return str(uuid.UUID((boot or "").strip()))
     except ValueError:
-        boot = None
+        return None
+
+
+def identity(run, key):
+    boot = boot_uuid(run)
     job = view(run, ["/bin/launchctl", "print", "system/" + LABEL]) or ""
     pid = re.search(r"^\s*pid = ([1-9]\d*)\s*$", job, re.M)
     runs = re.search(r"^\s*runs = (\d+)\s*$", job, re.M)
@@ -245,6 +255,164 @@ def network(run, key, binary, probes):
             "defaults4": bool(route4) if route4 is not None else None,
             "defaults6": bool(route6) if route6 is not None else None,
             "backend": state, "https4": https4, "https6": https6}
+
+
+# Native trial records are root-private; read only fixed-name, private
+# operator exports, never the source directory, snapshot or live process
+# credentials. The operator must confirm that exports belong to the observed
+# run. HMAC tags are comparisons, not signatures or proof of origin.
+FOREGROUND_FILES = {
+    "session": ("daemon-session.json", 65536),
+    "pin": ("rollback-pin.json", 4096),
+    "watchdog_ready": ("rollback-watch-ready.json", 4096),
+    "sentinel_ready": ("rollback-sentinel-ready.json", 4096),
+    "watchdog_result": ("rollback-watch-result.json", 4096),
+    "sentinel_result": ("rollback-sentinel-result.json", 4096),
+}
+
+
+def _unique_pairs(pairs):
+    doc = {}
+    for key, value in pairs:
+        if key in doc:
+            raise ValueError("duplicate_field")
+        doc[key] = value
+    return doc
+
+
+def private_receipts(directory):
+    out = {}
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return out
+    try:
+        mode = os.fstat(fd)
+        if mode.st_uid != os.geteuid() or mode.st_mode & 0o077:
+            return out
+        for key, (name, limit) in FOREGROUND_FILES.items():
+            try:
+                leaf = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                out[key] = None
+                continue
+            # An inaccessible/malformed file differs from a missing file:
+            # missing watchdog terminal evidence is allowed after its death,
+            # but an unreadable receipt cannot corroborate that outcome.
+            out[key] = None
+            try:
+                with os.fdopen(leaf, "rb") as handle:
+                    mode = os.fstat(handle.fileno())
+                    if (not stat.S_ISREG(mode.st_mode) or mode.st_nlink != 1
+                            or mode.st_uid != os.geteuid() or mode.st_mode & 0o077):
+                        continue
+                    raw = handle.read(limit + 1)
+                if len(raw) <= limit:
+                    out[key] = obj(json.loads(raw, object_pairs_hook=_unique_pairs))
+            except (OSError, ValueError, UnicodeError):
+                continue
+    finally:
+        os.close(fd)
+    return out
+
+
+def typed(doc, field, kind):
+    value = doc.get(field)
+    return value if type(value) is kind else None
+
+
+def allowed(doc, field, values):
+    value = typed(doc, field, str)
+    return value if value in values else ("other" if value is not None else None)
+
+
+def digest_field(key, doc, field, label, pattern):
+    value = typed(doc, field, str)
+    return tag(key, label, value) if value is not None and re.fullmatch(pattern, value) else None
+
+
+def pid_tag(key, doc, field):
+    pid = typed(doc, field, int)
+    return tag(key, "pid", pid) if pid is not None and 1 < pid <= 2**31 - 1 else None
+
+
+def foreground_receipts(raw, key):
+    # Keep exactly the documented fields needed for provenance and attribution;
+    # even the absolute pin name, generation ticket and raw numeric PIDs are
+    # private. Both result files currently carry the WATCHDOG pid, not writer pid.
+    def digest_pin(doc, field):
+        return digest_field(key, doc, field, "pin", r"pre-start-[0-9]{8}T[0-9]{6}Z\.json")
+
+    def identity_fields(doc, pin_field, deadline_field):
+        return {"pin": digest_pin(doc, pin_field),
+                "ticket": digest_field(key, doc, "watch_ticket", "ticket", r"[0-9a-fA-F]{32}"),
+                "deadline": typed(doc, deadline_field, int)}
+
+    result = {}
+    for name in FOREGROUND_FILES:
+        if name not in raw:
+            continue
+        result[name] = None
+        doc = obj(raw[name])
+        if typed(doc, "schema_version", int) != 1:
+            continue
+        if name == "session":
+            if doc.get("label") != LABEL:
+                continue
+            result[name] = {**identity_fields(doc, "snapshot_name", "rollback_deadline_unix"),
+                            "phase": allowed(doc, "phase", FIELDS["phase"]),
+                            "result": allowed(doc, "result", FOREGROUND_RESULTS),
+                            "last_rollback_result": allowed(doc, "last_rollback_result", FIELDS["last_rollback_result"]),
+                            "rollback_checks_empty": not doc["rollback_checks"]
+                            if isinstance(doc.get("rollback_checks"), list) else None,
+                            "mutation_eligible": typed(doc, "mutation_eligible", bool),
+                            "acceptance_guard": typed(doc, "acceptance_guard", bool)}
+        elif name == "pin":
+            result[name] = digest_pin(doc, "snapshot")
+        elif name.endswith("_ready"):
+            result[name] = {**identity_fields(doc, "pin", "deadline_unix"),
+                            "ready": typed(doc, "ready", bool),
+                            "reason": allowed(doc, "reason", {"ready"}),
+                            "pid": pid_tag(key, doc, "pid"),
+                            "pgid": pid_tag(key, doc, "pgid"),
+                            "parent": pid_tag(key, doc, "parent_pid"),
+                            "root": doc["euid"] == 0 if typed(doc, "euid", int) is not None else None,
+                            "watchdog_pid": pid_tag(key, doc, "watchdog_pid")}
+        else:
+            steps = doc.get("steps")
+            result[name] = {**identity_fields(doc, "pin", "deadline_unix"),
+                            "snapshot": digest_pin(doc, "snapshot"),
+                            "pid": pid_tag(key, doc, "pid"),
+                            "trigger": allowed(doc, "trigger", WATCH_TRIGGERS if name == "watchdog_result" else SENTINEL_TRIGGERS),
+                            "result": allowed(doc, "result", FIELDS["last_rollback_result"]),
+                            "attempted": True if steps == ["native_session_restore"]
+                            else False if steps == [] else None}
+    return result
+
+
+def foreground_capture(step, key, nmd, probes, receipts=None, run=command, clock=time.time):
+    start = clock()
+    before = boot_uuid(run)
+    build = view(run, [INSTALLED, "version", "--build"]) or ""
+    revision = re.fullmatch(r"NMD_BUILD_REVISION=([0-9a-f]{40});", build.strip())
+    raw = private_receipts(receipts) if receipts is not None else {}
+    if step in ("foreground_before", "foreground_restored"):
+        net = network(run, key, tailnet(), probes)
+    else:
+        net = {}
+    stable = before is not None and before == boot_uuid(run)
+    if receipts is not None:
+        stable = stable and raw == private_receipts(receipts)
+    if any((view(run, [binary, "version", "--build"]) or "").strip() != build.strip()
+           for binary in (INSTALLED, nmd)):
+        revision = None
+    return {"schema": 1, "trial": tag(key, "trial", 1), "step": step, "start": start,
+            "end": clock(), "revision": revision[1] if revision else None,
+            "identity": {"boot": tag(key, "boot", before)} if stable else {},
+            "foreground": foreground_receipts(raw, key) if stable else {},
+            "network": net if stable else {}}
 
 
 def collect(step, key, nmd, probes, run=command, clock=time.time):
@@ -395,11 +563,121 @@ def verdicts(rows, revision, no_manual, no_manual_connect):
             "observed_rollback_cause": classification}
 
 
+def foreground_verdicts(rows, revision, expected_trigger, no_manual, verified_export=False):
+    indexed = {r.get("step"): r for r in rows}
+    if len(indexed) != len(rows) or any(typed(r, "schema", int) != 1
+            or r.get("step") not in FOREGROUND_STEPS for r in rows):
+        raise ValueError("duplicate_or_invalid_foreground_sample")
+    records = [indexed.get(step, {}) for step in FOREGROUND_STEPS]
+    _, active_row, restored_row = records
+    provenance = combine(ordered(*records), same(records, "boot"),
+                         *(equal(r.get("revision"), revision) for r in records),
+                         PASS if verified_export else UNKNOWN)
+    active, restored = [obj(r.get("foreground")) for r in records[1:]]
+    a, b = [obj(r.get("session")) for r in (active, restored)]
+    w, v = [obj(active.get(name)) for name in ("watchdog_ready", "sentinel_ready")]
+    deadline = a.get("deadline")
+
+    def binds(receipt):
+        return combine(*(equal(receipt.get(k), a.get(k)) for k in ("pin", "ticket", "deadline")))
+
+    def valid_ready(receipt):
+        return combine(binds(receipt), equal(receipt.get("ready"), True),
+                       equal(receipt.get("reason"), "ready"), equal(receipt.get("root"), True),
+                       equal(receipt.get("pid"), receipt.get("pgid")),
+                       different(receipt.get("pid"), receipt.get("parent")))
+
+    active_in_time = (PASS if active_row["end"] < deadline else FAIL
+                      ) if type(deadline) is int and deadline > 0 and type(active_row.get("end")) in (
+                          int, float) else UNKNOWN
+    pinning = combine(provenance, equal(a.get("phase"), "active"),
+                      equal(a.get("mutation_eligible"), True), equal(a.get("acceptance_guard"), True),
+                      active_in_time,
+                      equal(a.get("pin"), active.get("pin")),
+                      equal(b.get("pin"), restored.get("pin")),
+                      equal(a.get("pin"), b.get("pin")), equal(a.get("ticket"), b.get("ticket")),
+                      equal(b.get("acceptance_guard"), True), equal(b.get("mutation_eligible"), True))
+    # Both original ready receipts must remain present and unchanged in the
+    # terminal generation. Missing fields remain unknown, not contradictions.
+    def unchanged_ready(role, original):
+        final = obj(restored.get(role + "_ready"))
+        fields = ("pin", "ticket", "deadline", "ready", "reason", "root", "pid", "pgid", "parent")
+        if role == "sentinel":
+            fields += ("watchdog_pid",)
+        return combine(*(equal(original.get(k), final.get(k)) for k in fields))
+
+    guards = combine(provenance, valid_ready(w), valid_ready(v),
+                     different(w.get("pid"), v.get("pid")),
+                     equal(w.get("parent"), v.get("parent")),
+                     equal(v.get("watchdog_pid"), w.get("pid")),
+                     unchanged_ready("watchdog", w), unchanged_ready("sentinel", v))
+    terminal = combine(provenance, equal(b.get("phase"), "rolled_back"),
+                       equal(b.get("last_rollback_result"), "rollback_restored"),
+                       equal(b.get("rollback_checks_empty"), True))
+    before_net, after_net = [obj(r.get("network")) for r in (records[0], restored_row)]
+    restore = combine(pinning, terminal,
+                      *(equal(before_net.get(k), after_net.get(k)) for k in NETWORK_KEYS),
+                      *(equal(n.get("backend"), "online") for n in (before_net, after_net)),
+                      *(equal(n.get(k), True) for n in (before_net, after_net)
+                        for k in ("defaults4", "defaults6", "tailnet_route")))
+    dual = combine(provenance, stack(before_net), stack(after_net))
+    receipts = {role: obj(restored.get(role + "_result")) for role in ("watchdog", "sentinel")}
+
+    def result_check(role):
+        receipt = receipts[role]
+        return combine(binds(receipt), equal(receipt.get("pid"), w.get("pid")),
+                       equal(receipt.get("result"), "rollback_restored"),
+                       equal(receipt.get("snapshot"), a.get("pin")))
+
+    # A native result for the sentinel carries the original watchdog PID,
+    # not the sentinel's PID. The role is from the file name and paired
+    # ready records. An empty steps list only observes another restoration.
+    expected_role = "sentinel" if expected_trigger in {"watchdog_dead", "watchdog_stuck"} else "watchdog"
+    other_role = "watchdog" if expected_role == "sentinel" else "sentinel"
+    rec, other = receipts[expected_role], receipts[other_role]
+    if expected_role == "sentinel" and other_role + "_result" not in restored:
+        # A dead/stuck watchdog need not publish its terminal receipt.
+        corroboration = PASS
+    else:
+        corroboration = combine(result_check(other_role), equal(other.get("attempted"), False))
+        if expected_role == "watchdog":
+            corroboration = combine(corroboration, equal(other.get("trigger"), "watchdog_restored"))
+    if expected_trigger == "deadline":
+        reason = equal(b.get("result"), "rollback_after")
+    elif expected_trigger == "parent_dead":
+        # The watchdog's trigger can be parent_dead, while the saved
+        # reason is the pipe/lease wakeup that made it check parent liveness.
+        cause = b.get("result")
+        reason = UNKNOWN if cause is None else PASS if cause in (
+            "watchdog_controller_lost", "watchdog_heartbeat_lost", "watchdog_channel_lost"
+        ) else FAIL
+    else:
+        reason = equal(b.get("result"), expected_trigger)
+    attribution = combine(pinning, guards, terminal, result_check(expected_role),
+                          equal(rec.get("attempted"), True), equal(rec.get("trigger"), expected_trigger),
+                          corroboration, reason, PASS if no_manual else UNKNOWN)
+    if expected_trigger in {"deadline", "watchdog_stuck"}:
+        earliest = deadline + (45 if expected_trigger == "watchdog_stuck" else 0
+                               ) if type(deadline) is int else None
+        timing = (PASS if restored_row["end"] >= earliest else FAIL
+                  ) if earliest is not None and type(restored_row.get("end")) in (int, float) else UNKNOWN
+        attribution = combine(attribution, timing)
+    # No observer-only record can establish that a particular actor performed
+    # recovery. Report the requested trigger, never infer it from a good network.
+    checks = {"pinned_generation": pinning, "dual_guard_identity": guards,
+              "guard_restore_attribution": attribution, "original_network_restored": restore,
+              "actual_dual_stack": dual}
+    return {"verdict": combine(*checks.values()), "checks": checks,
+            "expected_trigger": expected_trigger,
+            "restore_actor": expected_role if attribution == PASS else "unknown"}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     capture = sub.add_parser("collect", help="print one redacted observation (macOS only)")
-    capture.add_argument("step", choices=STEPS)
+    capture.add_argument("step", choices=STEPS + FOREGROUND_STEPS)
+    capture.add_argument("--receipt-dir", type=Path, help="private operator export for foreground sample")
     capture.add_argument("--key-file", type=Path, required=True)
     capture.add_argument("--nmd", type=Path, required=True, help="absolute path to candidate CLI")
     capture.add_argument("--https", action="store_true", help="opt in to bounded IPv4+IPv6 HTTPS")
@@ -408,6 +686,10 @@ def main(argv=None):
     check.add_argument("--revision", required=True, help="expected installed build commit")
     check.add_argument("--no-manual-recovery", action="store_true")
     check.add_argument("--no-manual-connect", action="store_true")
+    check.add_argument("--foreground-trigger", choices=sorted(FOREGROUND_TRIGGERS),
+                       help="verify native foreground guard recovery for this trigger")
+    check.add_argument("--verified-receipt-export", action="store_true",
+                       help="attest trusted, same-run, per-stage foreground receipt exports")
     args = parser.parse_args(argv)
     try:
         if args.action == "collect":
@@ -423,7 +705,18 @@ def main(argv=None):
                 key = handle.read(33)
             if len(key) != 32:
                 raise ValueError("require_32_byte_trial_key")
-            record = collect(args.step, key, str(args.nmd), args.https)
+            if args.step in FOREGROUND_STEPS:
+                if args.step == "foreground_before":
+                    if args.receipt_dir is not None:
+                        raise ValueError("unexpected_receipts")
+                elif args.receipt_dir is None:
+                    raise ValueError("missing_receipts")
+                record = foreground_capture(args.step, key, str(args.nmd), args.https,
+                                            args.receipt_dir)
+            else:
+                if args.receipt_dir is not None:
+                    raise ValueError("unexpected_receipts")
+                record = collect(args.step, key, str(args.nmd), args.https)
             print(json.dumps(record, sort_keys=True, allow_nan=False))
             return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
@@ -432,10 +725,13 @@ def main(argv=None):
             body = handle.read(65537)
         if len(body) > 65536:
             raise ValueError("evidence_too_large")
-        rows = [json.loads(line) for line in body.splitlines() if line.strip()]
+        rows = [json.loads(line, object_pairs_hook=_unique_pairs) for line in body.splitlines() if line.strip()]
         if not all(isinstance(row, dict) and isinstance(row.get("step"), str) for row in rows):
             raise ValueError("invalid_sample")
-        report = verdicts(rows, args.revision, args.no_manual_recovery, args.no_manual_connect)
+        report = (foreground_verdicts(rows, args.revision, args.foreground_trigger,
+                                      args.no_manual_recovery, args.verified_receipt_export)
+                  if args.foreground_trigger else
+                  verdicts(rows, args.revision, args.no_manual_recovery, args.no_manual_connect))
     except (ValueError, TypeError, AttributeError, OSError):
         print(json.dumps({"verdict": UNKNOWN, "error": "invalid_or_unavailable_evidence"}))
         return 3

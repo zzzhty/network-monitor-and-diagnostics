@@ -613,20 +613,37 @@ pub(super) fn with_acceptance_outcome<T>(
     Ok(action())
 }
 
+// A late controller must not report a newer generation's successful
+// recovery as its own. Validate the ticket and the session's own pinned
+// snapshot under the lock before reusing a terminal result.
+pub(super) fn watch_outcome(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    expected_snapshot: Option<&str>,
+) -> Result<Supervisor, &'static str> {
+    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
+    let (doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
+    if !ticket_ok(ticket) || object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
+    {
+        return Err("watch_session_changed");
+    }
+    let snapshot = pinned_snapshot(&doc)?;
+    if expected_snapshot.is_some_and(|expected| snapshot != expected) {
+        return Err("watch_session_changed");
+    }
+    super::rollback::check_named_snapshot(state, snapshot)
+        .map_err(|_| "watch_snapshot_unreadable")?;
+    Ok(sup)
+}
+
 pub(super) fn acceptance_outcome(
     state: &Path,
     owner: u32,
     ticket: &str,
     snapshot: &str,
 ) -> Result<Supervisor, &'static str> {
-    let _lock = lock_session(state, owner)?.ok_or("watch_session_missing")?;
-    let (doc, sup) = read_session(state, owner)?.ok_or("watch_session_missing")?;
-    if object_get(&doc, "watch_ticket").and_then(Json::as_str) != Some(ticket)
-        || pinned_snapshot(&doc)? != snapshot
-    {
-        return Err("watch_session_changed");
-    }
-    Ok(sup)
+    watch_outcome(state, owner, ticket, Some(snapshot))
 }
 
 pub(super) fn acceptance_generation(

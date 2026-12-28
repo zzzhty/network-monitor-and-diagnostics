@@ -500,6 +500,7 @@ dependencies = [
 name = "nmd"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "flate2",
  "image",
  "libc",

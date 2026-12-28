@@ -71,14 +71,22 @@ pub(crate) fn user_prepare(args: &[OsString]) -> i32 {
             .to_owned();
         let caller = caller_identity(Some(&uid.to_string()), Some(&name))?;
         let (command, tail) = args.split_first().ok_or("invalid_arguments")?;
-        let trial =
-            super::foreground::Trial::parse(command.to_str().ok_or("invalid_arguments")?, tail)?;
+        let action = command.to_str().ok_or("invalid_arguments")?;
+        let trial = super::foreground::Trial::parse(action, tail)?;
         let production = [
             caller.home.join(".local/state/nmd-monitor"),
             PathBuf::from("/var/root/.local/state/nmd-monitor"),
         ];
         let resources = Resources::load(&trial, caller.uid, &caller.home, &production)?;
         let handoff = resources.prepare_handoff(&trial, super::setup::download::fetch)?;
+        if let Some(code) = super::setup::foreground_gate(
+            action,
+            &resources.doc,
+            &resources.state,
+            &resources.geodata,
+        )? {
+            return Ok(code);
+        }
         let text = dumps(&handoff, Some(2)).map_err(|_| "foreground_handoff_invalid")?;
         Ok::<_, &'static str>(crate::output::print_line(&text))
     })();
@@ -250,19 +258,68 @@ fn legacy_state_clear(state: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
+// Some Macs have root:wheel 0770 on both .local and state. They are
+// never trusted for reads or writes. Only prove absence of the fixed leaf
+// relative to the checked directory, without following a dangling link.
+fn root_default_absent(home: &Path, owner: (u32, u32)) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let local = home.join(".local");
+    let state = local.join("state");
+    let checked = |path: &Path| {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
+            .open(path)
+            .ok()?;
+        let meta = dir.metadata().ok()?;
+        ((meta.uid(), meta.gid()) == owner && meta.mode() & 0o7777 == 0o770).then_some(dir)
+    };
+    if checked(&local).is_none() {
+        return false;
+    }
+    let Some(state) = checked(&state) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: the fd remains open, the name is a single NUL-terminated
+    // component, and the output buffer is never read.
+    let rc = unsafe {
+        libc::fstatat(
+            state.as_raw_fd(),
+            c"nmd-monitor".as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+}
+
 fn trial_admission(caller: &Caller, resources: &Resources) -> Result<(), &'static str> {
     require_state_location(&resources.state)?;
     let path = Path::new(super::plist::INSTALLED_DAEMON).with_file_name(TRIAL_MARKER);
     super::plist::ancestors_trusted(&super::installed::ancestor_metas(&path)?)?;
     trial_marker(&path, 0, &marker_contents(caller.uid, &resources.state)?)?;
-    for state in [
-        caller.home.join(".local/state/nmd-monitor"),
-        PathBuf::from("/var/root/.local/state/nmd-monitor"),
-    ] {
-        legacy_state_clear(&state)?;
-        check_legacy(&state)?;
+    let user_state = caller.home.join(".local/state/nmd-monitor");
+    legacy_state_clear(&user_state)?;
+    // Socket and process discovery must run even if the root leaf is absent.
+    check_legacy(&user_state)?;
+
+    let root = Path::new("/var/root");
+    let physical = Path::new("/private/var/root");
+    let state = root.join(".local/state/nmd-monitor");
+    if trust::assert_private_ancestors(&state, &trust::RealFs, trust::default_aliases())
+        .is_err_and(|error| error.code == "unsafe_path_parent")
+        && root.canonicalize().is_ok_and(|path| path == physical)
+        && super::installed::ancestor_metas(&physical.join(".local"))
+            .and_then(|dirs| super::plist::ancestors_trusted(&dirs))
+            .is_ok()
+        && root_default_absent(physical, (0, 0))
+    {
+        return Ok(());
     }
-    Ok(())
+    legacy_state_clear(&state)?;
+    check_legacy(&state)
 }
 
 pub(super) fn run_installed(args: &[OsString]) -> i32 {
@@ -861,6 +918,43 @@ mod tests {
         assert!(!marker_present(&marker));
         assert!(marker_present(&alias)); // even a broken link reserves the trial
         assert!(trial_marker(&alias, owner, &expected).is_err());
+    }
+
+    #[test]
+    fn root_legacy_probe_requires_absence_and_exact_parent_permissions() {
+        let temp = room();
+        let home = temp.path().canonicalize().unwrap();
+        let local = home.join(".local");
+        let parent = local.join("state");
+        let state = parent.join("nmd-monitor");
+        fs::create_dir_all(&parent).unwrap();
+        let meta = fs::metadata(&parent).unwrap();
+        let owner = (meta.uid(), meta.gid());
+        for dir in [&local, &parent] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o770)).unwrap();
+        }
+        // General path checks must still reject this tree, including for writes.
+        assert_eq!(legacy_state_clear(&state), Err("legacy_state_unknown"));
+        assert!(root_default_absent(&home, owner));
+        assert!(!root_default_absent(&home, (owner.0 + 1, owner.1)));
+        assert!(!root_default_absent(&home, (owner.0, owner.1 + 1)));
+        fs::create_dir(&state).unwrap();
+        assert!(!root_default_absent(&home, owner));
+        fs::write(state.join("rollback-pin.json"), "{}").unwrap();
+        assert!(!root_default_absent(&home, owner));
+        fs::rename(&state, home.join("archive")).unwrap();
+        symlink(home.join("missing"), &state).unwrap();
+        assert!(!root_default_absent(&home, owner));
+        fs::remove_file(&state).unwrap();
+        for dir in [&local, &parent] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(!root_default_absent(&home, owner));
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o770)).unwrap();
+        }
+        let moved = home.join("moved");
+        fs::rename(&parent, &moved).unwrap();
+        symlink(&moved, &parent).unwrap();
+        assert!(!root_default_absent(&home, owner));
     }
 
     #[test]

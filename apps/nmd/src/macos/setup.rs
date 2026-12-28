@@ -7,6 +7,7 @@ mod preflight;
 use super::{cli, prepare, settings};
 use crate::jsonutil::{object_get as get, Json};
 use crate::output::{write_stderr, write_stdout};
+pub(super) use preflight::foreground_gate;
 use std::{ffi::OsString, path::Path, time::Duration};
 
 type Result<T> = std::result::Result<T, &'static str>;

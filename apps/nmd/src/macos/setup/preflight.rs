@@ -290,7 +290,28 @@ fn checks_for_action(root: &Path, tier: &str, report: &mut Report, prepare: impl
     if doc.is_ok() && (tier == "takeover" || report.expanded()) {
         prepare();
     }
-    let mihomo = dependencies::mihomo(get(takeover, "mihomo_path").and_then(Json::as_str));
+    let dir = get(takeover, "state_dir")
+        .and_then(Json::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| preferred(root));
+    let data = (tier == "takeover" || report.expanded()).then(geodata::default_dir);
+    dependency_checks(
+        report,
+        takeover,
+        get(takeover, "mihomo_path").and_then(Json::as_str),
+        &dir,
+        data.as_deref(),
+    );
+}
+
+fn dependency_checks(
+    report: &mut Report,
+    takeover: &Json,
+    executable: Option<&str>,
+    dir: &Path,
+    data: Option<&Path>,
+) {
+    let mihomo = dependencies::mihomo(executable);
     let path = mihomo["path"]
         .as_str()
         .filter(|_| mihomo["status"] == "pass")
@@ -299,15 +320,41 @@ fn checks_for_action(root: &Path, tier: &str, report: &mut Report, prepare: impl
     let tailscale = dependencies::tailscale();
     let available = tailscale["status"] == "pass";
     report.add(tailscale);
-    let dir = get(takeover, "state_dir")
-        .and_then(Json::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| preferred(root));
-    report.add(state(&dir));
-    if tier == "takeover" || report.expanded() {
-        dependencies::takeover(report, takeover, path.as_deref(), available)
+    report.add(state(dir));
+    if let Some(data) = data {
+        dependencies::takeover(report, takeover, path.as_deref(), available, data)
     }
 }
+
+// A foreground start cannot credit an incumbent or use daemon.json defaults.
+pub(in crate::macos) fn foreground_gate(
+    action: &str,
+    doc: &Json,
+    state: &Path,
+    geodata: &Path,
+) -> Result<Option<i32>> {
+    let takeover = prepare::takeover_config(doc)?;
+    let executable = crate::macos::mihomo::selected_executable(doc)?;
+    let mut report = Report::default();
+    dependency_checks(
+        &mut report,
+        takeover,
+        Some(executable.to_str().ok_or("invalid_mihomo_path")?),
+        state,
+        Some(geodata),
+    );
+    Ok(foreground_refusal(report, action).map(|(body, code)| emit(body, code, false)))
+}
+
+fn foreground_refusal(report: Report, action: &str) -> Option<(Value, i32)> {
+    let (mut body, code) = report.finish("takeover");
+    if code == 0 {
+        return None;
+    }
+    body["refused_action"] = json!(action);
+    Some((body, code))
+}
+
 pub(super) fn gate(root: &Path, action: &str) -> Option<i32> {
     let tier = if matches!(action, "takeover-start" | "rearm-on-boot") {
         "takeover"

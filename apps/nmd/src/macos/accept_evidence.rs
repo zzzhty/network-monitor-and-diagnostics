@@ -48,8 +48,10 @@ impl Generation {
     // Native records add an exact ticket to the three legacy matching
     // fields, preserving the original pin/deadline/watchdog-PID contract.
     fn watchdog_restored(&self, doc: &Json) -> bool {
-        object_get(doc, "result").and_then(Json::as_str) == Some("rollback_restored")
+        object_get(doc, "schema_version") == Some(&Json::Int(1))
+            && object_get(doc, "result").and_then(Json::as_str) == Some("rollback_restored")
             && object_get(doc, "pin").and_then(Json::as_str) == Some(self.pin.as_str())
+            && object_get(doc, "snapshot").is_none_or(|name| name.as_str() == Some(&self.pin))
             && object_get(doc, "deadline_unix") == Some(&Json::Int(self.deadline))
             && object_get(doc, "pid") == Some(&Json::Int(self.watchdog_pid))
             && object_get(doc, "watch_ticket").and_then(Json::as_str) == Some(self.ticket.as_str())
@@ -202,6 +204,13 @@ pub(super) fn verify_ready(
 ) -> Result<(), &'static str> {
     let generation = Generation::new(pin, deadline, ticket, parent, i64::from(watchdog))
         .ok_or("accept_generation_invalid")?;
+    if sentinel <= 1
+        || sentinel == watchdog
+        || i64::from(sentinel) == parent
+        || libc::pid_t::try_from(sentinel).is_err()
+    {
+        return Err("accept_generation_invalid");
+    }
     for (name, pid, role) in [
         (WATCH_READY, watchdog, Role::Watchdog),
         (
@@ -211,7 +220,8 @@ pub(super) fn verify_ready(
         ),
     ] {
         let receipt = trusted_receipt(&state.join(name)).ok_or("accept_guard_not_ready")?;
-        if object_get(&receipt, "ready") != Some(&Json::Bool(true))
+        if object_get(&receipt, "schema_version") != Some(&Json::Int(1))
+            || object_get(&receipt, "ready") != Some(&Json::Bool(true))
             || object_get(&receipt, "pin").and_then(Json::as_str) != Some(generation.pin.as_str())
             || object_get(&receipt, "watch_ticket").and_then(Json::as_str) != Some(ticket)
             || object_get(&receipt, "deadline_unix") != Some(&Json::Int(deadline))
@@ -238,7 +248,30 @@ pub(super) fn run(
     ticket: &str,
     (parent, role): (i64, Role),
     input: impl Read + AsRawFd,
+    output: impl Write,
+    restore: impl FnOnce(&str) -> rollback::Outcome,
+) -> Result<bool, &'static str> {
+    run_with_sentinel_clock(
+        state,
+        owner,
+        ticket,
+        (parent, role),
+        input,
+        output,
+        super::watch::wall,
+        restore,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_sentinel_clock(
+    state: &Path,
+    owner: u32,
+    ticket: &str,
+    (parent, role): (i64, Role),
+    input: impl Read + AsRawFd,
     mut output: impl Write,
+    sentinel_clock: impl Fn() -> Option<i64>,
     restore: impl FnOnce(&str) -> rollback::Outcome,
 ) -> Result<bool, &'static str> {
     let pid = i64::from(std::process::id());
@@ -276,8 +309,7 @@ pub(super) fn run(
                 .watchdog_decision(super::watch::wall().unwrap_or(i64::MAX), alive(parent));
             let trigger = if detected == WatchDecision::Deadline || signal == "rollback_after" {
                 "deadline"
-            } else if detected == WatchDecision::ParentDead || signal == "watchdog_controller_lost"
-            {
+            } else if detected == WatchDecision::ParentDead {
                 "parent_dead"
             } else {
                 // Stricter lease safety remains explicit, not mislabelled as
@@ -309,7 +341,7 @@ pub(super) fn run(
                         ) => {}
                     Err(_) => {}
                 }
-                let now = super::watch::wall().unwrap_or(i64::MAX);
+                let now = sentinel_clock().unwrap_or(i64::MAX);
                 let receipt = trusted_receipt(&state.join(WATCH_RESULT));
                 match generation.sentinel_decision(now, alive(watchdog), receipt.as_ref()) {
                     Decision::Wait => std::thread::sleep(Duration::from_millis(200)),
@@ -333,13 +365,19 @@ pub(super) fn run(
     };
     // Even the success evidence shortcut must confirm terminal native
     // recovery under the same generation; a stale success cannot mutate.
+    // A controller or sibling may finish first. The session lock decides
+    // which process actually calls restore, independently of the trigger.
+    let mut attempted = false;
     let outcome = if no_restore {
         if session::fence_pending(state, owner, ticket, &pin)? {
             return Err("accept_receipt_unconfirmed");
         }
         None
     } else {
-        session::watch_restore(state, owner, ticket, reason, None, restore)?
+        session::watch_restore(state, owner, ticket, reason, None, |snapshot| {
+            attempted = true;
+            restore(snapshot)
+        })?
     };
     let saved = match outcome {
         Some(saved) => saved,
@@ -350,20 +388,18 @@ pub(super) fn run(
         .as_deref()
         .unwrap_or("rollback_incomplete");
     let mut receipt = generation.watchdog_receipt(result, trigger);
-    if matches!(role, Role::Sentinel(_)) {
-        let Json::Object(fields) = &mut receipt else {
-            unreachable!()
-        };
-        upsert(
-            fields,
-            "steps",
-            Json::Array(if no_restore {
-                Vec::new()
-            } else {
-                vec![Json::String("native_session_restore".into())]
-            }),
-        );
+    let Json::Object(fields) = &mut receipt else {
+        unreachable!()
+    };
+    if saved.phase == super::phase::PHASE_ROLLED_BACK && result == "rollback_restored" {
+        upsert(fields, "snapshot", Json::String(pin.clone()));
     }
+    let steps = if attempted {
+        vec![Json::String("native_session_restore".into())]
+    } else {
+        Vec::new()
+    };
+    upsert(fields, "steps", Json::Array(steps));
     session::with_acceptance_outcome(state, owner, ticket, &pin, || {
         write_result(state, receipt_file, &receipt)
     })??;
@@ -407,13 +443,19 @@ mod tests {
                 "child-sentinel-ready"
             }))
             .unwrap();
-        let result = run(
+        let result = run_with_sentinel_clock(
             &state,
             unsafe { libc::geteuid() },
             &ticket,
             (parent, role),
             std::io::stdin(),
             output,
+            || {
+                fs::read_to_string(state.join("sentinel-clock"))
+                    .ok()
+                    .and_then(|text| text.parse().ok())
+                    .or_else(super::super::watch::wall)
+            },
             |pin| {
                 use std::io::Write;
                 let mut file = fs::OpenOptions::new()
@@ -430,15 +472,32 @@ mod tests {
 
     #[test]
     fn real_accept_children_dead_watchdog_recover_same_pin_once() {
-        real_children(false);
+        real_children(Restorer::Sentinel);
     }
 
     #[test]
     fn real_accept_children_watchdog_receipt_prevents_second_restore() {
-        real_children(true);
+        real_children(Restorer::Watchdog);
     }
 
-    fn real_children(watchdog_restores: bool) {
+    #[test]
+    fn completed_controller_rollback_is_not_claimed_by_either_guard() {
+        real_children(Restorer::Controller);
+    }
+
+    #[test]
+    fn real_accept_children_stuck_watchdog_grace_recovers_once() {
+        real_children(Restorer::StuckWatchdog);
+    }
+
+    enum Restorer {
+        Controller,
+        Watchdog,
+        Sentinel,
+        StuckWatchdog,
+    }
+
+    fn real_children(restorer: Restorer) {
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
         use std::time::Instant;
@@ -501,6 +560,18 @@ mod tests {
             ),
             Err("accept_guard_not_ready")
         );
+        assert_eq!(
+            verify_ready(
+                &state,
+                TICKET,
+                PIN,
+                deadline,
+                i64::from(std::process::id()),
+                watchdog.id(),
+                watchdog.id()
+            ),
+            Err("accept_generation_invalid")
+        );
         verify_ready(
             &state,
             TICKET,
@@ -535,7 +606,53 @@ mod tests {
         )
         .unwrap();
         assert!(!state.join("restored").exists());
-        if watchdog_restores {
+        if matches!(restorer, Restorer::Controller) {
+            session::watch_restore(&state, owner, TICKET, "manual_stop", None, |pin| {
+                fs::write(state.join("restored"), pin).unwrap();
+                "rollback_restored".into()
+            })
+            .unwrap()
+            .unwrap();
+        }
+        let watchdog_restores = matches!(restorer, Restorer::Watchdog);
+        let stuck = matches!(restorer, Restorer::StuckWatchdog);
+        struct StoppedChild(Option<libc::pid_t>);
+        impl Drop for StoppedChild {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        let mut stopped = StoppedChild(None);
+        if stuck {
+            // Stop only the synthetic watchdog, before it can enter rollback.
+            // Advance the sentinel's injected wall clock at the real boundary.
+            let pid = watchdog.id() as libc::pid_t;
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+            stopped.0 = Some(pid);
+            let mut status = 0;
+            assert_eq!(
+                unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) },
+                pid
+            );
+            assert!(libc::WIFSTOPPED(status));
+            fs::write(
+                state.join("sentinel-clock"),
+                (deadline + GRACE_SECONDS - 1).to_string(),
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(450));
+            assert!(sentinel.try_wait().unwrap().is_none());
+            assert!(!state.join("restored").exists());
+            fs::write(
+                state.join("sentinel-clock"),
+                (deadline + GRACE_SECONDS).to_string(),
+            )
+            .unwrap();
+        } else if watchdog_restores {
             drop(watchdog.stdin.take());
             while watchdog.try_wait().unwrap().is_none() {
                 assert!(Instant::now() < until, "watchdog did not recover");
@@ -551,12 +668,57 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(sentinel.wait().unwrap().success());
+        if stuck {
+            // Resuming a late watchdog must observe the already restored
+            // generation and report no own restore steps.
+            assert_eq!(
+                unsafe { libc::kill(watchdog.id() as libc::pid_t, libc::SIGCONT) },
+                0
+            );
+            drop(watchdog.stdin.take());
+            while watchdog.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < until, "late watchdog did not finish");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stopped.0 = None;
+            assert!(watchdog.wait().unwrap().success());
+            let late = trusted_receipt(&state.join(WATCH_RESULT)).unwrap();
+            assert_eq!(object_get(&late, "steps"), Some(&Json::Array(vec![])));
+        }
         assert_eq!(fs::read_to_string(state.join("restored")).unwrap(), PIN);
+        if watchdog_restores {
+            let watch = trusted_receipt(&state.join(WATCH_RESULT)).unwrap();
+            // The test parent is alive and only closed its end of the pipe.
+            assert_eq!(
+                object_get(&watch, "trigger").and_then(Json::as_str),
+                Some("watchdog_controller_lost")
+            );
+            assert_eq!(
+                object_get(&watch, "snapshot").and_then(Json::as_str),
+                Some(PIN)
+            );
+            assert!(
+                matches!(object_get(&watch, "steps"), Some(Json::Array(steps)) if !steps.is_empty())
+            );
+        }
         let receipt = trusted_receipt(&state.join(SENTINEL_RESULT)).unwrap();
+        let Some(Json::Array(steps)) = object_get(&receipt, "steps") else {
+            panic!("missing steps")
+        };
+        assert_eq!(
+            !steps.is_empty(),
+            matches!(restorer, Restorer::Sentinel | Restorer::StuckWatchdog)
+        );
+        assert_eq!(
+            object_get(&receipt, "snapshot").and_then(Json::as_str),
+            Some(PIN)
+        );
         assert_eq!(
             object_get(&receipt, "trigger").and_then(Json::as_str),
             Some(if watchdog_restores {
                 "watchdog_restored"
+            } else if stuck {
+                "watchdog_stuck"
             } else {
                 "watchdog_dead"
             })
@@ -609,6 +771,10 @@ mod tests {
             ("result", Json::String("rollback_incomplete".into())),
             (
                 "pin",
+                Json::String("pre-start-20261225T000100Z.json".into()),
+            ),
+            (
+                "snapshot",
                 Json::String("pre-start-20261225T000100Z.json".into()),
             ),
             ("deadline_unix", Json::Int(99)),

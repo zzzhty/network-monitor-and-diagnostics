@@ -153,13 +153,12 @@ fn capability(binary: Option<&str>, native: Option<bool>) -> Value {
     row["version"] = json!(version);
     row
 }
-fn assets(required: &[&str]) -> Value {
-    let dir = geodata::default_dir();
-    let safe = settings::trusted_path(&dir).is_ok()
+fn assets(dir: &Path, required: &[&str]) -> Value {
+    let safe = settings::trusted_path(dir).is_ok()
         && dir
             .symlink_metadata()
             .is_ok_and(|m| m.is_dir() && Some(m.uid()) == crate::output::current_euid());
-    let probe = geodata::probe(safe.then_some(&dir), required);
+    let probe = geodata::probe(safe.then_some(dir), required);
     let reason = probe["reason"].as_str().unwrap_or("geodata_missing");
     match probe["status"].as_str() {
         Some("pass") => pass(
@@ -290,7 +289,13 @@ fn snapshot(report: &mut Report, configured: bool) {
         ),
     })
 }
-pub(super) fn takeover(report: &mut Report, config: &Json, path: Option<&str>, available: bool) {
+pub(super) fn takeover(
+    report: &mut Report,
+    config: &Json,
+    path: Option<&str>,
+    available: bool,
+    data: &Path,
+) {
     let needs = get(config, "inputs")
         .ok_or("inputs_missing")
         .and_then(|i| geodata::needs(i, get(config, "profile").unwrap_or(&Json::Null)));
@@ -326,7 +331,7 @@ pub(super) fn takeover(report: &mut Report, config: &Json, path: Option<&str>, a
         configured.then(|| !crate::macos::profile::disabled(profile)),
     ));
     report.add(status(available));
-    report.add(assets(&needs.unwrap_or_default()));
+    report.add(assets(data, &needs.unwrap_or_default()));
     snapshot(report, configured);
 }
 
@@ -336,5 +341,30 @@ fn incumbent_cannot_mask_unknown_or_foreground_conflicts() {
         assert_eq!(conflict(id, None, true)["status"], "unknown");
         assert_eq!(conflict(id, Some(true), true)["reason"], "owned_by_daemon");
         assert_eq!(conflict(id, Some(true), false)["status"], "fail");
+    }
+}
+
+#[test]
+fn foreground_refuses_conflicts_and_uncertain_probes_without_handoff() {
+    for action in ["accept", "takeover"] {
+        for (observed, code) in [(Some(true), 1), (None, 3), (Some(false), 0)] {
+            let mut report = Report::default();
+            report.add(conflict(
+                "mihomo_process",
+                observed,
+                report.active == Some(true),
+            ));
+            let refusal = foreground_refusal(report, action);
+            if code == 0 {
+                assert!(refusal.is_none());
+                continue;
+            }
+            let (body, status) = refusal.unwrap();
+            assert_eq!(status, code);
+            assert_eq!(body["refused_action"], action);
+            assert_eq!(body["blocking"], true);
+            assert_eq!(body["required_tiers"], json!(["takeover"]));
+            assert!(body.get("installed_args").is_none());
+        }
     }
 }

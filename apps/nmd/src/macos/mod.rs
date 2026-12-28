@@ -20,6 +20,8 @@ mod deploy;
 #[cfg(target_os = "macos")]
 mod desktop;
 #[cfg(target_os = "macos")]
+pub(crate) mod events;
+#[cfg(target_os = "macos")]
 pub(crate) mod foreground;
 #[cfg(target_os = "macos")]
 pub(crate) mod foreground_resources;

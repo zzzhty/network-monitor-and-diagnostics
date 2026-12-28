@@ -607,7 +607,7 @@ impl Live {
         );
         let saved = match recovered? {
             Some(supervisor) => Ok(supervisor),
-            None => session::current(state, 0),
+            None => session::watch_outcome(state, 0, &self.ticket, None),
         }?;
         super::installed::release_authority(state, Some(&self.ticket))?;
         Ok(saved)

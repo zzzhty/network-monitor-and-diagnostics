@@ -406,6 +406,21 @@ nmd_state=$(mktemp -d "${TMPDIR:-/tmp}/nmd-local.XXXXXX")
 旧版出现 `PermissionError` 时，先确认用户采集器使用的目录。默认安装可用 `nmd monitor status --state-dir "$HOME/.local/state/nmd-monitor-user"` 读取。不要放宽 root 接管目录的权限。
 开发验证请使用合成目标和配置，避免把真实网络配置或密钥作为测试输入。
 
+## 原生网络与唤醒通知
+
+普通用户在监控配置中显式设置 `"macos_readonly": {"enabled": true, "vps": null}` 后，持续运行的采集器会订阅 SystemConfiguration 的主网络、DNS、代理与链路变化，以及 IOKit 的唤醒完成通知。前台 `monitor run` 和用户 LaunchAgent 共用这条路径。默认配置、`--once` 和 root 进程不订阅。启用此选项也会开启原有的[只读采集](../apps/nmd/src/localobs/readonly.rs)，包括按配置执行的连通性检查。
+
+用 `nmd monitor status` 查看 `collector.macos_events`。这里只保留最近一次观测，下一次采集器启动时清除旧值。写入提示失败时记录 stderr 警告，并尽力将原因写入 `collector.macos_events_error`；若数据库写锁也阻止错误记录，则在后续正常样本提交后重试记录。可选提示及错误写入均不等待 SQLite 写锁，已到期的采样优先处理。旧提示可能仍然存在，不代表当前状态。错误字段在下一次成功写入提示或采集器重新启动时清除。正常样本仍使用原有数据库等待和失败处理策略。
+
+| 字段 | 含义 |
+| --- | --- |
+| `observed_at` | 读取本机状态的 Unix 时间（秒）。正在执行的探针结束后才处理积压通知。 |
+| `network_notifications`、`wake_notifications` | 两类订阅各自是否可用。订阅失败时仍按原周期采样。 |
+| `network_changed`、`woke` | 这次刷新收到的事件类型。首次读取时可以都为 `false`。后续从首条通知起合并 500 毫秒内的变化。 |
+| `ipv4_primary`、`ipv6_primary` | 系统是否报告对应协议的主接口。读取异常为 `null`。有主接口不能证明互联网可达。 |
+
+通知只刷新上述字段，不保存接口名、地址或原始通知，不追加探针样本、推进故障计数、更新 `last_sample_at` 或触发接管和恢复。提示写入失败不停止定时采样。样本写入失败和数据库损坏仍按原有错误退出。判断在线状态仍要看定时探针结果和采样时间。
+
 ## 平台实现与验证范围
 
 `nmd` 用 Bash 解析命令链接，保留参数与 stdin，不依赖 GNU readlink。

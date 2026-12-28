@@ -508,20 +508,92 @@ pub(super) fn release_authority(state: &Path, ticket: Option<&str>) -> Result<()
 }
 
 #[cfg(target_os = "macos")]
-fn foreground_loop(
+struct ForegroundResult {
+    saved: Supervisor,
+    reason: String,
+    active_observed: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl ForegroundResult {
+    fn receipt(&self, seconds: i64) -> Json {
+        // This is a native diagnostic receipt, not the legacy Python schema.
+        Json::object([
+            ("schema_version", Json::Int(1)),
+            ("kind", Json::String("macos_native_foreground".into())),
+            ("seconds", Json::Int(seconds)),
+            ("phase", Json::String(self.saved.phase.clone())),
+            (
+                "result",
+                Json::String(
+                    self.saved
+                        .last_rollback
+                        .clone()
+                        .unwrap_or_else(|| "rollback_incomplete".into()),
+                ),
+            ),
+            ("reason", Json::String(self.reason.clone())),
+            ("active_observed", Json::Bool(self.active_observed)),
+            (
+                "rollback_checks",
+                Json::Array(
+                    self.saved
+                        .rollback_checks
+                        .iter()
+                        .cloned()
+                        .map(Json::String)
+                        .collect(),
+                ),
+            ),
+            ("guarantees_restore_if_watchdog_dies", Json::Bool(false)),
+            (
+                "guarantees_restore_if_watchdog_and_sampler_die",
+                Json::Bool(false),
+            ),
+        ])
+    }
+
+    fn exit(&self) -> i32 {
+        foreground_exit(&self.saved, &self.reason)
+    }
+}
+
+// Keep the real controller and the offline lifecycle on the same path.
+// A successful start transfers ownership of the running guard to this loop;
+// every terminal tick or stop goes through finish exactly once.
+#[cfg(target_os = "macos")]
+fn drive_foreground<H, L>(
+    host: &mut H,
     mut stopped: impl FnMut() -> bool,
-    mut tick: impl FnMut() -> Result<(), &'static str>,
+    start: impl FnOnce(&mut H, &mut Supervisor) -> Result<L, &'static str>,
+    mut tick: impl FnMut(&mut H, &mut L, &mut Supervisor) -> Result<(), &'static str>,
     mut wait: impl FnMut(),
-) -> &'static str {
-    loop {
+    finish: impl FnOnce(L, &'static str) -> Result<Supervisor, &'static str>,
+) -> Result<ForegroundResult, &'static str> {
+    if stopped() {
+        return Err("foreground_cancelled");
+    }
+    let mut supervisor = Supervisor::new(super::phase::PHASE_DIRECT);
+    let mut live = start(host, &mut supervisor)?;
+    let mut active_observed = supervisor.phase == super::phase::PHASE_ACTIVE;
+    let outcome = loop {
         if stopped() {
-            return "manual_stop";
+            break "manual_stop";
         }
-        if let Err(reason) = tick() {
-            return reason;
+        let result = tick(host, &mut live, &mut supervisor);
+        active_observed |= supervisor.phase == super::phase::PHASE_ACTIVE;
+        if let Err(reason) = result {
+            break reason;
         }
         wait();
-    }
+    };
+    let saved = finish(live, outcome)?;
+    let reason = saved.result.clone().unwrap_or_else(|| outcome.into());
+    Ok(ForegroundResult {
+        saved,
+        reason,
+        active_observed,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -551,74 +623,55 @@ pub(super) fn run_foreground(
         return Err("foreground_cancelled");
     }
     let mut host = ShellHost::new();
-    let mut supervisor = Supervisor::new(super::phase::PHASE_DIRECT);
-    let started = super::live::start(
-        state,
-        document,
-        if accept {
-            super::live::Intent::Acceptance(request)
-        } else {
-            super::live::Intent::Manual(request)
-        },
-        &tailscale,
+    let result = drive_foreground(
         &mut host,
-        |event| match event {
-            super::live::StartEvent::Staged(_) => {
-                supervisor = Supervisor::new(super::phase::PHASE_STARTING)
-            }
-            super::live::StartEvent::Restoring(reason) => {
-                supervisor = Supervisor::new(super::phase::PHASE_NEEDS_ROLLBACK);
-                supervisor.result = Some(reason.into());
-            }
-        },
-        (
-            || {
-                if STOP.load(Ordering::SeqCst) {
-                    return Err("foreground_cancelled");
-                }
-                final_legacy_check()
-            },
-            |pin| restore_session(state, pin, true),
-        ),
-    );
-    let mut active = match started {
-        Ok(active) => active,
-        Err(error) => {
-            release_authority(state, None)?;
-            return Err(error);
-        }
-    };
-    let outcome = foreground_loop(
         || STOP.load(Ordering::SeqCst),
-        || active.tick(state, &mut supervisor, &tailscale, &mut host),
+        |host, supervisor| {
+            let started = super::live::start(
+                state,
+                document,
+                if accept {
+                    super::live::Intent::Acceptance(request)
+                } else {
+                    super::live::Intent::Manual(request)
+                },
+                &tailscale,
+                host,
+                |event| match event {
+                    super::live::StartEvent::Staged(_) => {
+                        *supervisor = Supervisor::new(super::phase::PHASE_STARTING)
+                    }
+                    super::live::StartEvent::Restoring(reason) => {
+                        *supervisor = Supervisor::new(super::phase::PHASE_NEEDS_ROLLBACK);
+                        supervisor.result = Some(reason.into());
+                    }
+                },
+                (
+                    || {
+                        if STOP.load(Ordering::SeqCst) {
+                            return Err("foreground_cancelled");
+                        }
+                        final_legacy_check()
+                    },
+                    |pin| restore_session(state, pin, true),
+                ),
+            );
+            // start owns recovery for any partially armed session.
+            if started.is_err() {
+                release_authority(state, None)?;
+            }
+            started
+        },
+        |host, active, supervisor| active.tick(state, supervisor, &tailscale, host),
         || std::thread::sleep(Duration::from_millis(100)),
-    );
-    let saved = active.finish(state, outcome, |pin| restore_session(state, pin, true))?;
-    let reason = saved.result.as_deref().unwrap_or(outcome);
-    let status = saved
-        .last_rollback
-        .as_deref()
-        .unwrap_or("rollback_incomplete");
-    // This is explicitly a native diagnostic receipt, not the legacy
-    // takeover-run/accept sentinel receipt schema.
-    let report = Json::object([
-        ("schema_version", Json::Int(1)),
-        ("kind", Json::String("macos_native_foreground".into())),
-        ("seconds", Json::Int(seconds)),
-        ("phase", Json::String(saved.phase.clone())),
-        ("result", Json::String(status.into())),
-        ("reason", Json::String(reason.into())),
-        ("guarantees_restore_if_watchdog_dies", Json::Bool(false)),
-        (
-            "guarantees_restore_if_watchdog_and_sampler_die",
-            Json::Bool(false),
-        ),
-    ]);
+        |active, outcome| active.finish(state, outcome, |pin| restore_session(state, pin, true)),
+    )?;
+    let report = result.receipt(seconds);
     let report = dumps(&report, Some(2)).map_err(|_| "foreground_receipt_invalid")?;
     if writeln!(std::io::stdout(), "{report}").is_err() {
         return Err("foreground_receipt_unavailable");
     }
-    Ok(foreground_exit(&saved, reason))
+    Ok(result.exit())
 }
 
 #[cfg(target_os = "macos")]
@@ -626,6 +679,7 @@ fn foreground_exit(saved: &Supervisor, reason: &str) -> i32 {
     i32::from(
         saved.phase != super::phase::PHASE_ROLLED_BACK
             || saved.last_rollback.as_deref() != Some("rollback_restored")
+            || !saved.rollback_checks.is_empty()
             || !matches!(reason, "manual_stop" | "rollback_after"),
     )
 }
@@ -1928,51 +1982,172 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn isolated_foreground_loop_stops_on_signal_or_preserves_failure_reason() {
+    fn isolated_foreground_lifecycle_uses_exact_session_and_finish_contract() {
+        use super::super::{phase, session};
         use std::cell::Cell;
-        let ticks = Cell::new(0);
-        let waits = Cell::new(0);
-        let reason = foreground_loop(
-            || ticks.get() == 2,
-            || {
-                ticks.set(ticks.get() + 1);
-                Ok(())
-            },
-            || waits.set(waits.get() + 1),
-        );
-        assert_eq!(reason, "manual_stop");
-        assert_eq!(ticks.get(), 2);
-        assert_eq!(waits.get(), 2);
-        for reason in [
-            "rollback_after",
-            "critical_failures",
-            "watchdog_channel_lost",
-            "ready_timeout",
+        const PIN: &str = "pre-start-20261225T000000Z.json";
+        const TICKET: &str = "1234567890abcdef1234567890abcdef";
+        for (reason, active, restore_result, early_guard, expected) in [
+            ("manual_stop", false, "rollback_restored", false, 0),
+            ("manual_stop", true, "rollback_restored", false, 0),
+            ("rollback_after", true, "rollback_restored", false, 0),
+            ("ready_timeout", false, "rollback_restored", false, 1),
+            ("critical_failures", true, "rollback_restored", false, 1),
+            ("wake_restore", true, "rollback_restored", false, 1),
+            ("watchdog_channel_lost", true, "rollback_restored", true, 1),
+            ("manual_stop", true, "rollback_incomplete", false, 1),
         ] {
-            assert_eq!(
-                foreground_loop(
-                    || false,
-                    || Err(reason),
-                    || panic!("wait after terminal tick")
-                ),
+            let temp = tempfile::tempdir().unwrap();
+            let state = temp.path().canonicalize().unwrap();
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+            let owner = current_euid().unwrap();
+            let snapshot = parse_json(r#"{"schema_version":1,"kind":"macos_pre_start_snapshot","tailscale":{"prefs":{}},"dns":{"services":[]}}"#, true).unwrap();
+            let tick_count = Cell::new(0);
+            let restores = Cell::new(0);
+            let finishes = Cell::new(0);
+            let restore = |pin: &str| {
+                assert_eq!(pin, PIN);
+                restores.set(restores.get() + 1);
+                super::super::rollback::Outcome {
+                    result: restore_result.into(),
+                    checks: if restore_result == "rollback_restored" {
+                        vec![]
+                    } else {
+                        vec!["prefs_unreadable".into()]
+                    },
+                }
+            };
+            let result = drive_foreground(
+                &mut (),
+                || reason == "manual_stop" && tick_count.get() == 1,
+                |_, supervisor| {
+                    session::stage_start_kind(
+                        &state,
+                        owner,
+                        TICKET,
+                        PIN,
+                        &snapshot,
+                        Some(100),
+                        true,
+                    )?;
+                    session::commit_start(&state, owner, TICKET, || Some(1), || Ok(()), || ())?;
+                    *supervisor = session::current(&state, owner)?;
+                    assert_eq!(supervisor.phase, phase::PHASE_STARTING);
+                    Ok(())
+                },
+                |_, _, supervisor| {
+                    tick_count.set(tick_count.get() + 1);
+                    if active {
+                        *supervisor = session::mark_active(&state, owner, TICKET)?;
+                    }
+                    if early_guard {
+                        session::watch_restore(
+                            &state,
+                            owner,
+                            TICKET,
+                            "watchdog_stuck",
+                            None,
+                            restore,
+                        )?;
+                    }
+                    if reason == "manual_stop" {
+                        Ok(())
+                    } else {
+                        Err(reason)
+                    }
+                },
+                || assert_eq!(reason, "manual_stop"),
+                |_, outcome| {
+                    finishes.set(finishes.get() + 1);
+                    Ok(
+                        session::watch_restore(&state, owner, TICKET, outcome, None, restore)?
+                            .unwrap_or(session::current(&state, owner)?),
+                    )
+                },
+            )
+            .unwrap();
+            assert_eq!(restores.get(), 1);
+            assert_eq!(finishes.get(), 1);
+            let expected_reason = if early_guard {
+                "watchdog_stuck"
+            } else {
                 reason
-            );
-        }
-        for reason in [
-            "manual_stop",
-            "rollback_after",
-            "critical_failures",
-            "watchdog_channel_lost",
-        ] {
-            let mut sup = Supervisor::new(super::super::phase::PHASE_ACTIVE);
-            assert_eq!(foreground_exit(&sup, reason), 1);
-            sup.finish(reason, "rollback_restored");
+            };
+            assert_eq!(result.reason, expected_reason);
             assert_eq!(
-                foreground_exit(&sup, reason),
-                i32::from(!matches!(reason, "manual_stop" | "rollback_after"))
+                session::watch_outcome(
+                    &state,
+                    owner,
+                    "00000000000000000000000000000000",
+                    Some(PIN)
+                ),
+                Err("watch_session_changed")
             );
-            sup.finish(reason, "rollback_incomplete");
-            assert_eq!(foreground_exit(&sup, reason), 1);
+            assert_eq!(result.active_observed, active);
+            assert_eq!(result.exit(), expected);
+            let receipt = result.receipt(120);
+            assert_eq!(
+                object_get(&receipt, "active_observed"),
+                Some(&Json::Bool(active))
+            );
+            assert_eq!(
+                object_get(&receipt, "reason").and_then(Json::as_str),
+                Some(expected_reason)
+            );
+            assert_eq!(
+                object_get(&receipt, "result").and_then(Json::as_str),
+                Some(restore_result)
+            );
+            assert_eq!(
+                object_get(&receipt, "rollback_checks")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                usize::from(restore_result != "rollback_restored")
+            );
+            if restore_result != "rollback_restored" {
+                assert_eq!(
+                    session::stage_start_kind(
+                        &state,
+                        owner,
+                        TICKET,
+                        PIN,
+                        &snapshot,
+                        Some(100),
+                        true
+                    ),
+                    Err("rollback_pending")
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn foreground_cancellation_or_refused_start_never_ticks_or_finishes() {
+        for cancelled in [true, false] {
+            let started = std::cell::Cell::new(0usize);
+            let result = drive_foreground(
+                &mut (),
+                || cancelled,
+                |_, _| {
+                    started.set(1);
+                    Err::<(), _>("preflight_failed")
+                },
+                |_, _, _| panic!("tick without successful start"),
+                || panic!("wait without successful start"),
+                |_, _| panic!("finish without successful start"),
+            );
+            assert_eq!(
+                result.err(),
+                Some(if cancelled {
+                    "foreground_cancelled"
+                } else {
+                    "preflight_failed"
+                })
+            );
+            assert_eq!(started.get(), usize::from(!cancelled));
         }
     }
 

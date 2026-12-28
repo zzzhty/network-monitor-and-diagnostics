@@ -87,11 +87,13 @@ python3 -m unittest discover -s tests -p 'test_socket_probe.py'
 
 **前台迁移第一批**　匹配的 Rust CLI 已直接处理 `accept`、`takeover`、`rollback-watch`、`rollback-sentinel` 的帮助、必需参数、定时范围和快照名称等拒绝路径；合法请求仍交给原控制器，未切换特权执行或降低双守卫要求。
 
-**下一批工作**　先在可本地恢复的隔离 Mac 上验证[独立恢复](macos.md#独立恢复实机验收)。再将[前台控制器](../scripts/macos_takeover.py)的 `accept`、`takeover`、`rollback-watch` 和 `rollback-sentinel` 迁入 Rust，同步切换 [Bash 入口](../nmd)与 [Rust 分发](../apps/nmd/src/dispatch.rs)。复用常驻守护的快照校验和回退逻辑，保留前台会话的信号、超时、守卫握手和控制器异常退出保护。验证预检失败时零网络变更、并发回退幂等和恢复不完整时拒绝再次接管。旧版显式恢复至少保留一个发布周期。
+**前台准备与守卫**　普通用户执行 `macos foreground-prepare accept` 或 `macos foreground-prepare takeover` 时，Rust 根据本次请求补齐并校验地理数据，再执行接管预检。冲突或未知会阻断交接。通过只会输出供已安装程序暂存资源的参数，不会提权或切网。原生双守卫的回执区分本进程发起的恢复与其他进程已完成的恢复。
+
+**下一批工作**　保留[独立恢复实机验收](macos.md#独立恢复实机验收)作为前置检查。在隔离机上核实旧会话已恢复、旧接管入口已停用，再按下文的手动试验验证前台生命周期和回执兼容性。满足切换条件后将[前台控制器](../scripts/macos_takeover.py)的 `accept`、`takeover`、`rollback-watch` 和 `rollback-sentinel` 迁入 Rust，同步切换 [Bash 入口](../nmd)与 [Rust 分发](../apps/nmd/src/dispatch.rs)。复用常驻守护的快照校验和回退逻辑，保留前台会话的信号、超时、守卫握手和控制器异常退出保护。验证预检失败时零网络变更、并发回退幂等和恢复不完整时拒绝再次接管。旧版显式恢复至少保留一个发布周期。
 
 | 顺序 | 范围与进度 | 进入下一步前要验证的行为 |
 | --- | --- | --- |
-| 1 采集与查询 | [只读观测](../apps/nmd/src/localobs/readonly.rs)、[状态目录](../apps/nmd/src/managed.rs)、[采集线程恢复](../apps/nmd/src/macos/installed.rs)已实现。 | 用独立 HOME 与状态目录分别开关 `macos_readonly`。核对代理冲突、IPv6 解析器、最长路由、输出超限和脱敏。对比默认 `monitor status`、`machine status` 与显式历史路径。权限错误不能通过放宽目录权限解决。 |
+| 1 采集与查询 | [只读观测](../apps/nmd/src/localobs/readonly.rs)、[原生网络与唤醒通知](macos.md#原生网络与唤醒通知)、[状态目录](../apps/nmd/src/managed.rs)、[采集线程恢复](../apps/nmd/src/macos/installed.rs)已实现。 | 用独立 HOME 与状态目录分别开关 `macos_readonly`。在隔离 Mac 切换网络和睡醒后核对 `collector.macos_events`，确认不会额外采样。核对代理冲突、IPv6 解析器、最长路由、输出超限和脱敏。对比默认 `monitor status`、`machine status` 与显式历史路径。权限错误不能通过放宽目录权限解决。 |
 | 2 用户命令和面板 | [用户 CLI](../apps/nmd/src/macos/cli.rs)提供顶层状态、守护帮助、初始化、开机策略、守护状态与停止接管。[出口读写](../apps/nmd/src/macos/exits.rs)和[套接字客户端](../apps/nmd/src/macos/ipc.rs)已原生化。 | 用临时配置和合成守护检查初始化拒绝覆盖、只改指定字段、拒绝链接和不安全权限。保存下次出口不启动接管。停止超时、回复超限或回退不完整均不得报告成功。实际停止只在隔离验收时测试。 |
 | 3 安装前准备 | 普通用户直接执行的 [onboard](../apps/nmd/src/macos/setup/onboard.rs)、[macos preflight](../apps/nmd/src/macos/setup/preflight.rs) 和 [macos geodata ensure](../apps/nmd/src/macos/setup/geodata.rs) 已迁移。安装、重载和接管内部调用随第 4、5 批切换。 | 对照旧实现验证交互取消、目标和版本拒绝、只读预检的 0/1/3 退出码、下载校验、并发和失败保留旧文件。预检失败或未知不得提权或停止原守护。 |
 | 4 安装和升级 | [桌面壳安装、卸载、状态与登录自启](../apps/nmd/src/macos/desktop.rs)、[更新检查与已校验发布版的安装和指定目录更新](../apps/nmd/src/lifecycle.rs)、[守护安装与卸载](../apps/nmd/src/macos/deploy.rs)、[启停、重载与接管](../apps/nmd/src/macos/control.rs) 已迁移。流式安装可显式提供已验证的发布版，代码快进仍需要目标版本对应的发布版。 | 在隔离安装中验证匹配构建、旧 plist 与收据、运行中拒绝覆盖、升级中断后恢复、历史续写。默认构建拒绝切网。root 只执行受信的已安装程序。核对新版桌面窗口、托盘、通知、面板复用和退出回收。 |
@@ -381,9 +383,9 @@ trusted binary has explicit internal `macos foreground-check` and
 the network or starts LaunchDaemon. It uses the existing trusted JSON
 loader and native profile envelope, preserves the user-supplied input and
 profile paths, and refuses the placeholder endpoint and untrusted Mihomo.
-The accepted native profile requires both GEOIP and GEOSITE. A future
-unprivileged preparation entry may call the existing checksummed geodata
-ensure; the root-side staging function never downloads, and instead reads
+The accepted native profile requires both GEOIP and GEOSITE. The unprivileged
+preparation entry uses the existing checksummed geodata ensure. The
+root-side staging function never downloads. It reads
 bounded, format-checked user assets without following links or accepting
 multi-linked, group/world-writable or foreign files. Case variants and
 `geoip.db`/MMDB aliases are understood; ambiguous valid aliases are
@@ -425,9 +427,16 @@ handles SIGINT/SIGTERM as manual stop, preserves automatic health and
 watcher failure reasons, and distinguishes deadline from failure. The
 final legacy and signal checks run both before arming the session and
 again under the guarded mutation gate; recovery uses the same snapshot
-as resident Live. The isolated loop checks normal and failure outcomes
-without invoking the real host. The proposed receipt is explicitly
-`macos_native_foreground`, not the Python acceptance receipt contract.
+as resident Live. The same foreground start/tick/finish driver runs
+against a disposable persisted session in offline tests: refused start,
+manual stop before/after readiness, deadline, readiness timeout, health
+failure, unsafe wake, earlier guard recovery and incomplete rollback.
+A late controller must read its own ticket's outcome, not a newer
+session. Incomplete restoration or nonempty recovery checks cannot
+produce exit zero. The diagnostic receipt is explicitly
+`macos_native_foreground`, not the Python acceptance receipt contract;
+`active_observed` reports the controller's observation, not proof of
+working networking, and `rollback_checks` reports redacted check codes.
 Legacy receipt parity, complete legacy conflict exclusion and
 real-machine tests remain production gates.
 
@@ -439,9 +448,9 @@ watchdog's successful receipt, then watchdog death, then the absolute
 deadline plus 45 seconds. A native receipt must match the pinned snapshot,
 absolute deadline, watchdog PID and the native generation ticket.
 Malformed, symlinked, multiply linked, stale or unsuccessful receipts
-cannot establish successful restoration. These are tested decisions;
-they are not yet the installed guardian entry points, and no hard
-restoration guarantees are claimed.
+cannot establish successful restoration. The installed trial uses these
+checks. A supplied `snapshot` must agree with the pin. The sentinel also
+confirms durable session recovery before accepting a watchdog success.
 
 A lifetime lock acquired only by the Python parent cannot establish
 legacy/native mutual exclusion: SIGKILL releases that lock while Python
@@ -456,39 +465,43 @@ the native execution gate unchanged until that shared authority is
 designed and verified. Do not consider process-name discovery a proof
 against a race or a renamed controller.
 
-For a future pre-sudo handoff, the unprivileged entry can reuse the existing
-checksummed geodata ensure with parsed input/profile paths; it must pass
-absolute paths (not raw user environment), preserve failures before sudo,
-and have the installed root entry re-read and validate the exact
-resources and caller identity. The installed staging path must never
-download or silently take ownership of an existing user directory.
-
-
 The native acceptance child entry is now compiled and selected only by
 the gated foreground accept intent; resident and other native starts
 retain the dual lease guards. Both detached child processes first
 publish trusted ready records and acknowledge through separate pipes.
 The controller validates both records against the staged ticket, snapshot,
 deadline and actual child PIDs before committing mutation eligibility.
-The watchdog retains lease/EOF safety (additional triggers are not
-mislabelled as legacy deadline/parent loss). The sentinel observes exact
+The watchdog restores on a lease failure or pipe closure. Pipe closure
+alone reports `watchdog_controller_lost`. Reporting `parent_dead` requires
+observed parent death, and the absolute deadline takes precedence. The sentinel observes exact
 watchdog result/death/deadline+45s decisions, and both restore through the
 same session lock and generation. Result writes are generation-checked
 under that lock. Real isolated child tests cover watchdog death with a
-stale receipt and a successful watchdog receipt preventing another
-synthetic restore. These native receipts add the generation ticket and
-coarse recovery steps; they do not yet reproduce every legacy acceptance
-detail; normal public foreground dispatch remains unchanged.
+stale receipt, a successful watchdog receipt preventing another
+synthetic restore, and a stopped synthetic watchdog crossing the
+45-second wall-clock grace boundary. The late watchdog is resumed and
+must not perform a second restore; the clock is injected only in the
+test child and no real network command is executed. The grace applies
+to a watchdog that has not entered the serialized recovery; it does
+not permit concurrent network mutations if a recovery holds the
+session lock. Both guards report the restored `snapshot` on success.
+Only a guard that invoked recovery under the generation lock records
+`native_session_restore` in `steps`. A guard that observed a completed
+controller recovery reports empty steps. Full legacy evidence compatibility
+and public dispatch remain pending.
 
 
 The explicit unprivileged `macos foreground-prepare` entry now validates
 the same native input/profile/executable and destination naming
 contract, invokes the existing verified geodata ensure, rechecks actual
-assets, then emits the absolute installed `foreground-stage` argument
-vector. It does not elevate or mutate networks; the root-side entry
-still independently re-reads every path and validates the sudo caller.
-A failed acquisition produces no handoff. This does not alter the
-normal public accept/takeover route or enable the execution gate.
+assets, then runs the takeover preflight against the requested inputs,
+profile, state directory, trusted Mihomo and geodata directory. No daemon
+configuration or incumbent exemption applies. Failed acquisition blocks
+handoff. A blocking preflight returns `macos_preflight` with `refused_action`
+and exit 1 for failure or 3 for unknown. Only success emits
+`foreground_handoff_ready` with the absolute `foreground-stage` arguments.
+Preparation never elevates or changes the network. The installed entry
+independently re-reads every path and validates the sudo caller.
 
 #### Transition boundary before enabling native foreground execution
 
@@ -542,6 +555,14 @@ legacy state directories intact. This includes both default user and root
 recovery artifacts in the known defaults; absence of these artifacts cannot
 prove the safety of arbitrary custom state. Do not archive unresolved state.
 
+Leave system directory permissions unchanged. If both `/var/root/.local`
+and its `state` subdirectory are root:wheel with mode 0770, the foreground
+trial can check that `nmd-monitor` is absent without following links.
+An existing entry, including an empty directory or a dangling symlink,
+blocks this exception. An inconclusive lookup also blocks the trial.
+The exception grants no access to legacy data and does not apply to
+user paths, staging, writes or recovery.
+
 Build using `cargo build --release --locked --features isolated-cutover
 --manifest-path apps/nmd/Cargo.toml`; no resident or on-boot feature.
 Follow the trusted stopped-install lifecycle described in the macOS
@@ -566,6 +587,7 @@ uid=$(id -u)
   --state-dir "$state" --geodata-dir /absolute/geodata
 ```
 
+Stop unless preparation exits 0 with `foreground_handoff_ready`.
 Check the exact handoff arguments and actual installed build revision
 (`strings "$installed" | grep -F "NMD_BUILD_REVISION=$revision;"`).
 Recheck that the known legacy default paths are clear after stopping
@@ -600,7 +622,7 @@ Capture stdout and the original state artifacts, especially
 Compare ticket, pin, deadline and process identity; require exact restored
 snapshot and original connectivity after manual stop, deadline and fault
 tests. Never count a manual or timed restore as automatic failure recovery.
-A native receipt does not yet substitute for the legacy acceptance verifier.
+The independent [native foreground evidence reader](macos-resident-evidence.md#原生前台双守卫独立证据) can compare the pinned generation, detached guard identities and actual restore actor from private operator exports, with separate before/after route and dual-stack observations. It does not replace the legacy acceptance verifier or real-machine checks.
 
 If interrupted or uncertain, do not remove either marker, state, or
 installed binary. With the local console, use the independent trusted

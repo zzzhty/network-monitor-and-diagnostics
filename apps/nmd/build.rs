@@ -9,6 +9,14 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let source = "src/macos/events.c";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new().file(source).compile("nmd_events");
+        for framework in ["CoreFoundation", "SystemConfiguration", "IOKit"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+    }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=NMD_VALIDATED_REVISION");
     // HEAD covers branch switches/detached commits; the worktree's common

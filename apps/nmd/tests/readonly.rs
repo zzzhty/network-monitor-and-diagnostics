@@ -552,10 +552,15 @@ fn packed_branch_commit_rebuilds_embedded_revision_in_place() {
     git(root, &["pack-refs", "--all", "--prune"]);
     assert!(!root.join(".git/refs/heads/fixture/packed").exists());
 
-    fs::create_dir(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("src/macos")).unwrap();
+    fs::write(
+        root.join("src/macos/events.c"),
+        include_str!("../src/macos/events.c"),
+    )
+    .unwrap();
     fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname = \"revision_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "[package]\nname = \"revision_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[build-dependencies]\ncc = \"1\"\n",
     )
     .unwrap();
     fs::write(root.join("build.rs"), include_str!("../build.rs")).unwrap();

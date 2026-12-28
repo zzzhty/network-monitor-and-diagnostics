@@ -39,6 +39,8 @@ pub struct Store {
     _guard: CollectorGuard,
     config: Json,
     states: HashMap<String, ProbeState>,
+    #[cfg(target_os = "macos")]
+    pending_macos_events_error: Option<Json>,
 }
 
 impl Drop for Store {
@@ -63,6 +65,8 @@ impl Store {
             _guard: guard,
             config,
             states: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            pending_macos_events_error: None,
         };
         store.begin()?;
         if let Some(previous) = store.meta("last_sample_at")? {
@@ -71,6 +75,15 @@ impl Store {
             }
         }
         store.setmeta("schema_version", &Json::Int(1))?;
+        // Subscription state belongs to this collector session only.
+        #[cfg(target_os = "macos")]
+        store
+            .conn
+            .execute(
+                "DELETE FROM metadata WHERE key IN ('macos_events','macos_events_error')",
+                [],
+            )
+            .map_err(sql_fail)?;
         store.commit()?;
         Ok(store)
     }
@@ -223,7 +236,14 @@ impl Store {
                 params![cutoff, keep],
             )
             .map_err(sql_fail)?;
-        self.commit()
+        self.commit()?;
+        // A transient lock may have prevented even the diagnostic write.
+        // Retry only after the next sample commits, outside its transaction.
+        #[cfg(target_os = "macos")]
+        if self.pending_macos_events_error.is_some() {
+            self.without_hint_busy_wait(Self::flush_macos_events_error)?;
+        }
+        Ok(())
     }
 
     pub fn close(self) -> Result<(), Fail> {
@@ -274,6 +294,71 @@ impl Store {
                 _ => None,
             })
             .unwrap_or(0))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wait_for_events(
+        &mut self,
+        events: &crate::macos::events::Events,
+        delay: f64,
+        stop: &AtomicBool,
+    ) -> Result<(), Fail> {
+        events.wait(delay, stop, |report| {
+            self.without_hint_busy_wait(|store| store.persist_macos_events(&report))
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn without_hint_busy_wait(&mut self, write: impl FnOnce(&mut Self)) -> Result<(), Fail> {
+        // Only optional writes use a no-wait policy. Preserve the configured
+        // timeout for sample writes and all other database operations.
+        let timeout: u64 = self
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .map_err(sql_fail)?;
+        self.conn.busy_timeout(Duration::ZERO).map_err(sql_fail)?;
+        write(self);
+        self.conn
+            .busy_timeout(Duration::from_millis(timeout))
+            .map_err(sql_fail)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn persist_macos_events(&mut self, report: &Json) {
+        // Publish the new hint and clear its previous error atomically.
+        let result = (|| {
+            let tx = self.conn.unchecked_transaction().map_err(sql_fail)?;
+            self.setmeta("macos_events", report)?;
+            tx.execute("DELETE FROM metadata WHERE key='macos_events_error'", [])
+                .map_err(sql_fail)?;
+            tx.commit().map_err(sql_fail)
+        })();
+        match result {
+            Ok(()) => self.pending_macos_events_error = None,
+            Err(err) => {
+                let (class, detail) = fail_parts(&err);
+                self.pending_macos_events_error = Some(Json::object([
+                    ("failed_at", Json::Float(snapshot::now_unix())),
+                    ("error", Json::String(class.into())),
+                    ("detail", Json::String(detail.into())),
+                ]));
+                // The same SQLite lock can prevent the error marker too.
+                // Keep the diagnostic in memory and report the failure without
+                // printing potentially sensitive SQLite detail to stderr.
+                let _ =
+                    crate::output::write_stderr("WARNING: macOS event hint persistence failed\n");
+                self.flush_macos_events_error();
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn flush_macos_events_error(&mut self) {
+        if let Some(payload) = &self.pending_macos_events_error {
+            if self.setmeta("macos_events_error", payload).is_ok() {
+                self.pending_macos_events_error = None;
+            }
+        }
     }
 
     fn setmeta(&self, key: &str, value: &Json) -> Result<(), Fail> {
@@ -398,6 +483,8 @@ pub fn collect(
     }
     let config = configcheck::normalize(config)?;
     let mut store = Store::open(state_dir, &config)?;
+    #[cfg(target_os = "macos")]
+    let events = crate::macos::events::Events::start(&config, once);
     let mut previous_wall = None;
     let mut previous_mono: Option<Instant> = None;
     let mut previous_duration = 0.0;
@@ -433,7 +520,14 @@ pub fn collect(
             let interval = object_get(&config, "interval_seconds")
                 .and_then(as_f64)
                 .unwrap_or(30.0);
-            sleep_until(interval - previous_duration, stop);
+            let delay = interval - previous_duration;
+            #[cfg(target_os = "macos")]
+            if let Some(events) = &events {
+                // Optional native hints stay off the scheduled sampling path.
+                store.wait_for_events(events, delay, stop)?;
+                continue;
+            }
+            sleep_until(delay, stop);
         }
         Ok(())
     })();
@@ -942,9 +1036,422 @@ fn sql_fail(err: rusqlite::Error) -> Fail {
     Fail::diagnostic(class, text)
 }
 
+#[cfg(target_os = "macos")]
+fn fail_parts(err: &Fail) -> (&str, &str) {
+    match err {
+        Fail::Diagnostic { class, detail } => (class.as_str(), detail.as_str()),
+        Fail::Message(message) => ("Error", message.as_str()),
+        Fail::Command { .. } => ("Error", "command_failed"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_hints_do_not_refresh_probes_or_confirm_an_incident() {
+        use crate::macos::events::Events;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = Json::object([("probes", Json::Array(vec![]))]);
+        let mut store = Store::open(dir.path(), &config).unwrap();
+        let failed = Json::object([
+            ("id", Json::String("probe".into())),
+            ("status", Json::String("failure".into())),
+        ]);
+        for at in [1.0, 31.0] {
+            store
+                .record(std::slice::from_ref(&failed), Some(at))
+                .unwrap();
+        }
+        let events = Events::synthetic();
+        store
+            .wait_for_events(&events, 0.0, &AtomicBool::new(true))
+            .unwrap();
+        assert!(store.meta("macos_events").unwrap().is_none());
+        store
+            .wait_for_events(&events, 0.1, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(store.states["probe"].fail, 2);
+        store.close().unwrap();
+
+        let status = snapshot::read_snapshot(dir.path(), 200., 200.).unwrap();
+        let collector = object_get(&status, "collector").unwrap();
+        assert_eq!(
+            object_get(collector, "state").and_then(Json::as_str),
+            Some("stale")
+        );
+        assert_eq!(
+            object_get(collector, "last_sample_at"),
+            Some(&Json::Float(31.))
+        );
+        let events = object_get(collector, "macos_events").unwrap();
+        for field in ["network_changed", "woke", "ipv4_primary"] {
+            assert_eq!(object_get(events, field), Some(&Json::Bool(true)));
+        }
+        assert_eq!(object_get(events, "ipv6_primary"), Some(&Json::Null));
+        for (key, count) in [
+            ("samples", 2),
+            ("incidents", 0),
+            ("auto_events", 0),
+            ("gaps", 0),
+        ] {
+            assert_eq!(
+                object_get(&status, key).unwrap().as_array().unwrap().len(),
+                count
+            );
+        }
+        let restarted = Store::open(dir.path(), &config).unwrap();
+        assert!(restarted.meta("macos_events").unwrap().is_none());
+        assert!(restarted.meta("macos_events_error").unwrap().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_events_persist_failure_keeps_scheduled_samples_and_incident_state() {
+        use crate::macos::events::Events;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = Json::object([("probes", Json::Array(vec![]))]);
+        let mut store = Store::open(dir.path(), &config).unwrap();
+        let failed = Json::object([
+            ("id", Json::String("probe".into())),
+            ("status", Json::String("failure".into())),
+        ]);
+        store
+            .record(std::slice::from_ref(&failed), Some(1.0))
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_macos_events_insert
+                 BEFORE INSERT ON metadata
+                 WHEN NEW.key = 'macos_events'
+                 BEGIN
+                   SELECT RAISE(FAIL, 'reject macos_events');
+                 END;
+                 CREATE TRIGGER reject_macos_events_update
+                 BEFORE UPDATE ON metadata
+                 WHEN NEW.key = 'macos_events'
+                 BEGIN
+                   SELECT RAISE(FAIL, 'reject macos_events');
+                 END;",
+            )
+            .unwrap();
+        let events = Events::synthetic();
+        store
+            .wait_for_events(&events, 0.1, &AtomicBool::new(false))
+            .unwrap();
+        assert!(store.meta("macos_events").unwrap().is_none());
+        let hint_error = store.meta("macos_events_error").unwrap().unwrap();
+        assert_eq!(
+            object_get(&hint_error, "error").and_then(Json::as_str),
+            Some("OperationalError")
+        );
+        assert_eq!(store.states["probe"].fail, 1);
+        store
+            .record(std::slice::from_ref(&failed), Some(31.0))
+            .unwrap();
+        assert_eq!(store.states["probe"].fail, 2);
+        store.close().unwrap();
+
+        let status = snapshot::read_snapshot(dir.path(), 40., 40.).unwrap();
+        let collector = object_get(&status, "collector").unwrap();
+        assert_eq!(
+            object_get(collector, "state").and_then(Json::as_str),
+            Some("fresh")
+        );
+        assert_eq!(
+            object_get(collector, "last_sample_at"),
+            Some(&Json::Float(31.))
+        );
+        assert!(object_get(collector, "macos_events").is_none());
+        let exposed = object_get(collector, "macos_events_error").unwrap();
+        assert_eq!(
+            object_get(exposed, "error").and_then(Json::as_str),
+            Some("OperationalError")
+        );
+        for (key, count) in [
+            ("samples", 2),
+            ("incidents", 0),
+            ("auto_events", 0),
+            ("gaps", 0),
+        ] {
+            assert_eq!(
+                object_get(&status, key).unwrap().as_array().unwrap().len(),
+                count
+            );
+        }
+        let restarted = Store::open(dir.path(), &config).unwrap();
+        assert!(restarted.meta("macos_events_error").unwrap().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_events_write_lock_does_not_wait_or_lose_diagnostic() {
+        use crate::macos::events::Events;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = Json::object([("probes", Json::Array(vec![]))]);
+        let mut store = Store::open(dir.path(), &config).unwrap();
+        let failed = Json::object([
+            ("id", Json::String("probe".into())),
+            ("status", Json::String("failure".into())),
+        ]);
+        store
+            .record(std::slice::from_ref(&failed), Some(1.0))
+            .unwrap();
+        let other = Connection::open(dir.path().join("monitor.sqlite3")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store.conn.busy_timeout(Duration::from_secs(2)).unwrap();
+        let events = Events::synthetic();
+        let stop = AtomicBool::new(false);
+        // An expired sample deadline wins even over a ready hint.
+        store.wait_for_events(&events, 0.0, &stop).unwrap();
+        assert!(store.pending_macos_events_error.is_none());
+
+        // Keep the same write lock during a real wait. Neither hint write nor
+        // diagnostic write should use the two-second sample busy timeout.
+        let started = Instant::now();
+        store.wait_for_events(&events, 0.1, &stop).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let timeout: u64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, 2000);
+        assert!(store.meta("macos_events").unwrap().is_none());
+        assert!(store.meta("macos_events_error").unwrap().is_none());
+        assert!(store.pending_macos_events_error.is_some());
+        assert!(store.conn.is_autocommit());
+        other.execute_batch("ROLLBACK").unwrap();
+
+        // A successful normal sample publishes the deferred diagnostic without
+        // changing the failure count or pretending the hint was persisted.
+        store
+            .record(std::slice::from_ref(&failed), Some(31.0))
+            .unwrap();
+        assert_eq!(store.states["probe"].fail, 2);
+        assert!(store.meta("macos_events").unwrap().is_none());
+        let error = store.meta("macos_events_error").unwrap().unwrap();
+        assert_eq!(
+            object_get(&error, "error").and_then(Json::as_str),
+            Some("OperationalError")
+        );
+        assert!(store.pending_macos_events_error.is_none());
+        assert_eq!(
+            store.meta("last_sample_at").unwrap(),
+            Some(Json::Float(31.0))
+        );
+
+        store
+            .wait_for_events(&Events::synthetic(), 0.1, &stop)
+            .unwrap();
+        assert!(store.meta("macos_events").unwrap().is_some());
+        assert!(store.meta("macos_events_error").unwrap().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_hint_commit_lock_rolls_back_without_losing_sample_transaction() {
+        use crate::macos::events::Events;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = Json::object([("probes", Json::Array(vec![]))]);
+        let mut store = Store::open(dir.path(), &config).unwrap();
+        let stop = AtomicBool::new(false);
+        store
+            .wait_for_events(&Events::synthetic(), 0.1, &stop)
+            .unwrap();
+        let previous = store.meta("macos_events").unwrap().unwrap();
+        let other = Connection::open(dir.path().join("monitor.sqlite3")).unwrap();
+        other.execute_batch("BEGIN").unwrap();
+        other
+            .query_row("SELECT COUNT(*) FROM metadata", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        // A reader allows writes in the transaction but prevents COMMIT.
+        store
+            .wait_for_events(&Events::synthetic(), 0.1, &stop)
+            .unwrap();
+        assert!(store.conn.is_autocommit());
+        assert_eq!(store.meta("macos_events").unwrap(), Some(previous.clone()));
+        assert!(store.pending_macos_events_error.is_some());
+        other.execute_batch("ROLLBACK").unwrap();
+        store.record(&[], Some(31.0)).unwrap();
+        assert_eq!(store.meta("macos_events").unwrap(), Some(previous));
+        assert!(store.meta("macos_events_error").unwrap().is_some());
+        assert_eq!(
+            store.meta("last_sample_at").unwrap(),
+            Some(Json::Float(31.0))
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn collector_loop_keeps_sampling_when_macos_events_persist_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = Json::object([
+            ("interval_seconds", Json::Int(5)),
+            ("probes", Json::Array(vec![])),
+            (
+                "macos_readonly",
+                Json::object([("enabled", Json::Bool(true)), ("vps", Json::Null)]),
+            ),
+        ]);
+        {
+            let store = Store::open(dir.path(), &config).unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "CREATE TRIGGER reject_macos_events_insert
+                     BEFORE INSERT ON metadata
+                     WHEN NEW.key = 'macos_events'
+                     BEGIN
+                       SELECT RAISE(FAIL, 'reject macos_events');
+                     END;",
+                )
+                .unwrap();
+            store.close().unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let state = dir.path().to_path_buf();
+        let cfg = config.clone();
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let handle =
+            thread::spawn(move || collect(&cfg, &state, false, None, &scripts, stop_flag.as_ref()));
+        let db = dir.path().join("monitor.sqlite3");
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(20) {
+            if handle.is_finished() {
+                break;
+            }
+            if let Ok(conn) = Connection::open(&db) {
+                let samples: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM samples", [], |row| row.get(0))
+                    .unwrap_or(0);
+                if samples >= 2 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let finished_early = handle.is_finished();
+        stop.store(true, Ordering::SeqCst);
+        let result = handle.join().unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let samples: i64 = conn
+            .query_row("SELECT COUNT(*) FROM samples", [], |row| row.get(0))
+            .unwrap();
+        let hint: Option<String> = conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key='macos_events'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        let hint_error: Option<String> = conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key='macos_events_error'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        let last: String = conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key='last_sample_at'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let incidents: i64 = conn
+            .query_row("SELECT COUNT(*) FROM incidents", [], |row| row.get(0))
+            .unwrap();
+        assert!(!finished_early, "collector exited before the second sample");
+        assert!(result.is_ok(), "collector should stop cleanly: {result:?}");
+        assert!(
+            samples >= 2,
+            "expected two scheduled samples, got {samples}"
+        );
+        assert!(hint.is_none());
+        assert!(hint_error.is_some());
+        assert!(!last.is_empty());
+        assert_eq!(incidents, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn collector_loop_still_stops_on_sample_write_failure_and_corruption() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = Json::object([
+            ("interval_seconds", Json::Int(5)),
+            ("probes", Json::Array(vec![])),
+            (
+                "macos_readonly",
+                Json::object([("enabled", Json::Bool(true)), ("vps", Json::Null)]),
+            ),
+        ]);
+        {
+            let store = Store::open(dir.path(), &config).unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "CREATE TRIGGER reject_samples_insert
+                     BEFORE INSERT ON samples
+                     BEGIN
+                       SELECT RAISE(FAIL, 'reject samples');
+                     END;",
+                )
+                .unwrap();
+            store.close().unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let sample_err = collect(&config, dir.path(), false, None, &scripts, &stop).unwrap_err();
+        match sample_err {
+            Fail::Diagnostic { class, detail } => {
+                assert_eq!(class, "OperationalError");
+                assert!(detail.contains("reject samples"), "{detail}");
+            }
+            other => panic!("unexpected sample failure: {other:?}"),
+        }
+
+        let corrupt = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(corrupt.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        {
+            let store = Store::open(corrupt.path(), &config).unwrap();
+            store.close().unwrap();
+        }
+        std::fs::write(corrupt.path().join("monitor.sqlite3"), b"not a database\n").unwrap();
+        std::fs::set_permissions(
+            corrupt.path().join("monitor.sqlite3"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let corrupt_err =
+            collect(&config, corrupt.path(), true, None, &scripts, &stop).unwrap_err();
+        match corrupt_err {
+            Fail::Diagnostic { class, .. } => assert_eq!(class, "DatabaseError"),
+            other => panic!("unexpected corruption failure: {other:?}"),
+        }
+    }
 
     #[test]
     fn stopping_precedes_probe_execution_and_never_records_a_target() {
