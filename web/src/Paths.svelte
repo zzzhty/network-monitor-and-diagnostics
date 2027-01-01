@@ -13,7 +13,16 @@
     : group.every(item => item.status === 'success') ? 'success' : undefined}
   <article class="card status-{rail(state)}">
     <div class="path-head">
-      <h2>{pathName(path)}</h2><Badge status={state} stale={!$view.fresh && group.length > 0}/>
+      <h2>
+        <svg class="tile" aria-hidden="true" viewBox="0 0 24 24">
+          {#if path === 'system'}
+            <path d="M6 19a4 4 0 0 1-1-8 7 7 0 0 1 14 0 4 4 0 0 1-1 8ZM12 15V8m-3 3 3-3 3 3"/>
+          {:else}
+            <path d="M2 7a17 17 0 0 1 20 0L12 20Z" fill="currentColor"/>
+          {/if}
+        </svg>
+        {pathName(path)}
+      </h2><Badge status={state} stale={!$view.fresh && group.length > 0}/>
     </div>
     <p class="muted">
       {#if group.length}

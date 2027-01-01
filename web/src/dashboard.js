@@ -35,9 +35,11 @@
     else if (kind === 'stale') {
       svg.append(svgNode('circle', { ...stroke, cx: '7', cy: '7', r: '4.4' }));
       svg.append(svgNode('path', { ...stroke, d: 'M7 4.3V7.1L9.1 8.3' }));
-    } else if (kind === 'dot-filled') svg.append(svgNode('circle', { cx: '7', cy: '7', r: '3.5', fill: 'currentColor' }));
-    else if (kind === 'dot-hollow') svg.append(svgNode('circle', { ...stroke, cx: '7', cy: '7', r: '3.2' }));
-    else {
+    } else if (kind === 'node' || kind === 'selected-node') {
+      svg.append(svgNode('circle', { ...stroke, cx: '7', cy: '7', r: '5.8', 'stroke-width': '1' }));
+      svg.append(svgNode('path', { ...stroke, 'stroke-width': '1', d: kind === 'selected-node'
+        ? 'M4 7l2 2 4-4' : 'M1.5 7h11M7 1.2q-5 5.8 0 11.6q5-5.8 0-11.6' }));
+    } else {
       svg.append(svgNode('path', { ...stroke, d: 'M5.2 5.5a1.9 1.9 0 1 1 3.1 1.5c-.6.4-1.1.8-1.1 1.6' }));
       svg.append(svgNode('circle', { cx: '7.2', cy: '11', r: '.75', fill: 'currentColor' }));
     }
@@ -590,14 +592,17 @@
     else if (!nodes.length && sources) $('egress-node-list').append(empty('暂无缓存节点；请在通道列表点击「更新订阅」，或使用 nmd source refresh。'));
     else if (sources) for (const source of (sources.sources || []).slice(0, 32)) {
       const group = make('article', undefined, 'card');
-      group.append(make('h2', `${channelLabel(source)} · ${connectionLabel(source.kind)} · ${source.node_count} 个节点`));
+      const heading = make('h2', channelLabel(source));
+      heading.append(make('span', connectionLabel(source.kind), 'source-kind'),
+        make('span', `${source.node_count} 个节点`, 'muted'));
+      group.append(heading);
       for (const node of nodes.filter(item => item.source === source.id)) {
         const active = sources.active === node.id;
         const row = make('div', undefined, 'node-row' + (active ? ' active' : '') + (canDeploy ? ' with-deployment' : ''));
         const select = make('button', undefined, 'node-select');
         select.type = 'button'; select.dataset.node = node.id; select.disabled = pendingSelect || deploymentBusy() || !canControl;
         const dot = make('span', undefined, 'node-dot');
-        dot.append(statusIcon(active ? 'dot-filled' : 'dot-hollow'));
+        dot.append(statusIcon(active ? 'selected-node' : 'node'));
         select.append(dot, make('span', node.display || node.id, 'node-name'));
         if (active) select.append(make('span', '当前', 'node-current'));
         select.append(make('span', node.id, 'node-id'));

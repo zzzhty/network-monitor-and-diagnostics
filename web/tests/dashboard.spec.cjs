@@ -26,6 +26,8 @@ const textContrasts = (page) => page.evaluate(() => {
     // main paints no background of its own: de-emphasized text sits on the
     // page background (cards are always at least as strict in light mode).
     muted: pair(document.querySelector('.muted'), document.documentElement),
+    navNumber: pair(document.querySelector('.nav:not(.active) span'), document.querySelector('.sidebar')),
+    activeNumber: pair(document.querySelector('.nav.active span'), document.querySelector('.nav.active')),
     navIdle: pair(document.querySelector('.nav:not(.active)'), document.querySelector('.sidebar'))
   };
 });
@@ -233,7 +235,7 @@ const server = http.createServer((req, res) => {
     assert.match(await page.locator('#egress-active').textContent(), /未知/);
     // Theme tokens: the light override block must actually re-skin the GUI,
     // color-scheme must flip so native form controls follow the active theme,
-    // and the dark base must keep its exact original panel colors. Each scheme
+    // and the dark base must keep its specified panel colors. Each scheme
     // is asserted after a fresh reload: flipping prefers-color-scheme live on
     // an already-rendered page can leave stale computed var() styles in
     // Chromium, so a reload keeps the fixture deterministic.
@@ -244,11 +246,10 @@ const server = http.createServer((req, res) => {
     const darkSidebar = await page.evaluate(() => getComputedStyle(document.querySelector('.sidebar')).backgroundColor);
     const darkNavActive = await page.evaluate(() => getComputedStyle(document.querySelector('.nav.active')).backgroundColor);
     const darkNavActiveColor = await page.evaluate(() => getComputedStyle(document.querySelector('.nav.active')).color);
-    assert.equal(darkCard, 'rgb(21, 28, 41)');
-    assert.equal(darkNavActive, 'rgb(36, 48, 74)');
-    // The active-nav text keeps its exact original #c9d4ff tint: it is a
-    // one-off accent step (--ink-750), not the shared --ink-800 button text.
-    assert.equal(darkNavActiveColor, 'rgb(201, 212, 255)');
+    assert.equal(darkCard, 'rgb(40, 42, 53)');
+    assert.equal(darkNavActive, 'rgb(50, 77, 125)');
+    assert.equal(darkSidebar, 'rgb(46, 48, 60)');
+    assert.equal(darkNavActiveColor, 'rgb(255, 255, 255)');
     await assertTextContrast(page);
     await page.emulateMedia({ colorScheme: 'light' });
     await page.reload();
@@ -256,6 +257,9 @@ const server = http.createServer((req, res) => {
     const lightCard = await page.evaluate(() => getComputedStyle(document.querySelector('.card')).backgroundColor);
     const lightSidebar = await page.evaluate(() => getComputedStyle(document.querySelector('.sidebar')).backgroundColor);
     const lightNavActive = await page.evaluate(() => getComputedStyle(document.querySelector('.nav.active')).backgroundColor);
+    assert.equal(lightCard, 'rgb(255, 255, 255)');
+    assert.equal(lightSidebar, 'rgb(245, 245, 245)');
+    assert.equal(lightNavActive, 'rgb(216, 226, 245)');
     assert.notEqual(lightCard, darkCard);
     assert.notEqual(lightSidebar, darkSidebar);
     assert.notEqual(lightNavActive, darkNavActive);

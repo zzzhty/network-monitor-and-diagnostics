@@ -13,23 +13,22 @@
 <div class="shell">
   <aside class="sidebar">
     <div class="brand"><img class="brandmark" src="/logo.png" alt="" width="43" height="43" aria-hidden="true"><div><strong>NMD</strong><small>网络观察台</small></div></div>
-    <p class="nav-label">工作空间</p>
     <nav aria-label="页面导航">
-      <button class="nav active" data-page="overview" aria-current="page">概览 <span>01</span></button>
-      <button class="nav" data-page="probes">探测明细 <span>02</span></button>
-      <button class="nav" data-page="incidents">事件记录 <span>03</span></button>
-      <button class="nav" data-page="egress">出口节点 <span>04</span></button>
-      <button class="nav" data-page="help">设置与帮助 <span>05</span></button>
+      <button class="nav active" data-page="overview" aria-current="page"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10 12 3l9 7v10h-6v-7H9v7H3Z"/></svg>概览 <span>01</span></button>
+      <button class="nav" data-page="probes"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>探测明细 <span>02</span></button>
+      <button class="nav" data-page="incidents"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5v5h5 M3 10a9 9 0 1 1 2 8 M12 7v5l4 2"/></svg>事件记录 <span>03</span></button>
+      <button class="nav" data-page="egress"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8a14 14 0 0 1 18 0 M6 12a10 10 0 0 1 12 0 M9 16a5 5 0 0 1 6 0 M12 20h.1"/></svg>出口节点 <span>04</span></button>
+      <button class="nav" data-page="help"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h3m4 0h9 M12 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M18 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M11 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg>设置与帮助 <span>05</span></button>
     </nav>
-    <div class="sidebar-foot"><span class="small-dot"></span> <span id="sidebar-mode">只读观察模式</span><p>界面与监控进程独立运行</p></div>
+    <div class="sidebar-foot"><p id="snapshot-freshness" class="snapshot-freshness" hidden></p><p id="platform-capabilities" class="muted" role="status">平台能力未知。</p><span id="sidebar-mode">只读观察模式</span><p>界面与监控进程独立运行</p></div>
   </aside>
   <main>
-    <header><div><p class="eyebrow">Network Monitor &amp; Diagnostics</p><h1 id="page-title">网络概览</h1><p id="page-subtitle" class="subtitle">区分访问路径，以实际探测证据观察网络。</p><p id="snapshot-freshness" class="snapshot-freshness" hidden></p></div><div class="header-actions"><div class="theme-switch" role="group" aria-label="颜色主题"><button type="button" class="theme-btn" data-theme-choice="light">浅色</button><button type="button" class="theme-btn" data-theme-choice="dark">深色</button><button type="button" class="theme-btn" data-theme-choice="system" aria-pressed="true">跟随系统</button></div><button id="refresh" class="refresh">刷新数据 <span>↻</span></button></div></header>
+    <header><div><h1 id="page-title">网络概览</h1><div><p class="eyebrow">Network Monitor &amp; Diagnostics</p><p id="page-subtitle" class="subtitle">区分访问路径，以实际探测证据观察网络。</p></div></div><div class="header-actions"><button id="refresh" class="refresh">刷新数据 <span>↻</span></button><div class="theme-switch" role="group" aria-label="颜色主题"><button type="button" class="theme-btn" data-theme-choice="light">浅色</button><button type="button" class="theme-btn" data-theme-choice="dark">深色</button><button type="button" class="theme-btn" data-theme-choice="system" aria-pressed="true">跟随系统</button></div></div></header>
     <div id="demo-notice" role="status" class="notice" hidden>模拟演示：所有样本均为合成数据，不代表本机网络状态；未运行真实采集器。</div>
-    <p id="platform-capabilities" class="muted" role="status">平台能力未知。</p>
+
     <div id="connection" role="status" class="notice">正在读取监控快照，当前状态未知。</div>
     <article class="card gaps" id="daemon-card" hidden>
-      <h2>常驻守护</h2>
+      <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18v12H3zM8 21h8m-4-4v4M7 11h2l2-3 2 6 2-3h2"/></svg>常驻守护</h2>
       <p id="daemon-state" class="metric">未知</p>
       <p id="daemon-detail" class="muted">—</p>
       <button id="daemon-stop" type="button" hidden>停止接管</button>
@@ -49,16 +48,41 @@
       </form>
     </article>
     <section id="overview" class="page" aria-label="概览">
-      <div class="section-heading"><h2>访问路径</h2><span class="muted">两条路径分别观测</span></div>
-      <div id="paths" class="paths"></div>
-      <div class="stats"><article class="card"><h2>采集器</h2><p id="collector-state" class="metric">未知</p><p id="collector-detail" class="muted">等待监控数据</p></article><article class="card"><h2>最近采样</h2><p id="sample-time" class="metric time" title="">—</p><p id="sample-age" class="muted">未知</p></article><article class="card"><h2>未结束事件</h2><p id="incident-count" class="metric">—</p><p id="incident-note" class="muted">仅统计返回记录，非完整历史总数</p></article></div>
-      <article class="card gaps"><h2>出口来源</h2><p id="egress-active" class="muted">当前出口未知</p><div id="egress-sources"></div><p class="muted">显示控制器所报选择，不证明网络或 AI 业务可用。Linux 节点切换、单节点测速与自动故障切换在「出口节点」页进行；添加/重命名通道只保存配置；订阅可用「更新订阅」按钮显式刷新，应用配置需要终端或系统图形授权；macOS 与模拟演示仅只读，不读取来源配置。</p></article>
-      <article class="card gaps"><h2>监控空窗与数据完整性</h2><div id="gaps"></div></article>
+      <div id="paths" class="paths" role="group" aria-label="访问路径 · 两条路径分别观测"></div>
+      <div class="stats">
+        <article class="card">
+          <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"/></svg>采集器</h2>
+          <p id="collector-state" class="metric">未知</p>
+          <p id="collector-detail" class="muted">等待监控数据</p>
+          <div class="reading">
+            <h3>最近采样</h3>
+            <p id="sample-time" class="metric time" title="">—</p>
+            <p id="sample-age" class="muted">未知</p>
+          </div>
+        </article>
+        <article class="card">
+          <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5v5h5 M3 10a9 9 0 1 1 2 8 M12 7v5l4 2"/></svg>未结束事件</h2>
+          <p id="incident-count" class="metric">—</p>
+          <p id="incident-note" class="muted">仅统计返回记录，非完整历史总数</p>
+          <div class="reading"><h3>监控空窗与数据完整性</h3><div id="gaps"></div></div>
+        </article>
+      </div>
+      <article class="card gaps">
+        <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 18a10 10 0 1 1 16 0zM12 14l5-6M8 9h.1"/></svg>出口来源</h2>
+        <p id="egress-active" class="muted">当前出口未知</p>
+        <div id="egress-sources"></div>
+        <p class="muted">显示控制器所报选择，不证明网络或 AI 业务可用。</p>
+        <div class="source-notes">
+          <div><h3>出口节点</h3>Linux 节点切换、单节点测速与自动故障切换在「出口节点」页进行。</div>
+          <div><h3>通道与订阅</h3>添加/重命名通道只保存配置；订阅可用「更新订阅」按钮显式刷新，应用配置需要终端或系统图形授权。</div>
+          <div><h3>只读模式</h3>macOS 与模拟演示仅只读，不读取来源配置。</div>
+        </div>
+      </article>
     </section>
     <section id="probes" class="page" aria-label="探测明细" hidden><div class="section-heading"><h2>最近探测结果</h2><span class="muted">耗时单位：毫秒</span></div><div id="probe-list" class="list"></div></section>
     <section id="incidents" class="page" aria-label="事件记录" hidden><div class="section-heading"><h2>已记录事件</h2><span class="muted">开始 · 结束 · 证据</span></div><div id="incident-list" class="list"></div></section>
     <section id="egress" class="page" aria-label="出口节点" hidden>
-      <article class="card"><h2>当前出口</h2><p id="egress-current-name" class="metric">未知</p><p id="egress-current-id" class="node-id">—</p><p id="egress-current-mode" class="muted">选择模式未知</p><p id="auto-state" class="auto-state">自动切换未启用。</p></article>
+      <article class="card"><h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12h13m-5-5 5 5-5 5M15 3h6v18h-6"/></svg>当前出口</h2><p id="egress-current-name" class="metric">未知</p><p id="egress-current-id" class="node-id">—</p><p id="egress-current-mode" class="muted">选择模式未知</p><p id="auto-state" class="auto-state">自动切换未启用。</p></article>
       <div class="section-heading"><h2>节点列表</h2><span class="muted">点击行切换出口 · 测速为单节点手动触发</span></div>
       <div id="egress-deployment" hidden>
         <button id="egress-apply" class="deployment-btn" type="button">应用配置</button>
@@ -86,13 +110,13 @@
         </details>
       </article>
       <article class="card">
-        <h2>一键排查</h2>
+        <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>一键排查</h2>
         <p class="muted">对四个固定公共目标（本机直连外网、国内直连、经节点访问外网、经节点出口 IP 免 DNS）与当前候选做一次并行分层探测，给出固定结论码；不修改任何配置或选择。探测目标固定、结论码有限，不能替代诊断手册 3.3 的人工矩阵；本页或面板本身不可达时请走 CLI 排查。仅 Linux 出口控制环境可用。</p>
         <button id="diagnose-run" type="button" disabled>一键排查</button>
         <div id="diagnose-results" aria-label="分层排查结果"></div>
       </article>
       <article class="card">
-        <div class="section-heading"><h2>通道</h2><button id="channel-add-toggle" type="button" hidden aria-expanded="false" aria-controls="channel-add-form">添加通道</button></div>
+        <div class="section-heading"><h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"/></svg>通道</h2><button id="channel-add-toggle" type="button" hidden aria-expanded="false" aria-controls="channel-add-form">添加通道</button></div>
         <div id="channel-list" class="list" aria-label="通道列表"></div>
         <form id="channel-add-form" class="channel-form" hidden autocomplete="off">
           <h3>添加通道</h3>
@@ -116,7 +140,7 @@
     </section>
     <section id="help" class="page" aria-label="设置与帮助" hidden>
       <article class="card" id="config-card" hidden>
-        <h2>监控配置</h2>
+        <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h3m4 0h9 M12 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M18 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M11 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg>监控配置</h2>
         <p id="config-path" class="muted">配置文件路径未知。</p>
         <form id="monitor-config-form" class="channel-form" autocomplete="off">
           <fieldset id="monitor-config-fields">
@@ -135,7 +159,7 @@
       </article>
       <p id="config-unavailable" class="muted" hidden>此环境的监控配置由 nmd CLI 与安装流程管理，面板不提供编辑。</p>
       <article class="card prose">
-        <h2>本面板能做什么</h2>
+        <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h3"/></svg>本面板能做什么</h2>
         <h3>它在观察什么？</h3>
         <p>此界面读取本地监控快照。系统默认路径可能已经过 TUN、出口节点或系统代理。显式代理路径只代表指定的代理端点。成功只表示该次探测成功；未知、过期、采集器停止或监控空窗都不能当作网络正常。关闭窗口不会停止监控，刷新页面也不会启动采集器。</p>
         <h3>出口和控制分别在哪？</h3>
