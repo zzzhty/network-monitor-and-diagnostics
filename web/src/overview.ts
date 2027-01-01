@@ -28,18 +28,18 @@ export function overview(snapshot: Snapshot | null, failure: string | null, mark
   text('snapshot-freshness', fresh ? `${elapsed(Math.max(0, age!))}前 · 每 5 秒刷新` : '');
   if (!fresh) {
     const message = failure ? `${failure} 当前状态未知；旧记录仅供历史参考。`
-      : collector && collector.state !== 'no_data' ? `监控数据已过期或时间无效，当前网络状态未知。超过 ${threshold} 秒无新采样即视为过期。`
+      : collector && collector.state !== 'no_data' ? `过期或时间无效 · 当前网络未知 · 采样有效期 ${threshold} 秒`
       : '尚无监控数据。网络状态未知，请通过 nmd CLI 配置并启动采集器。';
     text('connection', message);
   }
   text('collector-state', demo ? '模拟样本' : fresh ? '最近有采样' : '未知');
   mark(demo ? 'unknown' : fresh ? 'success' : stale ? 'stale' : 'unknown');
-  text('collector-detail', demo ? '临时合成记录；未运行真实采集器' : fresh ? '进程是否仍运行：未验证'
+  text('collector-detail', demo ? '未运行真实采集器' : fresh ? '进程运行状态未验证'
     : failure ? '无法确认当前监控状态' : collector?.state === 'no_data' ? '尚无采集记录' : '数据不新鲜或未提供');
   $('sample-time').title = finite(last) ? date(last) : '';
   text('sample-time', finite(last) ? new Date(last * 1000).toLocaleTimeString('zh-CN',
     { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—');
-  text('sample-age', age === null ? '暂无采样时间' : `${elapsed(age)}前 · 本地时区`);
+  text('sample-age', age === null ? '暂无采样时间' : age < -2 ? '采样时间异常' : `${elapsed(Math.max(0, age))}前 · 本地时区`);
 
   const incidents = (snapshot?.incidents || []).slice(0, 100);
   const open = incidents.filter(i => !finite(i.recovered_at) && !i.end_reason).length;
@@ -47,7 +47,7 @@ export function overview(snapshot: Snapshot | null, failure: string | null, mark
   const recovered = incidents.reduce((latest, i) =>
     i.end_reason === 'recovered' && finite(i.recovered_at) ? Math.max(latest, i.recovered_at) : latest, -Infinity);
   const showRecovery = fresh && !open && finite(recovered);
-  const note = '仅统计返回记录，非完整历史总数';
+  const note = '仅计快照内事件';
   text('incident-note', showRecovery ? `最近恢复 ${shortWhen(recovered)} · ${note}` : note);
   $('incident-note').title = showRecovery ? date(recovered) : '';
   const byId = new Map<string, Sample>();
