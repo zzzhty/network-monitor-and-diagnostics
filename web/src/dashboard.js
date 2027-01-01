@@ -508,11 +508,14 @@
     if (!configManagementEnabled() || configLoading || pendingConfig) return;
     if (!force && configState) return;
     if (configState?.dirty) return;  // Never reload over an in-progress edit.
+    const previous = configState;
     configLoading = true;
     try {
       const response = await fetch('/api/config', { cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } });
       const data = await response.json().catch(() => null);
       if (!response.ok || data?.schema_version !== 1 || typeof data.config !== 'object') throw new Error('failed');
+      // Editing or saving replaces configState while the read is pending.
+      if (configState !== previous || pendingConfig || !configManagementEnabled()) return;
       configState = { path: data.config_path, exists: data.exists === true, config: data.config, dirty: false };
     } catch {
       text('config-note', '读取配置失败；请稍后重试，或用 nmd monitor config-check 检查现有文件。');

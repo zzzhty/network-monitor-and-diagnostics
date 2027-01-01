@@ -557,14 +557,30 @@ const server = http.createServer((req, res) => {
     await refresh();
     assert.match(await page.locator('#sidebar-mode').textContent(), /观察与配置编辑/);
     assert.match(await page.locator('#platform-capabilities').textContent(), /监控配置可在「设置与帮助」页编辑/);
+    // Opening settings refreshes a loaded config. A late response must not
+    // erase a probe added by keyboard while that refresh is in flight.
+    await page.waitForFunction(() => document.querySelector('#config-interval').value === '30');
+    let releaseConfig;
+    const configReadGate = new Promise(resolve => { releaseConfig = resolve; });
+    await page.route('**/api/config', async route => {
+      await configReadGate;
+      await route.continue();
+    }, { times: 1 });
+    const readingConfig = page.waitForRequest('**/api/config');
     await page.locator('[data-page="help"]').click();
+    await readingConfig;
     assert.equal(await page.locator('#config-card').isVisible(), true);
     assert.equal(await page.locator('#config-unavailable').isVisible(), false);
     assert.match(await page.locator('#config-path').textContent(), /monitor\.json/);
     assert.match(await page.locator('#config-path').textContent(), /尚未创建/);
     assert.equal(await page.locator('#config-interval').inputValue(), '30');
     assert.equal(await page.locator('#config-probe-list').textContent(), '尚未配置探测项；显式添加并保存后，显式采集才会发起真实探测。');
-    await page.locator('#config-probe-add').click();
+    await page.locator('#config-probe-add').press('Enter');
+    const loadedConfig = page.waitForResponse('**/api/config');
+    releaseConfig();
+    await (await loadedConfig).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator('#config-probe-list .probe-row').count(), 1);
     const probeRow = page.locator('#config-probe-list .probe-row');
     assert.equal(await probeRow.locator('[name=proxy]').isVisible(), false);
     await probeRow.locator('[name=id]').fill('fixture-http');
