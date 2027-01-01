@@ -12,6 +12,13 @@
   }
   const totals = $derived($view.samples.filter($view.recent).map(total).filter(finite));
   const scale = $derived(totals.length > 1 ? Math.max(...totals) : 0);
+  // A numeric SVG width action avoids Svelte's generic attribute runtime in
+  // the shipped bundle; no HTML string rendering is needed.
+  function barWidth(rect: SVGRectElement, width: number) {
+    const update = (value: number) => rect.setAttribute('width', String(value));
+    update(width);
+    return { update };
+  }
   function passiveSummary(sample: Sample) {
     const flagged = (value: unknown) => value !== null && value !== undefined && value !== false && value !== '';
     const interfaces = flagged(sample.interface_observation_error) ? '接口观测有误'
@@ -53,7 +60,7 @@
       </div>
       {#if scale > 0 && !stale && seconds !== undefined}
         <svg class="duration" aria-hidden="true" viewBox="0 0 100 8" preserveAspectRatio="none">
-          <rect width={seconds / scale * 100} height="8"/>
+          <rect use:barWidth={seconds / scale * 100} height="8"/>
         </svg>
       {/if}
       <strong class="duration-value">{stale ? '历史' : ''}总耗时 {ms(seconds) || '未提供'}</strong>
