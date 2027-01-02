@@ -262,6 +262,12 @@ const server = http.createServer((req, res) => {
     assert.equal(lightCard, 'rgb(255, 255, 255)');
     assert.equal(lightSidebar, 'rgb(245, 245, 245)');
     assert.equal(lightNavActive, 'rgb(216, 226, 245)');
+    const navLabelStarts = await page.locator('.nav').evaluateAll(items => items.map(item => {
+      const label = document.createRange();
+      label.selectNode([...item.childNodes].find(node => node.nodeType === Node.TEXT_NODE && node.data.trim()));
+      return Math.round(label.getBoundingClientRect().left);
+    }));
+    assert.equal(new Set(navLabelStarts).size, 1, `sidebar labels share a left edge: ${navLabelStarts}`);
     assert.notEqual(lightCard, darkCard);
     assert.notEqual(lightSidebar, darkSidebar);
     assert.notEqual(lightNavActive, darkNavActive);

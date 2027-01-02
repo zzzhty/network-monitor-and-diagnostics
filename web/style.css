@@ -23,7 +23,7 @@ body{margin:0;font-size:14px;line-height:1.5}
 .brand small{font-size:12px;margin-left:7px;font-weight:600}
 nav{display:grid;gap:8px;margin:8px 0 24px}
 button{font:inherit;cursor:pointer}
-.nav{display:grid;grid-template-columns:32px 1fr 16px;align-items:center;border:0;background:transparent;color:var(--ink-700);height:52px;padding:0 10px;border-radius:8px;font-size:15px;font-weight:650;letter-spacing:1px}
+.nav{display:grid;grid-template-columns:32px 1fr 16px;align-items:center;border:0;background:transparent;color:var(--ink-700);height:52px;padding:0 10px;border-radius:8px;font-size:15px;font-weight:650;letter-spacing:1px;text-align:left}
 .nav span{font-size:11px;letter-spacing:0;color:var(--ink-300)}
 .nav:hover{background:var(--bg-hover)}
 .nav.active{background:var(--bg-accent-soft);color:var(--ink-750)}
@@ -236,7 +236,7 @@ html{scroll-padding-top:78px}
   .brand{min-height:44px}
   .brandmark{width:28px;height:28px}
   nav{grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;margin:0}
-  .nav{display:flex;flex-direction:column;justify-content:center;gap:4px;font-size:11px;letter-spacing:0;padding:4px 0;height:auto;min-height:54px}
+  .nav{display:flex;flex-direction:column;justify-content:center;gap:4px;font-size:11px;letter-spacing:0;padding:4px 0;height:auto;min-height:54px;text-align:center}
   .nav span{display:none}
   .sidebar-foot{padding:4px 0;margin:6px 6px 0;font-size:12px;display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:4px}
   .sidebar-foot p{border:0;margin:0;padding:0}
