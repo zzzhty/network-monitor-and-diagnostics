@@ -26,6 +26,10 @@ const textContrasts = (page) => page.evaluate(() => {
     // main paints no background of its own: de-emphasized text sits on the
     // page background (cards are always at least as strict in light mode).
     muted: pair(document.querySelector('.muted'), document.documentElement),
+    navNumber: pair(document.querySelector('.nav:not(.active) span'), document.querySelector('.sidebar')),
+    activeNumber: pair(document.querySelector('.nav.active span'), document.querySelector('.nav.active')),
+    jump: pair(document.querySelector('.jump'), document.documentElement),
+    pathSummary: pair(document.querySelector('.paths summary'), document.querySelector('.paths .card')),
     navIdle: pair(document.querySelector('.nav:not(.active)'), document.querySelector('.sidebar'))
   };
 });
@@ -233,7 +237,7 @@ const server = http.createServer((req, res) => {
     assert.match(await page.locator('#egress-active').textContent(), /未知/);
     // Theme tokens: the light override block must actually re-skin the GUI,
     // color-scheme must flip so native form controls follow the active theme,
-    // and the dark base must keep its exact original panel colors. Each scheme
+    // and the dark base must keep its specified panel colors. Each scheme
     // is asserted after a fresh reload: flipping prefers-color-scheme live on
     // an already-rendered page can leave stale computed var() styles in
     // Chromium, so a reload keeps the fixture deterministic.
@@ -244,11 +248,10 @@ const server = http.createServer((req, res) => {
     const darkSidebar = await page.evaluate(() => getComputedStyle(document.querySelector('.sidebar')).backgroundColor);
     const darkNavActive = await page.evaluate(() => getComputedStyle(document.querySelector('.nav.active')).backgroundColor);
     const darkNavActiveColor = await page.evaluate(() => getComputedStyle(document.querySelector('.nav.active')).color);
-    assert.equal(darkCard, 'rgb(21, 28, 41)');
-    assert.equal(darkNavActive, 'rgb(36, 48, 74)');
-    // The active-nav text keeps its exact original #c9d4ff tint: it is a
-    // one-off accent step (--ink-750), not the shared --ink-800 button text.
-    assert.equal(darkNavActiveColor, 'rgb(201, 212, 255)');
+    assert.equal(darkCard, 'rgb(40, 42, 53)');
+    assert.equal(darkNavActive, 'rgb(50, 77, 125)');
+    assert.equal(darkSidebar, 'rgb(46, 48, 60)');
+    assert.equal(darkNavActiveColor, 'rgb(255, 255, 255)');
     await assertTextContrast(page);
     await page.emulateMedia({ colorScheme: 'light' });
     await page.reload();
@@ -256,6 +259,15 @@ const server = http.createServer((req, res) => {
     const lightCard = await page.evaluate(() => getComputedStyle(document.querySelector('.card')).backgroundColor);
     const lightSidebar = await page.evaluate(() => getComputedStyle(document.querySelector('.sidebar')).backgroundColor);
     const lightNavActive = await page.evaluate(() => getComputedStyle(document.querySelector('.nav.active')).backgroundColor);
+    assert.equal(lightCard, 'rgb(255, 255, 255)');
+    assert.equal(lightSidebar, 'rgb(245, 245, 245)');
+    assert.equal(lightNavActive, 'rgb(216, 226, 245)');
+    const navLabelStarts = await page.locator('.nav').evaluateAll(items => items.map(item => {
+      const label = document.createRange();
+      label.selectNode([...item.childNodes].find(node => node.nodeType === Node.TEXT_NODE && node.data.trim()));
+      return Math.round(label.getBoundingClientRect().left);
+    }));
+    assert.equal(new Set(navLabelStarts).size, 1, `sidebar labels share a left edge: ${navLabelStarts}`);
     assert.notEqual(lightCard, darkCard);
     assert.notEqual(lightSidebar, darkSidebar);
     assert.notEqual(lightNavActive, darkNavActive);
@@ -293,7 +305,61 @@ const server = http.createServer((req, res) => {
     await refresh();
     assert.equal(await page.locator('#demo-notice').isVisible(), false);
     assert.match(await page.locator('#paths').textContent(), /系统默认路径[\s\S]*成功[\s\S]*显式代理路径[\s\S]*失败/);
-    assert.match(await page.locator('#gaps').textContent(), /采集器重启/);
+    assert.match(await page.locator('#paths .badge.fail').innerText(), /失败 · 超时/);
+    const gapFold = page.locator('#gaps details');
+    assert.match(await gapFold.innerText(), /采集器重启 · 30 秒/);
+    assert.equal(await gapFold.locator('p').isVisible(), false);
+    await gapFold.locator('summary').press('Enter');
+    assert.match(await gapFold.innerText(), /→.*采集器重启.*30 秒/);
+    await gapFold.locator('summary').press('Space');
+    assert.equal(await gapFold.locator('p').isVisible(), false);
+    snapshot.gaps.push({ start: now - 500, end: now - 300, reason: 'collector_restart' });
+    await refresh();
+    assert.match(await gapFold.innerText(), /2 段空窗 · 含重启空窗 ≥ 3 分钟/);
+    await gapFold.locator('summary').press('Enter');
+    assert.equal(await gapFold.locator('p.gap-long').count(), 1);
+    snapshot.gaps.pop();
+    await refresh();
+    assert.equal(await gapFold.evaluate(el => el.open), true, 'polling keeps gaps expanded');
+    await gapFold.locator('summary').press('Space');
+    const pathHelp = page.locator('#paths details').first();
+    await pathHelp.locator('summary').press('Enter');
+    assert.match(await pathHelp.innerText(), /TUN.*不代表直连/);
+    await pathHelp.locator('summary').press('Space');
+    await page.locator('[data-jump="probes"]').press('Enter');
+    assert.equal(await page.locator('#probes').isVisible(), true);
+    assert.equal(await page.locator('#probe-list .duration').count(), 0, 'one timing has no comparison');
+    snapshot.samples.push({ id: 'other', path: 'system', status: 'success', observed_at: now, timings: { total: 0.25, dns: 0.018 } });
+    await refresh();
+    assert.deepEqual(await page.locator('.duration rect').evaluateAll(rects => rects.map(rect => rect.width.baseVal.value)), [50, 100]);
+    assert.match(await page.locator('#probe-list').innerText(), /18.0 ms/);
+    assert.match(await page.locator('#probe-list .status-fail').innerText(), /失败 · 超时[\s\S]*未提供/);
+    snapshot.samples[1].error = 'dns_error';
+    await refresh();
+    assert.match(await page.locator('#probe-list .status-fail .badge').innerText(), /失败 · DNS 解析错误/);
+    snapshot.samples[1].error = '<img src=x onerror="window.injected=true">';
+    await refresh();
+    assert.match(await page.locator('#probe-list .status-fail .badge').innerText(), /^失败$/);
+    assert.equal(await page.evaluate(() => window.injected), undefined);
+    snapshot.samples[1].error = 'timeout';
+    await refresh();
+    snapshot.samples.at(-1).observed_at = now - 120;
+    await refresh();
+    assert.equal(await page.locator('.duration').count(), 0);
+    assert.match(await page.locator('#probe-list').innerText(), /当前未知 · 历史成功/);
+    const passive = { id: 'local', type: 'passive', path: 'local', observed_at: now };
+    snapshot.samples.push(passive);
+    await refresh();
+    assert.match(await page.locator('#probe-list').innerText(), /IPv4 默认路由未知/);
+    passive.ipv4_default_routes = [];
+    await refresh();
+    assert.match(await page.locator('#probe-list').innerText(), /无 IPv4 默认路由/);
+    passive.route_observation_error = 'route_unavailable';
+    await refresh();
+    assert.match(await page.locator('#probe-list').innerText(), /路由观测有误/);
+    snapshot.samples.splice(2);
+    await refresh();
+    await page.locator('[data-page="overview"]').click();
     if (process.env.DASHBOARD_SCREENSHOT) await page.screenshot({ path: process.env.DASHBOARD_SCREENSHOT, fullPage: true });
     sourceView = { schema_version: 1, selection_mode: 'manual', controller: 'observed',
       sources: [{ id: 'sub-a', kind: 'subscription', node_count: 2, url: '[redacted]', expected_ip_configured: false, refreshed_at: now, fallback: 'manual' }],
@@ -457,12 +523,32 @@ const server = http.createServer((req, res) => {
     await page.waitForFunction(() => document.querySelectorAll('#auto-candidate-rows select').length === 2);
     await page.locator('#auto-candidate-rows select[data-rank="1"]').selectOption('nmd-sub-a-aaaaaaaaaaaaaaaaaaaa');
     await page.locator('#auto-enable').click();
-    await page.waitForFunction(() => document.querySelector('#auto-state').textContent.includes('运行中'));
+    await page.waitForFunction(() => document.querySelector('#auto-enable').textContent.includes('更新候选列表'));
+    assert.match(await page.locator('#auto-state').innerText(), /运行状态未知/);
+    snapshot.collector.auto_runtime.state = 'active';
+    await refresh();
+    assert.match(await page.locator('#auto-state').innerText(), /当前候选健康/);
     assert.ok(posts.some(([url, body]) => url === '/api/auto' && JSON.parse(body).action === 'enable'
       && JSON.parse(body).nodes.length === 2 && JSON.parse(body).nodes[0] === 'nmd-sub-a-0123456789abcdef0123'
       && JSON.parse(body).nodes[1] === 'nmd-sub-a-aaaaaaaaaaaaaaaaaaaa'), 'auto enable POST');
-    assert.match(await page.locator('#auto-state').textContent(), /候选1 香港 01 \| IEPL ●当前/);
+    assert.match(await page.locator('#manual-warning').innerText(), /暂停自动策略.*手动恢复/);
+    assert.equal(await page.locator('#manual-warning').isVisible(), true);
+    assert.match(await page.locator('#auto-candidates').innerText(), /候选1 香港 01 \| IEPL ●当前/);
     assert.equal(await page.locator('#auto-toggle-primary').count(), 0);
+    snapshot.collector.last_sample_at = now - 120;
+    await refresh();
+    assert.match(await page.locator('#auto-state').innerText(), /运行状态未知/);
+    assert.doesNotMatch(await page.locator('#auto-candidates').innerText(), /●当前/);
+    snapshot.collector.last_sample_at = now;
+    await refresh();
+    await page.locator('.node-select[data-node="nmd-sub-a-0123456789abcdef0123"]').click();
+    await page.waitForSelector('#auto-resume:enabled');
+    assert.match(await page.locator('#egress-current-mode').innerText(), /已暂停.*手动接管/);
+    assert.match(await page.locator('#auto-state').innerText(), /保留候选.*恢复自动/);
+    assert.doesNotMatch(await page.locator('#auto-candidates').innerText(), /●当前/);
+    await page.locator('#auto-resume').press('Enter');
+    await page.waitForSelector('#manual-warning');
+    assert.deepEqual(JSON.parse(posts.at(-1)[1]), { action: 'resume' });
     // Reordering the enabled policy posts set-candidates instead of enable.
     await page.locator('#auto-candidate-rows .candidate-move[data-rank="1"][data-move="up"]').click();
     await page.locator('#auto-enable').click();
@@ -503,6 +589,7 @@ const server = http.createServer((req, res) => {
     assert.equal(await page.locator('#egress-deployment').isVisible(), false);
     capabilityView.network_mutations = true;
     await refresh();
+    assert.match(await page.locator('#egress-deployment').innerText(), /授权.*断网/);
     const deploymentPostsBefore = posts.length;
     const applyRequest = page.waitForResponse(response => response.url().endsWith('/api/egress/apply') && response.status() === 202);
     await page.locator('#egress-apply').click();
@@ -547,20 +634,45 @@ const server = http.createServer((req, res) => {
       document.getElementById('auto-config-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
     assert.equal(posts.length, postsBeforeReadOnly);
+    const previousSources = sourceView;
+    sourceView = { schema_version: 1, sources: [], nodes: [], controller: 'not_queried', active: null };
+    await refresh();
+    assert.match(await page.locator('#auto-state').innerText(), /未知/);
+    assert.match(await page.locator('#sidebar-mode').innerText(), /只读/);
+    sourceView = previousSources;
     // macOS keeps exactly one write path: monitor-config editing on the
     // settings page. Saving posts one strict config object and nothing else.
     capabilityView.config_management = true;
     await refresh();
     assert.match(await page.locator('#sidebar-mode').textContent(), /观察与配置编辑/);
     assert.match(await page.locator('#platform-capabilities').textContent(), /监控配置可在「设置与帮助」页编辑/);
+    // Opening settings refreshes a loaded config. A late response must not
+    // erase a probe added by keyboard while that refresh is in flight.
+    await page.waitForFunction(() => document.querySelector('#config-interval').value === '30');
+    let releaseConfig;
+    const configReadGate = new Promise(resolve => { releaseConfig = resolve; });
+    await page.route('**/api/config', async route => {
+      await configReadGate;
+      await route.continue();
+    }, { times: 1 });
+    const readingConfig = page.waitForRequest('**/api/config');
     await page.locator('[data-page="help"]').click();
+    await readingConfig;
     assert.equal(await page.locator('#config-card').isVisible(), true);
     assert.equal(await page.locator('#config-unavailable').isVisible(), false);
     assert.match(await page.locator('#config-path').textContent(), /monitor\.json/);
     assert.match(await page.locator('#config-path').textContent(), /尚未创建/);
     assert.equal(await page.locator('#config-interval').inputValue(), '30');
-    assert.equal(await page.locator('#config-probe-list').textContent(), '尚未配置探测项；显式添加并保存后，显式采集才会发起真实探测。');
-    await page.locator('#config-probe-add').click();
+    assert.match(await page.locator('#config-probe-list').innerText(), /暂无探测项.*添加并保存后.*手动启动采集/);
+    assert.match(await page.locator('#config-card').innerText(), /请勿填写内部地址[\s\S]*不启动采集/);
+    await page.locator('#help summary').first().press('Enter');
+    assert.equal(await page.locator('#platform-capabilities').isVisible(), true);
+    await page.locator('#config-probe-add').press('Enter');
+    const loadedConfig = page.waitForResponse('**/api/config');
+    releaseConfig();
+    await (await loadedConfig).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator('#config-probe-list .probe-row').count(), 1);
     const probeRow = page.locator('#config-probe-list .probe-row');
     assert.equal(await probeRow.locator('[name=proxy]').isVisible(), false);
     await probeRow.locator('[name=id]').fill('fixture-http');
@@ -598,8 +710,13 @@ const server = http.createServer((req, res) => {
     assert.match(await page.locator('#daemon-detail').textContent(), /开机策略：保持直连/);
     assert.match(await page.locator('#daemon-detail').textContent(), /安全回退剩余 125 秒/);
     assert.equal(await page.locator('#daemon-stop').isVisible(), true);
-    assert.match(await page.locator('#takeover-exit-form').textContent(), /不会假定 1080/);
-    assert.match(await page.locator('#takeover-exit-form').textContent(), /tailscale set --exit-node=/);
+    assert.equal(await page.locator('#takeover-exit-save').isVisible(), false);
+    await page.locator('#takeover-exit-form summary').press('Enter');
+    assert.match(await page.locator('#takeover-exit-form').innerText(), /清除 Tailscale 出口[\s\S]*不会假定 1080[\s\S]*不启动或改变当前接管/);
+    await page.locator('#daemon-card > details summary').press('Space');
+    assert.match(await page.locator('#daemon-card').innerText(), /tailscale set --exit-node=/);
+    await page.setViewportSize({ width: 360, height: 800 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.equal(await page.locator('#takeover-exit-list input[value="100.64.0.8"]').isChecked(), true);
     assert.match(await page.locator('#takeover-exit-list').textContent(), /exit-a/);
     assert.match(await page.locator('#takeover-exit-list').textContent(), /exit-a\.example\.ts\.net/);
@@ -668,7 +785,9 @@ const server = http.createServer((req, res) => {
     await page.locator('[data-page="incidents"]').click();
     assert.match(await page.locator('#incident-list').textContent(), /监控中断 · 结束未知/);
     assert.match(await page.locator('#incident-list').textContent(), /3 分 0 秒/);
-    assert.match(await page.locator('#incident-list').textContent(), /根因未判定/);
+    const incident = page.locator('#incident-list details').first();
+    await incident.locator('summary').press('Enter');
+    assert.match(await incident.innerText(), /根因未判定[\s\S]*observation_gap/);
     await page.locator('[data-page="overview"]').click();
     snapshot.collector.last_sample_at = now - 120; await refresh();
     assert.match(await page.locator('#connection').textContent(), /过期/);
@@ -690,7 +809,10 @@ const server = http.createServer((req, res) => {
     sourceView = null; await refresh();
     assert.match(await page.locator('#egress-active').textContent(), /未知/);
     await page.locator('[data-page="help"]').click();
-    assert.match(await page.locator('#help').textContent(), /关闭窗口不会停止监控/);
+    await page.setViewportSize({ width: 360, height: 800 });
+    await page.locator('#help summary').last().press('Enter');
+    assert.match(await page.locator('#help').innerText(), /关闭窗口不会停止监控.*刷新也不会启动采集器/);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.match(await page.locator('#help').textContent(), /nmd CLI/);
     assert.equal(await page.locator('#help').isVisible(), true);
     const before = requests.filter(r => r[1] === '/api/snapshot').length;
@@ -714,6 +836,6 @@ const server = http.createServer((req, res) => {
     assert.deepEqual(errorPageRequests, []);
     await errorPage.close();
     assert.deepEqual(errors, []);
-    console.log('Dashboard browser tests passed: empty, fresh, failed paths, gaps, incidents, egress switch/delay/auto, one-click diagnose, channel subscription refresh, XSS, stale/future, HTTP/schema errors, recovery, mobile, polling, theme dark/light tokens, reduced motion, CSP.');
+    console.log('Dashboard browser tests passed: empty, fresh, failed paths, gaps, incidents, egress switch/delay/auto, one-click diagnose, channel subscription refresh, XSS, stale/future, HTTP/schema errors, recovery, 360px and 390px mobile, keyboard help, timing scale, missing passive fields, manual pause/resume, polling, theme dark/light tokens, reduced motion, CSP.');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => server.close());

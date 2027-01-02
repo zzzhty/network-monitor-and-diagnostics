@@ -13,56 +13,92 @@
 <div class="shell">
   <aside class="sidebar">
     <div class="brand"><img class="brandmark" src="/logo.png" alt="" width="43" height="43" aria-hidden="true"><div><strong>NMD</strong><small>网络观察台</small></div></div>
-    <p class="nav-label">工作空间</p>
     <nav aria-label="页面导航">
-      <button class="nav active" data-page="overview" aria-current="page">概览 <span>01</span></button>
-      <button class="nav" data-page="probes">探测明细 <span>02</span></button>
-      <button class="nav" data-page="incidents">事件记录 <span>03</span></button>
-      <button class="nav" data-page="egress">出口节点 <span>04</span></button>
-      <button class="nav" data-page="help">设置与帮助 <span>05</span></button>
+      <button class="nav active" data-page="overview" aria-current="page"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10 12 3l9 7v10h-6v-7H9v7H3Z"/></svg>概览 <span>01</span></button>
+      <button class="nav" data-page="probes"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>探测明细 <span>02</span></button>
+      <button class="nav" data-page="incidents"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5v5h5 M3 10a9 9 0 1 1 2 8 M12 7v5l4 2"/></svg>事件记录 <span>03</span></button>
+      <button class="nav" data-page="egress"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8a14 14 0 0 1 18 0 M6 12a10 10 0 0 1 12 0 M9 16a5 5 0 0 1 6 0 M12 20h.1"/></svg>出口节点 <span>04</span></button>
+      <button class="nav" data-page="help"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h3m4 0h9 M12 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M18 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M11 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg>设置与帮助 <span>05</span></button>
     </nav>
-    <div class="sidebar-foot"><span class="small-dot"></span> <span id="sidebar-mode">只读观察模式</span><p>界面与监控进程独立运行</p></div>
+    <div class="sidebar-foot"><p id="snapshot-freshness" class="snapshot-freshness" hidden></p><span id="platform-name"></span> <span id="sidebar-mode">只读观察模式</span></div>
   </aside>
   <main>
-    <header><div><p class="eyebrow">Network Monitor &amp; Diagnostics</p><h1 id="page-title">网络概览</h1><p id="page-subtitle" class="subtitle">区分访问路径，以实际探测证据观察网络。</p><p id="snapshot-freshness" class="snapshot-freshness" hidden></p></div><div class="header-actions"><div class="theme-switch" role="group" aria-label="颜色主题"><button type="button" class="theme-btn" data-theme-choice="light">浅色</button><button type="button" class="theme-btn" data-theme-choice="dark">深色</button><button type="button" class="theme-btn" data-theme-choice="system" aria-pressed="true">跟随系统</button></div><button id="refresh" class="refresh">刷新数据 <span>↻</span></button></div></header>
-    <div id="demo-notice" role="status" class="notice" hidden>模拟演示：所有样本均为合成数据，不代表本机网络状态；未运行真实采集器。</div>
-    <p id="platform-capabilities" class="muted" role="status">平台能力未知。</p>
+    <header><div><h1 id="page-title" tabindex="-1">网络概览</h1><div><p class="eyebrow">Network Monitor &amp; Diagnostics</p></div></div><div class="header-actions"><button id="refresh" class="refresh">刷新数据 <span>↻</span></button><div class="theme-switch" role="group" aria-label="颜色主题"><button type="button" class="theme-btn" data-theme-choice="light">浅色</button><button type="button" class="theme-btn" data-theme-choice="dark">深色</button><button type="button" class="theme-btn" data-theme-choice="system" aria-pressed="true">跟随系统</button></div></div></header>
+    <div id="demo-notice" role="status" class="notice" hidden>模拟演示 · 合成数据，未采集本机网络</div>
+
     <div id="connection" role="status" class="notice">正在读取监控快照，当前状态未知。</div>
     <article class="card gaps" id="daemon-card" hidden>
-      <h2>常驻守护</h2>
-      <p id="daemon-state" class="metric">未知</p>
-      <p id="daemon-detail" class="muted">—</p>
-      <button id="daemon-stop" type="button" hidden>停止接管</button>
-      <p class="muted">面板可以停止接管（幂等回退到直连并按快照恢复），也可以保存下次接管的 SOCKS 目标。启动接管仍需 sudo nmd macos daemon takeover-start。开机策略只在 daemon.json 里配置，面板不改 on_boot，也不开始接管。守护由 root 管理器监督，健康故障会自动回退。管理器不可达时不要把这张卡片当成已经回到直连。</p>
-      <form id="takeover-exit-form" class="channel-form" hidden autocomplete="off">
-        <h3>接管出口</h3>
-        <p class="muted">列出当前通告的 Tailscale 出口节点，选中后把该节点的 Tailscale IP 写入 takeover.inputs 的 server。端口在下面填写：通告里没有 SOCKS 端口，不会假定 1080。手写 Tailnet 地址仍然可用。主机名来自当前 Tailscale 状态，不写入配置。保存不改正在进行的接管。下次启动仍会执行 tailscale set --exit-node= 清除 Tailscale 出口，非中国大陆流量经 mihomo 的 SOCKS 走到这个地址，不会启用 Tailscale 的 exit-node。</p>
+      <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h18v12H3zM8 21h8m-4-4v4M7 11h2l2-3 2 6 2-3h2"/></svg>常驻守护 <span id="daemon-state" class="badge">未知</span>
+        <button id="daemon-stop" type="button" hidden>停止接管</button>
+      </h2>
+      <p id="daemon-detail" role="status">—</p>
+      <p class="muted">停止时按快照恢复直连 · 健康检查失败时自动回退</p>
+      <form id="takeover-exit-form" hidden autocomplete="off">
+        <details>
+          <summary>接管出口 · 下次启动使用</summary>
+          <p class="risk">下次启动会清除 Tailscale 出口，非中国大陆流量改经 mihomo SOCKS。</p>
+          <fieldset id="takeover-exit-fields" class="channel-form">
+            <div id="takeover-exit-list" class="list" role="radiogroup" aria-label="通告的 Tailscale 出口节点"></div>
+            <label>代理名<input id="takeover-exit-name" maxlength="32" autocomplete="off" spellcheck="false"></label>
+            <label id="takeover-exit-server-label">自定义 Tailnet 地址<input id="takeover-exit-server" autocomplete="off" spellcheck="false"></label>
+            <p class="risk">请核对端口，通告不含 SOCKS 端口，不会假定 1080。</p>
+            <label>SOCKS 端口<input id="takeover-exit-port" type="number" min="1" max="65535" inputmode="numeric" required></label>
+            <button id="takeover-exit-save" type="submit">保存接管出口</button>
+          </fieldset>
+          <p class="muted">仅保存到 daemon.json，不启动或改变当前接管，不改开机策略。</p>
+        </details>
         <p id="takeover-exit-status" class="muted" role="status"></p>
-        <fieldset id="takeover-exit-fields">
-          <div id="takeover-exit-list" class="list" role="radiogroup" aria-label="通告的 Tailscale 出口节点"></div>
-          <label>代理名<input id="takeover-exit-name" maxlength="32" autocomplete="off" spellcheck="false"></label>
-          <label id="takeover-exit-server-label">自定义 Tailnet 地址<input id="takeover-exit-server" autocomplete="off" spellcheck="false"></label>
-          <label>SOCKS 端口<input id="takeover-exit-port" type="number" min="1" max="65535" inputmode="numeric" required></label>
-          <button id="takeover-exit-save" type="submit">保存接管出口</button>
-        </fieldset>
         <p id="takeover-exit-note" class="muted" role="status"></p>
       </form>
+      <details><summary>启动与回退</summary>
+        <p>由 root 管理器监督。启动需在终端执行 <code>sudo nmd macos daemon takeover-start</code>。开机策略由 daemon.json 的 on_boot 控制。</p>
+        <p>停止可重复执行。管理器不可达时，无法确认是否已回到直连。</p>
+        <p>从通告选择时只保存 Tailscale IP 到 takeover.inputs 的 server，不保存主机名。也可手填 Tailnet 地址。启动时执行 <code>tailscale set --exit-node=</code>，不会启用 Tailscale exit-node。</p>
+      </details>
     </article>
     <section id="overview" class="page" aria-label="概览">
-      <div class="section-heading"><h2>访问路径</h2><span class="muted">两条路径分别观测</span></div>
-      <div id="paths" class="paths"></div>
-      <div class="stats"><article class="card"><h2>采集器</h2><p id="collector-state" class="metric">未知</p><p id="collector-detail" class="muted">等待监控数据</p></article><article class="card"><h2>最近采样</h2><p id="sample-time" class="metric time" title="">—</p><p id="sample-age" class="muted">未知</p></article><article class="card"><h2>未结束事件</h2><p id="incident-count" class="metric">—</p><p id="incident-note" class="muted">仅统计返回记录，非完整历史总数</p></article></div>
-      <article class="card gaps"><h2>出口来源</h2><p id="egress-active" class="muted">当前出口未知</p><div id="egress-sources"></div><p class="muted">显示控制器所报选择，不证明网络或 AI 业务可用。Linux 节点切换、单节点测速与自动故障切换在「出口节点」页进行；添加/重命名通道只保存配置；订阅可用「更新订阅」按钮显式刷新，应用配置需要终端或系统图形授权；macOS 与模拟演示仅只读，不读取来源配置。</p></article>
-      <article class="card gaps"><h2>监控空窗与数据完整性</h2><div id="gaps"></div></article>
+      <div class="section-heading"><h2>访问路径</h2><button class="jump" data-jump="probes">探测明细 ›</button></div>
+      <div id="paths" class="paths" role="group" aria-label="访问路径 · 两条路径分别观测"></div>
+      <div class="stats">
+        <article class="card">
+          <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"/></svg>采集器</h2>
+          <p id="collector-state" class="metric">未知</p>
+          <p id="collector-detail" class="muted">等待监控数据</p>
+          <div class="reading">
+            <h3>最近采样</h3>
+            <p id="sample-time" class="metric time" title="">—</p>
+            <p id="sample-age" class="muted">未知</p>
+          </div>
+        </article>
+        <article class="card">
+          <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5v5h5 M3 10a9 9 0 1 1 2 8 M12 7v5l4 2"/></svg>未结束事件<button class="jump" data-jump="incidents">事件记录 ›</button></h2>
+          <p id="incident-count" class="metric">—</p>
+          <p id="incident-note" class="muted">仅计快照内事件</p>
+          <div class="reading"><h3>监控空窗</h3><div id="gaps"></div></div>
+        </article>
+      </div>
+      <article class="card gaps">
+        <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 18a10 10 0 1 1 16 0zM12 14l5-6M8 9h.1"/></svg>出口来源<button class="jump" data-jump="egress">出口节点 ›</button></h2>
+        <p id="egress-active" class="muted">当前出口未知</p>
+        <div id="egress-sources"></div>
+        <p class="muted">控制器选择不证明网络或 AI 业务可用</p>
+      </article>
     </section>
-    <section id="probes" class="page" aria-label="探测明细" hidden><div class="section-heading"><h2>最近探测结果</h2><span class="muted">耗时单位：毫秒</span></div><div id="probe-list" class="list"></div></section>
-    <section id="incidents" class="page" aria-label="事件记录" hidden><div class="section-heading"><h2>已记录事件</h2><span class="muted">开始 · 结束 · 证据</span></div><div id="incident-list" class="list"></div></section>
+    <section id="probes" class="page" aria-label="探测明细" hidden>
+      <div class="section-heading"><h2>最近探测</h2><span class="muted">总耗时 · 毫秒</span></div>
+      <div id="probe-list" class="list"></div>
+    </section>
+    <section id="incidents" class="page" aria-label="事件记录" hidden>
+      <div class="section-heading"><h2>已记录事件</h2><span class="muted">观测区间 ≠ 故障时长 · 中断不算恢复</span></div>
+      <div id="incident-list" class="list"></div>
+    </section>
     <section id="egress" class="page" aria-label="出口节点" hidden>
-      <article class="card"><h2>当前出口</h2><p id="egress-current-name" class="metric">未知</p><p id="egress-current-id" class="node-id">—</p><p id="egress-current-mode" class="muted">选择模式未知</p><p id="auto-state" class="auto-state">自动切换未启用。</p></article>
-      <div class="section-heading"><h2>节点列表</h2><span class="muted">点击行切换出口 · 测速为单节点手动触发</span></div>
+      <article class="card"><h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12h13m-5-5 5 5-5 5M15 3h6v18h-6"/></svg>控制器选择</h2><p id="egress-current-name" class="metric">未知</p><p id="egress-current-id" class="node-id">—</p><p id="egress-current-mode" class="muted">选择模式未知</p><p id="auto-state" class="auto-state">策略未知</p></article>
+      <div class="section-heading"><h2>节点列表</h2><span class="muted" id="node-hint"></span></div>
+      <p class="risk" id="manual-warning" hidden>手动切换会暂停自动策略，须手动恢复。</p>
       <div id="egress-deployment" hidden>
-        <button id="egress-apply" class="deployment-btn" type="button">应用配置</button>
-        <p class="muted">通过系统授权后部署配置，期间可能短暂影响联网。</p>
+        <button id="egress-apply" aria-describedby="apply-risk" class="deployment-btn" type="button">应用配置</button>
+        <p class="risk" id="apply-risk">应用需系统授权，可能短暂断网。</p>
         <p id="egress-deployment-status" class="muted" role="status"></p>
       </div>
       <div id="egress-node-list" class="list" aria-label="出口节点列表"></div>
@@ -70,6 +106,7 @@
       <article class="card">
         <details id="auto-editor">
           <summary>自动故障切换</summary>
+          <p id="auto-candidates" class="muted"></p>
           <div id="auto-actions" class="auto-actions" aria-label="自动切换操作">
             <form id="auto-config-form" class="channel-form">
               <div id="auto-candidate-rows" aria-label="候选节点列表（按优先级排序）"></div>
@@ -82,17 +119,20 @@
           <p id="auto-policy" class="muted"></p>
           <div class="section-heading"><h2>切换时间线</h2><span class="muted">最近 20 条</span></div>
           <div id="auto-timeline" class="timeline"></div>
-          <p class="muted">自动模式按优先级评估明确指定的 2–8 个候选，可来自任意通道，按连续失败/成功次数和冷却周期在候选之间切换：当前候选不健康时切到最高优先的健康候选，更高优先候选恢复后回切。手动选择任何节点都会暂停自动策略，候选保持不变，需显式恢复。候选列表启用后也可直接更新；添加通道不会开始探测。订阅更新与应用配置需分别操作。</p>
+          <p class="muted">按优先级选择 2–8 个跨通道候选。当前节点连续失败后切至最高优先级的健康候选，更优节点恢复后回切。手动选择保留候选并暂停策略，需点「恢复自动」。</p>
         </details>
       </article>
       <article class="card">
-        <h2>一键排查</h2>
-        <p class="muted">对四个固定公共目标（本机直连外网、国内直连、经节点访问外网、经节点出口 IP 免 DNS）与当前候选做一次并行分层探测，给出固定结论码；不修改任何配置或选择。探测目标固定、结论码有限，不能替代诊断手册 3.3 的人工矩阵；本页或面板本身不可达时请走 CLI 排查。仅 Linux 出口控制环境可用。</p>
-        <button id="diagnose-run" type="button" disabled>一键排查</button>
+        <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>分层排查<button id="diagnose-run" type="button" disabled>一键排查</button></h2>
+        <p id="diagnose-scope" class="muted">将探测 4 个公共目标和当前候选，不改配置或选择。</p>
+        <details><summary>探测范围与限制</summary>
+          <p>并行检查本机直连外网、国内直连、经节点访问外网和经节点查询出口 IP（免 DNS）。仅 Linux 出口控制可用。固定结论码不能替代诊断手册 3.3 的人工矩阵。面板不可达时用 CLI。</p>
+        </details>
         <div id="diagnose-results" aria-label="分层排查结果"></div>
       </article>
       <article class="card">
-        <div class="section-heading"><h2>通道</h2><button id="channel-add-toggle" type="button" hidden aria-expanded="false" aria-controls="channel-add-form">添加通道</button></div>
+        <div class="section-heading"><h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"/></svg>通道</h2><button id="channel-add-toggle" type="button" hidden aria-expanded="false" aria-controls="channel-add-form">添加通道</button></div>
+        <p id="subscription-hint" class="muted" hidden>更新订阅会下载并重写缓存，需另行应用配置。</p>
         <div id="channel-list" class="list" aria-label="通道列表"></div>
         <form id="channel-add-form" class="channel-form" hidden autocomplete="off">
           <h3>添加通道</h3>
@@ -109,14 +149,14 @@
             </fieldset>
             <button id="channel-add-submit" type="submit">保存通道</button>
           </fieldset>
-          <p class="muted">只保存私有配置，不下载订阅、不测速、不部署、不切换。订阅保存后可在通道行点击「更新订阅」显式刷新（等同 CLI --confirm），保存和刷新后另行应用配置；新通道不会自动加入候选策略。Tailnet 仅接受 Tailnet 字面 IP，并绑定 tailscale0；不是 Tailscale exit-node 管理。</p>
-          <p id="channel-action-note" class="muted" role="status"></p>
+          <p class="muted">只保存私有配置，不下载、不测速、不部署、不切换，也不加入自动候选。Tailnet 仅接受 Tailnet IP，绑定 tailscale0，不管理 Tailscale 出口。</p>
         </form>
+        <p id="channel-action-note" class="muted" role="status"></p>
       </article>
     </section>
     <section id="help" class="page" aria-label="设置与帮助" hidden>
       <article class="card" id="config-card" hidden>
-        <h2>监控配置</h2>
+        <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h3m4 0h9 M12 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M18 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0 M11 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg>监控配置</h2>
         <p id="config-path" class="muted">配置文件路径未知。</p>
         <form id="monitor-config-form" class="channel-form" autocomplete="off">
           <fieldset id="monitor-config-fields">
@@ -126,26 +166,35 @@
             <label>样本上限（100–200000）<input id="config-max-samples" type="number" min="100" max="200000" step="1" inputmode="numeric" required></label>
           </fieldset>
           <h3>探测项（最多 16 个）</h3>
+          <p class="risk">探测目标敏感，请勿填写内部地址。</p>
           <div id="config-probe-list" class="list" aria-label="探测配置列表"></div>
-          <button id="config-probe-add" type="button">添加探测</button>
-          <button id="config-save" type="submit">保存配置</button>
-          <p class="muted">保存只写入上方路径的私有配置文件：不启动或重启采集、不发送探测、不修改系统网络。改动在下次显式运行 nmd monitor run 时生效。探测目标属于敏感信息，请勿填写内部地址。</p>
+          <div class="config-actions">
+            <button id="config-probe-add" type="button">添加探测</button>
+            <button id="config-save" type="submit">保存配置</button>
+          </div>
+          <p class="muted">只写私有文件，不启动采集、不探测、不改网络。下次运行 <code>nmd monitor run</code> 生效。</p>
           <p id="config-note" class="muted" role="status"></p>
         </form>
       </article>
-      <p id="config-unavailable" class="muted" hidden>此环境的监控配置由 nmd CLI 与安装流程管理，面板不提供编辑。</p>
+      <p id="config-unavailable" class="muted" hidden>监控配置只读 · 由 nmd CLI 或安装程序管理</p>
       <article class="card prose">
-        <h2>本面板能做什么</h2>
-        <h3>它在观察什么？</h3>
-        <p>此界面读取本地监控快照。系统默认路径可能已经过 TUN、出口节点或系统代理。显式代理路径只代表指定的代理端点。成功只表示该次探测成功；未知、过期、采集器停止或监控空窗都不能当作网络正常。关闭窗口不会停止监控，刷新页面也不会启动采集器。</p>
-        <h3>出口和控制分别在哪？</h3>
-        <p>切换、测速、一键排查、自动故障切换和通道保存在「出口节点」。保存通道不会下载订阅、部署或切换。采集器的启停用 nmd CLI。macOS 可在本页编辑监控配置，保存只写私有配置文件。常驻守护卡片上的接管出口只写入 daemon.json，不启动接管，也不改 on_boot。</p>
-        <h3>多久更新一次？</h3>
-        <p>页面可见时每 5 秒读取一次快照，请求超时为 4 秒（出口操作为 8 秒，订阅刷新与一键排查最长 30 秒）。页面隐藏时暂停。数据超过 max(30 秒, 预期采集周期 × 2) 标为过期。时间用浏览器本地时区。</p>
+        <h2><svg class="tile" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h14v18H5zM9 8h6m-6 4h6m-6 4h3"/></svg>面板指南</h2>
+        <details><summary>平台权限与出口操作</summary>
+          <p id="platform-capabilities" class="muted" role="status">平台能力未知。</p>
+          <p>Linux 的「出口节点」提供切换、单节点测速、分层排查和自动故障切换。添加或重命名通道只保存配置。更新订阅会下载节点（等同 CLI --confirm），应用配置还需终端或系统图形授权。</p>
+          <p>macOS 和模拟演示不读取出口来源配置。若已启用常驻守护，保存接管出口只写入 daemon.json，不启动接管，也不改 on_boot。</p>
+        </details>
+        <details><summary>如何判断探测结果？</summary>
+          <p>成功只代表该次探测。系统默认路径可能经过 TUN、出口节点或系统代理。显式代理只代表指定端点。未知、过期、采集器停止或监控空窗都不能当作网络正常。</p>
+        </details>
+        <details><summary>采集、刷新与过期时间</summary>
+          <p>采集器由 nmd CLI 启停。关闭窗口不会停止监控，刷新也不会启动采集器。</p>
+          <p>页面可见时每 5 秒读取本地快照，隐藏时暂停。超过 30 秒或两个预期采集周期（取较长者）视为过期。请求超时为 4 秒，出口操作 8 秒，订阅刷新和一键排查最长 30 秒。</p>
+        </details>
         <p id="timezone" class="muted"></p>
       </article>
     </section>
-    <footer><span>NMD / 本地面板</span><span>证据优先 · 独立监控 · 无云端依赖</span></footer>
+    <footer><span>NMD / 本地面板</span><span>关闭窗口不停止监控</span></footer>
   </main>
 </div>
 </body>

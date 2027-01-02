@@ -35,9 +35,11 @@
     else if (kind === 'stale') {
       svg.append(svgNode('circle', { ...stroke, cx: '7', cy: '7', r: '4.4' }));
       svg.append(svgNode('path', { ...stroke, d: 'M7 4.3V7.1L9.1 8.3' }));
-    } else if (kind === 'dot-filled') svg.append(svgNode('circle', { cx: '7', cy: '7', r: '3.5', fill: 'currentColor' }));
-    else if (kind === 'dot-hollow') svg.append(svgNode('circle', { ...stroke, cx: '7', cy: '7', r: '3.2' }));
-    else {
+    } else if (kind === 'node' || kind === 'selected-node') {
+      svg.append(svgNode('circle', { ...stroke, cx: '7', cy: '7', r: '5.8', 'stroke-width': '1' }));
+      svg.append(svgNode('path', { ...stroke, 'stroke-width': '1', d: kind === 'selected-node'
+        ? 'M4 7l2 2 4-4' : 'M1.5 7h11M7 1.2q-5 5.8 0 11.6q5-5.8 0-11.6' }));
+    } else {
       svg.append(svgNode('path', { ...stroke, d: 'M5.2 5.5a1.9 1.9 0 1 1 3.1 1.5c-.6.4-1.1.8-1.1 1.6' }));
       svg.append(svgNode('circle', { cx: '7.2', cy: '11', r: '.75', fill: 'currentColor' }));
     }
@@ -171,7 +173,7 @@
     for (const node of nodes) {
       list.append(buildExitChoice(node.server, exitTitle(node), exitDetail(node), node.server === saved));
     }
-    list.append(buildExitChoice('custom', '自定义地址', '手写 Tailnet IP，端口用上面的输入，不从通告里猜测', !matched));
+    list.append(buildExitChoice('custom', '自定义地址', '手填 Tailnet IP 和端口', !matched));
     syncExitChoice();
   }
   function renderDaemonCard() {
@@ -185,6 +187,7 @@
       // bit must not keep the card saying 接管中 after a stop.
       const active = status.takeover_active === true
         || (status.takeover_active == null && capabilities.takeover_active === true);
+      $('daemon-detail').classList.toggle('risk', unreachable || status.phase === 'needs_rollback');
       if (unreachable) {
         text('daemon-state', '守护不可达');
         text('daemon-detail', '连不上 root 管理器。这不是健康直连；若接管还在，用另一终端执行 sudo nmd macos rollback。');
@@ -280,11 +283,12 @@
     $('channel-proxy-fields').hidden = subscription;
     $('channel-proxy-fields').disabled = subscription || !canManage || pendingChannel;
     $('channel-add-submit').disabled = !canManage || pendingChannel;
+    $('subscription-hint').hidden = !canManage || !sources?.sources?.some(channel => channel.kind === 'subscription');
     // Preserve an in-progress rename across read-only polling refreshes.
     if (canManage && !pendingChannel && $('channel-list').contains(document.activeElement) && document.activeElement.matches('input')) return;
     $('channel-list').replaceChildren();
     const channels = (sources?.sources || []).slice(0, 32);
-    if (!channels.length) $('channel-list').append(make('p', canManage ? '尚无通道，可先保存通道配置。' : '只读环境不读取私有通道配置。', 'muted'));
+    if (!channels.length) $('channel-list').append(make('p', canManage ? '尚无通道，可先保存通道配置。' : '只读 · 不读取私有通道配置', 'muted'));
     for (const channel of channels) {
       const item = make('div', undefined, 'channel-row');
       item.append(make('h3', channelLabel(channel)), make('p', `${channel.id} · ${connectionLabel(channel.kind)} · ${channel.node_count} 个缓存节点`, 'muted'));
@@ -357,6 +361,7 @@
   }
   function renderDiagnose() {
     const canControl = controlsEnabled();
+    $('diagnose-scope').hidden = !canControl;
     $('diagnose-run').disabled = !canControl || pendingDiagnose;
     $('diagnose-run').textContent = pendingDiagnose ? '排查中…' : '一键排查';
     const box = $('diagnose-results');
@@ -479,7 +484,7 @@
     const box = $('config-probe-list');
     if (box.contains(document.activeElement) && document.activeElement.matches('input, select')) return;
     box.replaceChildren();
-    if (!probes.length) box.append(make('p', '尚未配置探测项；显式添加并保存后，显式采集才会发起真实探测。', 'muted'));
+    if (!probes.length) box.append(make('p', '暂无探测项 · 添加并保存后，须手动启动采集', 'muted'));
     else for (const probe of probes.slice(0, 16)) box.append(buildProbeRow(probe));
   }
   function renderConfig() {
@@ -506,11 +511,14 @@
     if (!configManagementEnabled() || configLoading || pendingConfig) return;
     if (!force && configState) return;
     if (configState?.dirty) return;  // Never reload over an in-progress edit.
+    const previous = configState;
     configLoading = true;
     try {
       const response = await fetch('/api/config', { cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } });
       const data = await response.json().catch(() => null);
       if (!response.ok || data?.schema_version !== 1 || typeof data.config !== 'object') throw new Error('failed');
+      // Editing or saving replaces configState while the read is pending.
+      if (configState !== previous || pendingConfig || !configManagementEnabled()) return;
       configState = { path: data.config_path, exists: data.exists === true, config: data.config, dirty: false };
     } catch {
       text('config-note', '读取配置失败；请稍后重试，或用 nmd monitor config-check 检查现有文件。');
@@ -536,17 +544,19 @@
     const demoMode = snapshot?.collector?.data_origin === 'demo';
     const canControl = controlsEnabled();
     $('auto-actions').hidden = !canControl;
-    text('sidebar-mode', canControl ? '观察与出口控制' : configManagementEnabled() ? '观察与配置编辑' : '只读观察模式');
+    const mode = canControl ? '观察与出口控制' : configManagementEnabled() ? '观察与配置编辑' : '只读观察模式';
+    text('sidebar-mode', capabilities?.daemon ? (configManagementEnabled() ? '配置编辑与守护管理' : '观察与守护管理') : mode);
     $('demo-notice').hidden = !demoMode;
     const platformName = { macos: 'macOS', linux: 'Linux', windows: 'Windows', unsupported: '未支持的平台' }[capabilities?.platform];
+    text('platform-name', platformName || '平台未知');
     const configHint = configManagementEnabled() ? '；监控配置可在「设置与帮助」页编辑。' : '。';
-    const daemonHint = capabilities?.daemon === true ? '；常驻守护运行中' : '；常驻守护可选（nmd macos daemon）';
+    const daemonHint = capabilities?.daemon === true ? '；守护状态见常驻守护卡片' : '；常驻守护可选（nmd macos daemon）';
     const platformNote = capabilities?.platform === 'macos'
       ? ` · systemd 与网络管理不支持${daemonHint}；不读取出口来源配置${configHint}`
       : capabilities?.platform === 'windows'
         ? ` · 计划任务在登录后采集；不管理系统网络或出口来源${configHint}`
         : '';
-    text('platform-capabilities', platformName ? `${platformName} · ${canControl ? '本机出口控制' : configManagementEnabled() ? '只读诊断与配置编辑' : '只读面板'}${platformNote}` : '平台能力未知。');
+    text('platform-capabilities', platformName ? `${platformName} · ${canControl ? '本机出口控制' : configManagementEnabled() ? '只读诊断与配置编辑' : '出口只读'}${platformNote}` : '平台能力未知。');
     renderDaemonCard();
     $('config-card').hidden = !configManagementEnabled();
     $('config-unavailable').hidden = configManagementEnabled() || capabilities === null;
@@ -566,38 +576,46 @@
       deploymentStatus = controlErrors[deployment.error] || controlErrors.deployment_failed;
     } else if (!deploymentStatus && !deployment) deploymentStatus = '暂时无法读取部署状态。';
     text('egress-deployment-status', deploymentStatus);
-    text('egress-active', sources?.controller === 'observed' && sources?.active ? `当前出口：${displayOf(sources.active)}` : '当前出口未知或尚未应用来源配置');
+    const selected = sources?.controller === 'observed' ? sources.active : null;
+    text('egress-active', selected ? `当前出口 · ${displayOf(selected)}` : '当前出口未知');
     $('egress-sources').replaceChildren();
     for (const source of (sources?.sources || []).slice(0, 32)) {
       $('egress-sources').append(make('p', `${channelLabel(source)} · ${connectionLabel(source.kind)} · ${source.node_count} 个缓存节点`, 'muted'));
     }
     const auto = sources?.auto || null;
-    const runtime = snapshot?.collector?.auto_runtime || null;
+    const view = NmdRead.overview(snapshot, failure, placeCollectorMark);
+    const runtime = view.fresh && auto?.enabled && !auto.paused ? snapshot?.collector?.auto_runtime : null;
+    text('node-hint', canControl ? '点选切换 · 单节点手动测速 · 选中不代表联网' : '出口只读 · 选中不代表联网');
+    $('manual-warning').hidden = !canControl || !auto?.enabled || !!auto.paused;
     const candidates = Array.isArray(auto?.candidates) ? auto.candidates : [];
-    const targetName = Number.isInteger(runtime?.target) ? ` · 当前目标：候选 ${runtime.target + 1}` : '';
     const cooldownLeft = finite(runtime?.cooldown_remaining) && runtime.cooldown_remaining > 0
       ? ` · 切换冷却剩 ${runtime.cooldown_remaining} 周期` : '';
-    const activeChannel = sources?.sources?.find(channel => nodes.some(node => node.id === sources.active && node.source === channel.id));
-    text('egress-current-name', sources?.controller === 'observed' && sources?.active ? `${activeChannel ? channelLabel(activeChannel) + ' · ' : ''}${displayOf(sources.active)}` : '未知');
-    text('egress-current-id', sources?.active || '—');
-    text('egress-current-mode', auto
+    const activeChannel = sources?.sources?.find(channel => nodes.some(node => node.id === selected && node.source === channel.id));
+    text('egress-current-name', selected ? `${activeChannel ? channelLabel(activeChannel) + ' · ' : ''}${displayOf(selected)}` : '未知');
+    text('egress-current-id', selected || '—');
+    text('egress-current-mode', !sources || (!canControl && !selected) ? '选择模式未知' : auto
       ? (auto.paused ? '自动 · 已暂停（手动接管）'
-        : auto.enabled ? `自动 · ${candidates.length} 个候选 · 首选 ${displayOf(candidates[0]?.node)}${targetName}` : '手动 · 自动已停用')
+        : auto.enabled ? `自动 · ${candidates.length} 个候选 · 首选 ${displayOf(candidates[0]?.node)}` : '手动 · 自动已停用')
       : '手动选择');
     renderDiagnose();
     $('egress-node-list').replaceChildren();
-    if (!canControl && !nodes.length) $('egress-node-list').append(empty('此环境仅提供只读诊断，不读取出口来源或启用控制。'));
-    else if (!nodes.length && sources) $('egress-node-list').append(empty('暂无缓存节点；请在通道列表点击「更新订阅」，或使用 nmd source refresh。'));
-    else if (sources) for (const source of (sources.sources || []).slice(0, 32)) {
+    if (!sources) $('egress-node-list').append(empty('无法读取节点列表'));
+    else if (!canControl && !nodes.length) $('egress-node-list').append(empty('只读诊断 · 不读取出口来源'));
+    else if (!nodes.length) $('egress-node-list').append(empty('暂无缓存节点；请在通道列表点击「更新订阅」，或使用 nmd source refresh。'));
+    else for (const source of (sources.sources || []).slice(0, 32)) {
       const group = make('article', undefined, 'card');
-      group.append(make('h2', `${channelLabel(source)} · ${connectionLabel(source.kind)} · ${source.node_count} 个节点`));
+      const heading = make('h2', channelLabel(source));
+      heading.append(make('span', connectionLabel(source.kind), 'source-kind'),
+        make('span', `${source.node_count} 个节点`, 'muted'));
+      group.append(heading);
       for (const node of nodes.filter(item => item.source === source.id)) {
-        const active = sources.active === node.id;
+        const active = selected === node.id;
         const row = make('div', undefined, 'node-row' + (active ? ' active' : '') + (canDeploy ? ' with-deployment' : ''));
         const select = make('button', undefined, 'node-select');
         select.type = 'button'; select.dataset.node = node.id; select.disabled = pendingSelect || deploymentBusy() || !canControl;
+        if (!$('manual-warning').hidden) select.setAttribute('aria-describedby', 'manual-warning');
         const dot = make('span', undefined, 'node-dot');
-        dot.append(statusIcon(active ? 'dot-filled' : 'dot-hollow'));
+        dot.append(statusIcon(active ? 'selected-node' : 'node'));
         select.append(dot, make('span', node.display || node.id, 'node-name'));
         if (active) select.append(make('span', '当前', 'node-current'));
         select.append(make('span', node.id, 'node-id'));
@@ -616,6 +634,7 @@
           const apply = make('button', '应用并切换', 'deployment-btn');
           apply.type = 'button'; apply.dataset.applyNode = node.id; apply.disabled = !deploymentReady();
           apply.setAttribute('aria-label', `应用并切换到 ${displayOf(node.id)}`);
+          apply.setAttribute('aria-describedby', $('manual-warning').hidden ? 'apply-risk' : 'apply-risk manual-warning');
           row.append(apply);
         }
         row.append(delay, result);
@@ -624,16 +643,16 @@
       $('egress-node-list').append(group);
     }
     const candidatesText = candidates.length
-      ? candidates.map((pin, index) => `候选${index + 1} ${displayOf(pin.node)}${runtime?.target === index ? ' ●当前' : ''}`).join(' · ')
+      ? candidates.map((pin, index) => `候选${index + 1} ${displayOf(pin.node)}${runtime?.target === index ? ' ●当前目标' : ''}`).join(' · ')
       : '';
     const currentPin = Number.isInteger(runtime?.target) ? candidates[runtime.target] : null;
-    const healthLead = runtime?.state === 'active' ? '健康' : '';
-    const stateLead = runtime?.state && runtime.state !== 'active' ? (runtimeStateNames[runtime.state] || '') : '';
-    const enabledLine = ['运行中', healthLead, currentPin ? `当前 ${displayOf(currentPin.node)}` : '', candidatesText, stateLead]
+    const stateLead = runtimeStateNames[runtime?.state] || '运行状态未知';
+    const enabledLine = [stateLead, currentPin ? `目标 ${displayOf(currentPin.node)}` : '']
       .filter(Boolean).join(' · ') + cooldownLeft;
-    text('auto-state', !sources ? '通道数据不可用。' : !auto ? '自动切换未启用。'
-      : auto.paused ? '已暂停：手动选择优先；明确恢复后才继续评估原有候选。'
-      : auto.enabled ? enabledLine : '已停用。');
+    text('auto-candidates', candidatesText);
+    text('auto-state', !sources ? '通道数据不可用' : !auto ? (canControl ? '自动切换未启用' : '自动策略未知')
+      : auto.paused ? '保留候选 · 需点「恢复自动」'
+      : auto.enabled ? enabledLine : '已停用');
     text('auto-policy', auto ? `连续失败 ${auto.fail_after} 次切到下一健康候选 · 更高优先候选连续成功 ${auto.recover_after} 次回切 · 切换后冷却 ${auto.cooldown} 周期` : '');
     renderCandidateRows(nodes, auto);
     text('auto-enable', auto?.enabled ? '更新候选列表' : '保存并启用候选');
@@ -648,7 +667,7 @@
       const where = detail.node ? displayOf(detail.node) : '';
       $('auto-timeline').append(make('p', `${date(item.ts)} · ${autoEventNames[item.kind] || item.kind}${where ? ` · ${where}` : ''}${detail.reason ? ` · ${detail.reason}` : ''}`));
     }
-    renderViews(NmdRead.overview(snapshot, failure, placeCollectorMark));
+    renderViews(view);
   }
   // A completed write must get a read started after that write. Coalesce
   // writes racing the same poll and discard its older source response.
@@ -743,13 +762,11 @@
     }
   }
   const titles = { overview: '网络概览', probes: '探测明细', incidents: '事件记录', egress: '出口节点', help: '设置与帮助' };
-  const subtitles = {
-    overview: '区分访问路径，以实际探测证据观察网络。',
-    probes: '每条探测先看毫秒分解，原始记录收在证据里。',
-    incidents: '已记录事件的起止、恢复和证据。',
-    egress: '当前出口、节点切换和通道配置。',
-    help: '本面板能做的事，以及它故意不做的事。',
-  };
+  document.querySelectorAll('[data-jump]').forEach(button => button.addEventListener('click', () => {
+    document.querySelector(`[data-page="${button.dataset.jump}"]`).click();
+    $('page-title').focus();
+    window.scrollTo(0, 0);
+  }));
   document.querySelectorAll('[data-page]').forEach(button => button.addEventListener('click', () => {
     document.querySelectorAll('.page').forEach(page => { page.hidden = page.id !== button.dataset.page; });
     document.querySelectorAll('[data-page]').forEach(nav => {
@@ -757,7 +774,6 @@
       if (nav === button) nav.setAttribute('aria-current', 'page'); else nav.removeAttribute('aria-current');
     });
     text('page-title', titles[button.dataset.page]);
-    text('page-subtitle', subtitles[button.dataset.page]);
     if (button.dataset.page === 'help' && configState && !configState.dirty) loadConfig(true);
   }));
   async function controlSelect(id) {

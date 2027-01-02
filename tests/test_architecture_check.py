@@ -110,18 +110,31 @@ class ArchitectureCheckTests(unittest.TestCase):
         self.assertEqual(keys, {entry["key"] for entry in baseline["theme_contrast"]})
 
     def test_navigation_numbers_cannot_restore_translucent_text(self) -> None:
+        # Keep the mutation fixture independent of the current UI palette.
+        # Live-tree acceptance and browser contrast are covered separately.
+        page = PAGE.replace(
+            "</nav>", '<button class="nav active">出口 <span>02</span></button></nav>',
+        )
+        css = AFTER_BOTH_FIXES + (
+            "\n.nav.active{background:#404b60;color:#dae2ed}\n"
+            "@media (prefers-color-scheme: light)"
+            "{.nav.active{background:#c4cee0;color:#2b3956}}\n"
+        )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "web").mkdir()
-            for source in (ROOT / "web").glob("*.html"):
-                (root / "web" / source.name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
-            for source in (ROOT / "web").glob("*.css"):
-                (root / "web" / source.name).write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
-            css = root / "web" / "style.css"
-            css.write_text(css.read_text(encoding="utf-8") + "\n.nav span{opacity:.6}\n", encoding="utf-8")
+            write(root, "web/index.html", page)
+            write(root, "web/style.css", css)
+            self.assertEqual(theme_errors(arch.check(root, EMPTY)), [])
+            write(root, "web/style.css", css + "\n.nav span{opacity:.6}\n")
             caught = theme_errors(arch.check(root, EMPTY))
-            nav = [item for item in caught if "button.nav" in item.violation and ">span|4.50" in item.violation]
-            self.assertEqual(len(nav), 4)
+            self.assertEqual(
+                {item.violation.split(" is ", 1)[0] for item in caught},
+                {
+                    f"{scheme}|html>body>div.shell>aside.sidebar>nav>button{state}>span|4.50"
+                    for scheme in ("dark", "light")
+                    for state in (".nav", ".nav.active")
+                },
+            )
 
     def test_footer_contrast_before_footer_contrast_fix_is_caught(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
