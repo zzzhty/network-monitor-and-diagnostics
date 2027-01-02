@@ -17,7 +17,7 @@
       {#if $view.gaps.length === 1}
         {reason(first)} · {elapsed(duration(first))}
       {:else}
-        {$view.gaps.length} 段空窗{#if $view.gaps.some(longRestart)} · 含重启空窗 ≥ 3 分钟{/if}
+        {$view.gaps.length} 段空窗{$view.gaps.some(longRestart) ? ' · 含重启空窗 ≥ 3 分钟' : ''}
       {/if}
     </summary>
     {#each $view.gaps as gap}

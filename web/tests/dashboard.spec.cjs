@@ -305,7 +305,7 @@ const server = http.createServer((req, res) => {
     await refresh();
     assert.equal(await page.locator('#demo-notice').isVisible(), false);
     assert.match(await page.locator('#paths').textContent(), /系统默认路径[\s\S]*成功[\s\S]*显式代理路径[\s\S]*失败/);
-    assert.match(await page.locator('#paths .badge.fail').innerText(), /失败\s*· 超时/);
+    assert.match(await page.locator('#paths .badge.fail').innerText(), /失败 · 超时/);
     const gapFold = page.locator('#gaps details');
     assert.match(await gapFold.innerText(), /采集器重启 · 30 秒/);
     assert.equal(await gapFold.locator('p').isVisible(), false);
@@ -315,7 +315,7 @@ const server = http.createServer((req, res) => {
     assert.equal(await gapFold.locator('p').isVisible(), false);
     snapshot.gaps.push({ start: now - 500, end: now - 300, reason: 'collector_restart' });
     await refresh();
-    assert.match(await gapFold.innerText(), /2 段空窗.*重启空窗 ≥ 3 分钟/);
+    assert.match(await gapFold.innerText(), /2 段空窗 · 含重启空窗 ≥ 3 分钟/);
     await gapFold.locator('summary').press('Enter');
     assert.equal(await gapFold.locator('p.gap-long').count(), 1);
     snapshot.gaps.pop();
@@ -333,10 +333,10 @@ const server = http.createServer((req, res) => {
     await refresh();
     assert.deepEqual(await page.locator('.duration rect').evaluateAll(rects => rects.map(rect => rect.width.baseVal.value)), [50, 100]);
     assert.match(await page.locator('#probe-list').innerText(), /18.0 ms/);
-    assert.match(await page.locator('#probe-list .status-fail').innerText(), /失败\s*· 超时[\s\S]*未提供/);
+    assert.match(await page.locator('#probe-list .status-fail').innerText(), /失败 · 超时[\s\S]*未提供/);
     snapshot.samples[1].error = 'dns_error';
     await refresh();
-    assert.match(await page.locator('#probe-list .status-fail .badge').innerText(), /失败\s*· DNS 解析错误/);
+    assert.match(await page.locator('#probe-list .status-fail .badge').innerText(), /失败 · DNS 解析错误/);
     snapshot.samples[1].error = '<img src=x onerror="window.injected=true">';
     await refresh();
     assert.match(await page.locator('#probe-list .status-fail .badge').innerText(), /^失败$/);

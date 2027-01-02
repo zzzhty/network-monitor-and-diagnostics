@@ -22,5 +22,5 @@
       <path d="M5.2 5.5a1.9 1.9 0 1 1 3.1 1.5c-.6.4-1.1.8-1.1 1.6"/>
       <circle cx="7.2" cy="10" r=".5"/>
     {/if}
-  </svg>{stale && status ? '当前未知 · 历史' : ''}{labels.get(status ?? '') ?? '未知'}{#if reason} · {reason}{/if}
+  </svg>{stale && status ? '当前未知 · 历史' : ''}{labels.get(status ?? '') ?? '未知'}{reason ? ` · ${reason}` : ''}
 </span>
